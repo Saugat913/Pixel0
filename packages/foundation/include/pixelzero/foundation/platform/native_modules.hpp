@@ -166,6 +166,8 @@ public:
     static Result<std::vector<std::string>> list_dir(const std::string& path);
     static Status open_file(const std::string& path);
     static Status reveal_in_explorer(const std::string& path);
+    static void set_open_handlers(std::function<Status(const std::string&)> open_fn,
+                                  std::function<Status(const std::string&)> reveal_fn);
 };
 
 class SecureStorage {

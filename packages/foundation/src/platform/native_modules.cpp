@@ -63,6 +63,8 @@ Mdns::Backend g_mdns{};
 std::function<DeviceInfoData()> g_device_info_fn{};
 std::function<ConnectivityType()> g_conn_fn{};
 std::function<Status(const std::string&)> g_url_fn{};
+std::function<Status(const std::string&)> g_fs_open_fn{};
+std::function<Status(const std::string&)> g_fs_reveal_fn{};
 std::function<SystemThemeMode()> g_theme_fn{};
 
 // Preferences in-memory + persistent TSV store
@@ -417,8 +419,19 @@ Result<std::vector<std::string>> FileSystem::list_dir(const std::string& path) {
     }
     return out;
 }
+void FileSystem::set_open_handlers(std::function<Status(const std::string&)> open_fn,
+                                   std::function<Status(const std::string&)> reveal_fn) {
+    std::lock_guard<std::mutex> lk(g_native_mu);
+    g_fs_open_fn = std::move(open_fn);
+    g_fs_reveal_fn = std::move(reveal_fn);
+}
 Status FileSystem::open_file(const std::string& path) {
     if (path.empty()) return Status::InvalidArgument("Path is empty");
+    {
+        std::function<Status(const std::string&)> fn;
+        { std::lock_guard<std::mutex> lk(g_native_mu); fn = g_fs_open_fn; }
+        if (fn) return fn(path);
+    }
 #if defined(_WIN32)
     int n = MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), nullptr, 0);
     std::wstring wpath(static_cast<size_t>(std::max(0, n)), L'\0');
@@ -438,6 +451,11 @@ Status FileSystem::open_file(const std::string& path) {
 }
 Status FileSystem::reveal_in_explorer(const std::string& path) {
     if (path.empty()) return Status::InvalidArgument("Path is empty");
+    {
+        std::function<Status(const std::string&)> fn;
+        { std::lock_guard<std::mutex> lk(g_native_mu); fn = g_fs_reveal_fn; }
+        if (fn) return fn(path);
+    }
 #if defined(_WIN32)
     fs::path p(path);
     std::wstring wp = p.make_preferred().wstring();

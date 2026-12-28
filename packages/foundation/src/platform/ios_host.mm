@@ -728,6 +728,20 @@ static constexpr uint32_t kAtlasSize = 2048;
 }
 @end
 
+@interface PixelZeroIosDocPreviewDelegate : NSObject <UIDocumentInteractionControllerDelegate>
+@property (nonatomic, weak) UIViewController* hostVC;
+@property (nonatomic, strong) UIDocumentInteractionController* controller;
+@end
+
+@implementation PixelZeroIosDocPreviewDelegate
+- (UIViewController*)documentInteractionControllerViewControllerForPreview:(UIDocumentInteractionController*)controller {
+    (void)controller;
+    return self.hostVC;
+}
+@end
+
+static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
+
 @implementation PixelZeroMetalViewController {
     MTKView* _mtkView;
     id<MTLDevice> _device;
@@ -921,6 +935,56 @@ static constexpr uint32_t kAtlasSize = 2048;
         }
         return info;
     });
+
+    __weak PixelZeroMetalViewController* weakFsSelf = self;
+    native::FileSystem::set_open_handlers(
+        // open_file: native iOS QuickLook preview (images, videos, PDFs, docs + Save/Share)
+        [weakFsSelf](const std::string& path) -> Status {
+            std::string p = path;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                PixelZeroMetalViewController* s = weakFsSelf;
+                if (!s) return;
+                @autoreleasepool {
+                    NSURL* fileURL = [NSURL fileURLWithPath:std_to_ns(p)];
+                    if (!fileURL) return;
+                    UIDocumentInteractionController* dic = [UIDocumentInteractionController interactionControllerWithURL:fileURL];
+                    if (!g_ios_doc_preview) g_ios_doc_preview = [[PixelZeroIosDocPreviewDelegate alloc] init];
+                    g_ios_doc_preview.hostVC = s;
+                    g_ios_doc_preview.controller = dic;
+                    dic.delegate = g_ios_doc_preview;
+                    if (![dic presentPreviewAnimated:YES]) {
+                        [dic presentOptionsMenuFromRect:CGRectMake(s.view.bounds.size.width * 0.5,
+                                                                   s.view.bounds.size.height - 80.0, 1, 1)
+                                                 inView:s.view
+                                               animated:YES];
+                    }
+                }
+            });
+            return Status::Ok();
+        },
+        // reveal_in_explorer: open iOS Files app directly inside the app's Documents folder via shareddocuments://
+        [](const std::string& path) -> Status {
+            std::error_code ec;
+            std::filesystem::path fp(path);
+            std::string dir = std::filesystem::is_directory(fp, ec) ? fp.string() : fp.parent_path().string();
+            if (dir.empty()) dir = native::FileSystem::downloads_dir();
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @autoreleasepool {
+                    NSString* rawDir = std_to_ns(dir);
+                    NSURL* fileURL = [NSURL fileURLWithPath:rawDir isDirectory:YES];
+                    NSString* absStr = fileURL.absoluteString;
+                    if ([absStr hasPrefix:@"file://"]) {
+                        NSString* sharedStr = [@"shareddocuments://" stringByAppendingString:[absStr substringFromIndex:7]];
+                        NSURL* sharedURL = [NSURL URLWithString:sharedStr];
+                        if (sharedURL) {
+                            [[UIApplication sharedApplication] openURL:sharedURL options:@{} completionHandler:nil];
+                        }
+                    }
+                }
+            });
+            return Status::Ok();
+        }
+    );
 
     __weak PixelZeroMetalViewController* weakSelf = self;
     native::FilePicker::set_backend({
