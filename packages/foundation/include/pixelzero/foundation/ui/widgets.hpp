@@ -211,7 +211,7 @@ struct ButtonProps {
     std::optional<float> height{};
     std::optional<float> corner_radius{};
     float font_size = 0.0f;
-    FontWeight weight = FontWeight::Medium;
+    FontWeight weight = FontWeight::Bold;
     std::optional<Color> color{};
     std::optional<Color> text_color{};
     std::optional<Color> border_color{};

@@ -4,6 +4,7 @@
 #include "pixelzero/foundation/assets/cache_manager.hpp"
 #include "pixelzero/foundation/audio/audio_player.hpp"
 #include "pixelzero/foundation/debug/profiler.hpp"
+#include "pixelzero/foundation/platform/native_modules.hpp"
 #include "pixelzero/foundation/render/pacing.hpp"
 #include "pixelzero/foundation/ui/ime.hpp"
 #include "pixelzero/testing/widget_tester.hpp"
@@ -22,9 +23,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 #define PZ_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "PixelZeroHost", __VA_ARGS__)
@@ -1224,6 +1227,134 @@ static void JNICALL pz_native_on_media_action(JNIEnv* /*env*/, jclass /*clazz*/,
     }
 }
 
+// Android Native File/Folder Picker & Notification Bridge
+std::mutex g_picker_mu;
+std::condition_variable g_picker_cv;
+bool g_picker_done = false;
+bool g_picker_cancelled = false;
+std::vector<std::string> g_picker_files;
+std::string g_picker_dir;
+
+void pz_native_on_files_picked(JNIEnv* env, jclass, jobjectArray jpaths) {
+    std::vector<std::string> out;
+    if (jpaths) {
+        jsize n = env->GetArrayLength(jpaths);
+        out.reserve(static_cast<size_t>(std::max<jsize>(0, n)));
+        for (jsize i = 0; i < n; ++i) {
+            auto js = static_cast<jstring>(env->GetObjectArrayElement(jpaths, i));
+            if (js) {
+                const char* s = env->GetStringUTFChars(js, nullptr);
+                if (s && *s) out.emplace_back(s);
+                if (s) env->ReleaseStringUTFChars(js, s);
+                env->DeleteLocalRef(js);
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_picker_mu);
+        g_picker_files = std::move(out);
+        g_picker_cancelled = g_picker_files.empty();
+        g_picker_done = true;
+    }
+    g_picker_cv.notify_all();
+}
+
+void pz_native_on_dir_picked(JNIEnv* env, jclass, jstring jdir) {
+    std::string dir;
+    if (jdir) {
+        const char* s = env->GetStringUTFChars(jdir, nullptr);
+        if (s) { dir = s; env->ReleaseStringUTFChars(jdir, s); }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_picker_mu);
+        g_picker_dir = std::move(dir);
+        g_picker_cancelled = g_picker_dir.empty();
+        g_picker_done = true;
+    }
+    g_picker_cv.notify_all();
+}
+
+bool launch_android_picker_activity(ANativeActivity* act, const char* method_name, bool allow_multiple) {
+    if (!act || !act->vm || !act->clazz) return false;
+    ScopedJniEnv jni(act->vm);
+    JNIEnv* env = jni.env;
+    if (!env) return false;
+    bool launched = false;
+    jclass ctx_cls = env->GetObjectClass(act->clazz);
+    jmethodID get_cl = env->GetMethodID(ctx_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jobject cl = get_cl ? env->CallObjectMethod(act->clazz, get_cl) : nullptr;
+    if (cl && !env->ExceptionCheck()) {
+        jclass cl_cls = env->GetObjectClass(cl);
+        jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+        jstring cname = env->NewStringUTF("com.pixelzero.bridge.Pixel0PickerActivity");
+        auto cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, cname));
+        env->DeleteLocalRef(cname);
+        if (env->ExceptionCheck()) { env->ExceptionClear(); cls = nullptr; }
+        if (cls) {
+            if (std::strcmp(method_name, "launchFilePicker") == 0) {
+                jmethodID mid = env->GetStaticMethodID(cls, "launchFilePicker", "(Landroid/app/Activity;Z)V");
+                if (mid && !env->ExceptionCheck()) {
+                    env->CallStaticVoidMethod(cls, mid, act->clazz, allow_multiple ? JNI_TRUE : JNI_FALSE);
+                    launched = !env->ExceptionCheck();
+                }
+            } else {
+                jmethodID mid = env->GetStaticMethodID(cls, "launchDirPicker", "(Landroid/app/Activity;)V");
+                if (mid && !env->ExceptionCheck()) {
+                    env->CallStaticVoidMethod(cls, mid, act->clazz);
+                    launched = !env->ExceptionCheck();
+                }
+            }
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(cls);
+        }
+        env->DeleteLocalRef(cl_cls);
+        env->DeleteLocalRef(cl);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(ctx_cls);
+    return launched;
+}
+
+bool show_android_notification(ANativeActivity* act, const std::string& id, const std::string& title, const std::string& body) {
+    if (!act || !act->vm || !act->clazz) return false;
+    ScopedJniEnv jni(act->vm);
+    JNIEnv* env = jni.env;
+    if (!env) return false;
+    bool ok = false;
+    jclass ctx_cls = env->GetObjectClass(act->clazz);
+    jmethodID get_cl = env->GetMethodID(ctx_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jobject cl = get_cl ? env->CallObjectMethod(act->clazz, get_cl) : nullptr;
+    if (cl && !env->ExceptionCheck()) {
+        jclass cl_cls = env->GetObjectClass(cl);
+        jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+        jstring cname = env->NewStringUTF("com.pixelzero.bridge.Pixel0NativeBridge");
+        auto cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, cname));
+        env->DeleteLocalRef(cname);
+        if (env->ExceptionCheck()) { env->ExceptionClear(); cls = nullptr; }
+        if (cls) {
+            jmethodID mid = env->GetStaticMethodID(
+                cls, "showNotification", "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
+            if (mid && !env->ExceptionCheck()) {
+                jstring jid = env->NewStringUTF(id.c_str());
+                jstring jti = env->NewStringUTF(title.c_str());
+                jstring jbo = env->NewStringUTF(body.c_str());
+                env->CallStaticVoidMethod(cls, mid, act->clazz, jid, jti, jbo);
+                ok = !env->ExceptionCheck();
+                env->DeleteLocalRef(jid);
+                env->DeleteLocalRef(jti);
+                env->DeleteLocalRef(jbo);
+            }
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(cls);
+        }
+        env->DeleteLocalRef(cl_cls);
+        env->DeleteLocalRef(cl);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(ctx_cls);
+    return ok;
+}
+
 struct AndroidHost {
     ANativeActivity* activity = nullptr;
     std::unique_ptr<AndroidMediaPlayerBridge> media_bridge;
@@ -1617,6 +1748,55 @@ struct AndroidHost {
             }
         );
 
+        // Register Android native FilePicker (multi-file + directory) and OS Notifications backends
+        native::FilePicker::set_backend({
+            .pick_files = [this](const std::vector<native::FileFilter>&, bool allow_multiple) -> Result<std::vector<std::string>> {
+                {
+                    std::lock_guard<std::mutex> lk(g_picker_mu);
+                    g_picker_done = false;
+                    g_picker_cancelled = false;
+                    g_picker_files.clear();
+                }
+                if (!launch_android_picker_activity(activity, "launchFilePicker", allow_multiple)) {
+                    return Err<std::vector<std::string>>(Status::Unsupported("Android file picker bridge not bundled"));
+                }
+                std::unique_lock<std::mutex> ulk(g_picker_mu);
+                g_picker_cv.wait_for(ulk, std::chrono::seconds(180), []() { return g_picker_done; });
+                if (!g_picker_done || g_picker_cancelled || g_picker_files.empty()) {
+                    return Err<std::vector<std::string>>(Status::Cancelled("Cancelled"));
+                }
+                return g_picker_files;
+            },
+            .save_file = [](const std::string&, const std::vector<native::FileFilter>&) -> Result<std::string> {
+                return Err<std::string>(Status::Unsupported("SaveFile picker not registered"));
+            },
+            .pick_directory = [this]() -> Result<std::string> {
+                {
+                    std::lock_guard<std::mutex> lk(g_picker_mu);
+                    g_picker_done = false;
+                    g_picker_cancelled = false;
+                    g_picker_dir.clear();
+                }
+                if (!launch_android_picker_activity(activity, "launchDirPicker", false)) {
+                    return Err<std::string>(Status::Unsupported("Android folder picker bridge not bundled"));
+                }
+                std::unique_lock<std::mutex> ulk(g_picker_mu);
+                g_picker_cv.wait_for(ulk, std::chrono::seconds(180), []() { return g_picker_done; });
+                if (!g_picker_done || g_picker_cancelled || g_picker_dir.empty()) {
+                    return Err<std::string>(Status::Cancelled("Cancelled"));
+                }
+                return g_picker_dir;
+            }
+        });
+
+        native::Notifications::set_backend({
+            .show = [this](const native::LocalNotification& n) -> Status {
+                return show_android_notification(activity, n.id, n.title, n.body)
+                    ? Status::Ok()
+                    : Status::Unsupported("Android notification bridge not bundled");
+            }
+        });
+
         if (auto entry = registered_app_entry()) {
             entry(app);
         }
@@ -1682,6 +1862,22 @@ struct AndroidHost {
                             }
                             if (env->ExceptionCheck()) env->ExceptionClear();
                             env->DeleteLocalRef(ime_cls);
+                        }
+                        jstring jpick = env->NewStringUTF("com.pixelzero.bridge.Pixel0PickerActivity");
+                        auto pick_cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, jpick));
+                        env->DeleteLocalRef(jpick);
+                        if (env->ExceptionCheck()) {
+                            env->ExceptionClear();
+                            pick_cls = nullptr;
+                        }
+                        if (pick_cls) {
+                            static const JNINativeMethod kPickMethods[] = {
+                                {"nativeOnFilesPicked", "([Ljava/lang/String;)V", reinterpret_cast<void*>(&pz_native_on_files_picked)},
+                                {"nativeOnDirPicked",   "(Ljava/lang/String;)V",  reinterpret_cast<void*>(&pz_native_on_dir_picked)}
+                            };
+                            env->RegisterNatives(pick_cls, kPickMethods, 2);
+                            if (env->ExceptionCheck()) env->ExceptionClear();
+                            env->DeleteLocalRef(pick_cls);
                         }
                         env->DeleteLocalRef(cl_cls);
                         env->DeleteLocalRef(cl);
