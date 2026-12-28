@@ -538,6 +538,13 @@ void apply_native_window_decorations(GLFWwindow* win, bool dark_titlebar) {
     } else {
         nsWin.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
     }
+    // GLFW strips NSWindowStyleMaskResizable on undecorated (CustomDefault titlebar) windows;
+    // re-apply it when resizable=true so native macOS 8-edge/corner window resizing works!
+    if (glfwGetWindowAttrib(win, GLFW_RESIZABLE) == GLFW_TRUE) {
+        nsWin.styleMask |= NSWindowStyleMaskResizable;
+    } else {
+        nsWin.styleMask &= ~NSWindowStyleMaskResizable;
+    }
 }
 
 Status start_native_window_drag(GLFWwindow* win) {

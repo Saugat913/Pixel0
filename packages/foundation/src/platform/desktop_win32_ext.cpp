@@ -1208,6 +1208,33 @@ NativeWindow extract_native_window_handle(GLFWwindow* win) {
     return nw;
 }
 
+namespace {
+WNDPROC g_orig_wndproc = nullptr;
+bool g_borderless_resizable = false;
+
+LRESULT CALLBACK pz_borderless_resize_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCHITTEST && g_borderless_resizable && !IsZoomed(hwnd)) {
+        POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        RECT rc{};
+        GetWindowRect(hwnd, &rc);
+        constexpr LONG kGrip = 7;
+        const bool left   = (pt.x >= rc.left   && pt.x < rc.left + kGrip);
+        const bool right  = (pt.x <= rc.right  && pt.x > rc.right - kGrip);
+        const bool top    = (pt.y >= rc.top    && pt.y < rc.top + kGrip);
+        const bool bottom = (pt.y <= rc.bottom && pt.y > rc.bottom - kGrip);
+        if (top && left)     return HTTOPLEFT;
+        if (top && right)    return HTTOPRIGHT;
+        if (bottom && left)  return HTBOTTOMLEFT;
+        if (bottom && right) return HTBOTTOMRIGHT;
+        if (left)            return HTLEFT;
+        if (right)           return HTRIGHT;
+        if (top)             return HTTOP;
+        if (bottom)          return HTBOTTOM;
+    }
+    return g_orig_wndproc ? CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+}
+} // namespace
+
 void apply_native_window_decorations(GLFWwindow* win, bool dark_titlebar) {
     if (!win) return;
     HWND hwnd = glfwGetWin32Window(win);
@@ -1222,6 +1249,15 @@ void apply_native_window_decorations(GLFWwindow* win, bool dark_titlebar) {
     if (HICON hIcon = LoadIconW(hinst, L"IDI_ICON1")) {
         SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hIcon));
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hIcon));
+    }
+
+    // Enable native 8-way edge/corner resizing on undecorated (CustomDefault titlebar) windows when resizable=true
+    const bool is_decorated = (glfwGetWindowAttrib(win, GLFW_DECORATED) == GLFW_TRUE);
+    const bool is_resizable = (glfwGetWindowAttrib(win, GLFW_RESIZABLE) == GLFW_TRUE);
+    g_borderless_resizable = (!is_decorated && is_resizable);
+    if (g_borderless_resizable && !g_orig_wndproc) {
+        g_orig_wndproc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&pz_borderless_resize_wndproc)));
     }
 }
 
