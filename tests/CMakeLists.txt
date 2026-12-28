@@ -1,0 +1,38 @@
+add_executable(test_m1_foundation test_m1_foundation.cpp)
+target_link_libraries(test_m1_foundation PRIVATE pixelzero::foundation)
+add_test(NAME M1_FoundationCore COMMAND test_m1_foundation)
+
+add_executable(test_m2_render_text test_m2_render_text.cpp)
+target_link_libraries(test_m2_render_text PRIVATE pixelzero::foundation)
+add_test(NAME M2_RenderTextGlass COMMAND test_m2_render_text)
+
+add_executable(test_m3_ui_layout_testing test_m3_ui_layout_testing.cpp)
+target_link_libraries(test_m3_ui_layout_testing PRIVATE pixelzero::testing)
+add_test(NAME M3_UiLayoutTesting COMMAND test_m3_ui_layout_testing)
+
+add_executable(test_m4_native_connector test_m4_native_connector.cpp)
+target_link_libraries(test_m4_native_connector PRIVATE pixelzero::native)
+add_test(NAME M4_NativeConnector COMMAND test_m4_native_connector)
+
+add_executable(test_m5_packages test_m5_packages.cpp)
+target_link_libraries(test_m5_packages PRIVATE
+  pixelzero::assets
+  pixelzero::crypto
+  pixelzero::localization
+  pixelzero::networking
+  pixelzero::serialization
+  pixelzero::storage
+)
+add_test(NAME M5_OptInPackages COMMAND test_m5_packages)
+
+add_executable(test_m6_hot_reload test_m6_hot_reload.cpp)
+target_link_libraries(test_m6_hot_reload PRIVATE pixelzero::foundation)
+add_test(NAME M6_HotReload COMMAND test_m6_hot_reload)
+
+add_executable(test_m7_desktop_platform test_m7_desktop_platform.cpp)
+if(TARGET pixelzero::desktop_host)
+  target_link_libraries(test_m7_desktop_platform PRIVATE pixelzero::desktop_host)
+else()
+  target_link_libraries(test_m7_desktop_platform PRIVATE pixelzero::foundation)
+endif()
+add_test(NAME M7_DesktopPlatform COMMAND test_m7_desktop_platform)

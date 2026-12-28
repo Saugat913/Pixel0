@@ -1,0 +1,336 @@
+{
+  "Pixel0 Stateless Screen (stl)": {
+    "prefix": ["stl", "pzstl", "stateless"],
+    "description": "Create a stateless Pixel0 screen/widget builder function",
+    "body": [
+      "pixelzero::Widget build_${1:home}_screen() {",
+      "    using namespace pixelzero;",
+      "    return SafeArea(",
+      "        Scaffold({",
+      "            .background_color = Color::from_rgb(0x0B0B0D),",
+      "            .body = Padding({",
+      "                .padding = EdgeInsets::all(16.0f),",
+      "                .children = {",
+      "                    Column({",
+      "                        .gap = 12.0f,",
+      "                        .cross_axis = CrossAxisAlignment::Stretch,",
+      "                        .children = {",
+      "                            Text(\"${2:Title}\", {",
+      "                                .font_size = 24.0f,",
+      "                                .weight = FontWeight::Bold,",
+      "                                .color = Color::from_rgb(0xFFFFFF)",
+      "                            }),",
+      "                            $0",
+      "                        }",
+      "                    })",
+      "                }",
+      "            })",
+      "        })",
+      "    );",
+      "}"
+    ]
+  },
+  "Pixel0 Stateful Widget (stf)": {
+    "prefix": ["stf", "pzstf", "stateful"],
+    "description": "Create a stateful Pixel0 widget with shared state and reactive rebuild",
+    "body": [
+      "struct ${1:Counter}State {",
+      "    int ${2:count} = 0;",
+      "};",
+      "",
+      "pixelzero::Widget build_${3:counter}_widget(std::shared_ptr<${1:Counter}State> state, std::function<void()> rebuild) {",
+      "    using namespace pixelzero;",
+      "    return Container({",
+      "        .padding = EdgeInsets::all(16.0f),",
+      "        .corner_radius = 16.0f,",
+      "        .color = Color::from_rgb(0x18181C),",
+      "        .children = {",
+      "            Column({",
+      "                .gap = 12.0f,",
+      "                .cross_axis = CrossAxisAlignment::Center,",
+      "                .children = {",
+      "                    Text(\"Count: \" + std::to_string(state->${2:count}), {",
+      "                        .font_size = 20.0f,",
+      "                        .weight = FontWeight::Bold,",
+      "                        .color = Color::from_rgb(0xFFFFFF)",
+      "                    }),",
+      "                    Button({",
+      "                        .label = \"${4:Increment}\",",
+      "                        .height = 44.0f,",
+      "                        .corner_radius = 22.0f,",
+      "                        .color = Color::from_rgb(0xFFFFFF),",
+      "                        .text_color = Color::from_rgb(0x000000),",
+      "                        .on_tap = [state, rebuild]() {",
+      "                            state->${2:count}++;",
+      "                            if (rebuild) rebuild();",
+      "                        }",
+      "                    })",
+      "                }",
+      "            })",
+      "        }",
+      "    });",
+      "}"
+    ]
+  },
+  "Pixel0 ExpressiveApp Entry (pzapp)": {
+    "prefix": ["pzapp", "pixel0app"],
+    "description": "Full Pixel0 main.cpp entry with ExpressiveApp, SystemChrome, and Router",
+    "body": [
+      "#include <pixelzero/base.hpp>",
+      "",
+      "using namespace pixelzero;",
+      "",
+      "static void configure_app(App& app) {",
+      "    app.configure(ExpressiveApp({",
+      "        .title = \"${1:My App}\",",
+      "        .theme = ExpressiveTheme::dark(),",
+      "        .system_chrome = {",
+      "            .ui_mode = SystemUiMode::EdgeToEdge,",
+      "            .overlay_style = SystemUiOverlayStyle::light()",
+      "        },",
+      "        .initial_route = \"/\",",
+      "        .routes = {",
+      "            {\"/\", [](const RouteArgs&) -> Widget {",
+      "                return SafeArea(Center(Text(\"Hello, Pixel0\", {.font_size = 24.0f, .weight = FontWeight::Bold})));",
+      "            }}$0",
+      "        },",
+      "        .builder = [](Widget active_screen) -> Widget {",
+      "            return Scaffold({",
+      "                .body = std::move(active_screen),",
+      "                .background_color = Color::from_rgb(0x0B0B0D)",
+      "            });",
+      "        }",
+      "    }));",
+      "}",
+      "",
+      "PIXELZERO_APP(configure_app)"
+    ]
+  },
+  "Pixel0 Router Table (pzrouter)": {
+    "prefix": ["pzrouter", "router"],
+    "description": "Declarative Pixel0 RouteTable with typed RouteArgs",
+    "body": [
+      "inline pixelzero::RouteTable app_routes() {",
+      "    using namespace pixelzero;",
+      "    return {",
+      "        {\"/\", [](const RouteArgs&) -> Widget {",
+      "            return ${1:build_home_screen}();",
+      "        }},",
+      "        {\"/${2:detail}\", [](const RouteArgs& args) -> Widget {",
+      "            const auto* id = args.as<std::string>();",
+      "            return ${3:build_detail_screen}(id ? *id : \"\");",
+      "        }}$0",
+      "    };",
+      "}"
+    ]
+  },
+  "Pixel0 Scaffold Screen (pzscaf)": {
+    "prefix": ["pzscaf", "scaffold"],
+    "description": "Scaffold wrapped in SafeArea",
+    "body": [
+      "SafeArea(",
+      "    Scaffold({",
+      "        .background_color = Color::from_rgb(0x${1:0B0B0D}),",
+      "        .body = $0",
+      "    })",
+      ")"
+    ]
+  },
+  "Pixel0 Modal Bottom Sheet (pzsheet)": {
+    "prefix": ["pzsheet", "bottomsheet"],
+    "description": "showModalBottomSheet with DraggableScrollableSheet",
+    "body": [
+      "showModalBottomSheet([]() -> Widget {",
+      "    return DraggableScrollableSheet({",
+      "        .key = \"${1:my_sheet}\",",
+      "        .title = \"${2:Options}\",",
+      "        .height_fraction = ${3:0.55f},",
+      "        .is_dark = true,",
+      "        .on_dismiss = []() { Navigator::pop(); },",
+      "        .children = {",
+      "            $0",
+      "        }",
+      "    });",
+      "});"
+    ]
+  },
+  "Pixel0 Virtualized ListViewBuilder (pzlist)": {
+    "prefix": ["pzlist", "listview"],
+    "description": "Virtualized ListViewBuilder for high-FPS large lists",
+    "body": [
+      "ListViewBuilder({",
+      "    .key = \"${1:items_list}\",",
+      "    .item_count = ${2:items.size()},",
+      "    .estimated_item_extent = ${3:64.0f},",
+      "    .gap = ${4:8.0f},",
+      "    .item_builder = [&](size_t index) -> Widget {",
+      "        $0",
+      "    }",
+      "})"
+    ]
+  },
+  "Pixel0 DraggableList (pzdrag)": {
+    "prefix": ["pzdrag", "draggablelist"],
+    "description": "Spring-animated reorderable DraggableList with edge auto-scroll",
+    "body": [
+      "DraggableList({",
+      "    .key = \"${1:reorder_list}\",",
+      "    .gap = ${2:6.0f},",
+      "    .on_drag_start = [](size_t from_idx) {",
+      "        (void)from_idx;",
+      "    },",
+      "    .on_drag_end = [](size_t from_idx, size_t to_idx) {",
+      "        $0",
+      "    },",
+      "    .children = std::move(${3:rows})",
+      "})"
+    ]
+  },
+  "Pixel0 Column (pzcol)": {
+    "prefix": ["pzcol", "col"],
+    "description": "Vertical Flex Column",
+    "body": [
+      "Column({",
+      "    .gap = ${1:8.0f},",
+      "    .cross_axis = CrossAxisAlignment::${2|Stretch,Start,Center,End|},",
+      "    .children = {",
+      "        $0",
+      "    }",
+      "})"
+    ]
+  },
+  "Pixel0 Row (pzrow)": {
+    "prefix": ["pzrow", "row"],
+    "description": "Horizontal Flex Row",
+    "body": [
+      "Row({",
+      "    .gap = ${1:10.0f},",
+      "    .cross_axis = CrossAxisAlignment::${2|Center,Start,End,Stretch|},",
+      "    .children = {",
+      "        $0",
+      "    }",
+      "})"
+    ]
+  },
+  "Pixel0 Container (pzcont)": {
+    "prefix": ["pzcont", "cont"],
+    "description": "Styled Container with padding, corner radius, and color",
+    "body": [
+      "Container({",
+      "    .padding = EdgeInsets::all(${1:14.0f}),",
+      "    .corner_radius = ${2:14.0f},",
+      "    .color = Color::from_rgb(0x${3:18181C}),",
+      "    .children = {",
+      "        $0",
+      "    }",
+      "})"
+    ]
+  },
+  "Pixel0 Button (pzbtn)": {
+    "prefix": ["pzbtn", "btn"],
+    "description": "Pill Button with spring tap feedback",
+    "body": [
+      "Button({",
+      "    .label = \"${1:Continue}\",",
+      "    .height = ${2:48.0f},",
+      "    .corner_radius = ${3:24.0f},",
+      "    .font_size = 15.0f,",
+      "    .weight = FontWeight::Bold,",
+      "    .color = Color::from_rgb(0x${4:FFFFFF}),",
+      "    .text_color = Color::from_rgb(0x${5:000000}),",
+      "    .on_tap = [${6}]() {",
+      "        $0",
+      "    }",
+      "})"
+    ]
+  },
+  "Pixel0 IconButton (pziconbtn)": {
+    "prefix": ["pziconbtn", "iconbtn"],
+    "description": "Circular IconButton with Lucide icon",
+    "body": [
+      "IconButton({",
+      "    .icon = Icons.${1|chevron_left,x,play,pause,heart,search,settings,plus,more_horizontal|},",
+      "    .width = ${2:38.0f},",
+      "    .height = ${2:38.0f},",
+      "    .color = Color{255, 255, 255, 18},",
+      "    .text_color = Color::from_rgb(0xFFFFFF),",
+      "    .on_tap = [${3}]() {",
+      "        $0",
+      "    }",
+      "})"
+    ]
+  },
+  "Pixel0 CachedNetworkImage (pzimg)": {
+    "prefix": ["pzimg", "netimg"],
+    "description": "Async LRU-cached network image with cover-crop and fallback gradient",
+    "body": [
+      "CachedNetworkImage({",
+      "    .url = ${1:artwork_url},",
+      "    .width = ${2:120.0f},",
+      "    .height = ${3:120.0f},",
+      "    .corner_radius = ${4:12.0f},",
+      "    .fallback_start = Color::from_rgb(0x282830),",
+      "    .fallback_end = Color::from_rgb(0x141418),",
+      "    .fallback_icon = Icons.${5:music}",
+      "})"
+    ]
+  },
+  "Pixel0 Text (pztext)": {
+    "prefix": ["pztext", "txt"],
+    "description": "Styled Text widget with Google Sans & overflow control",
+    "body": [
+      "Text(\"${1:Hello}\", {",
+      "    .font_size = ${2:16.0f},",
+      "    .weight = FontWeight::${3|Regular,Medium,SemiBold,Bold|},",
+      "    .color = Color::from_rgb(0x${4:FFFFFF}),",
+      "    .overflow = TextOverflow::${5|Ellipsis,Wrap,Clip|},",
+      "    .max_lines = ${6:1}",
+      "})"
+    ]
+  },
+  "Pixel0 GestureDetector (pzgesture)": {
+    "prefix": ["pzgesture", "gesture"],
+    "description": "Wrap any widget with tap / long-press gesture callbacks",
+    "body": [
+      "GestureDetector(",
+      "    GestureCallbacks{",
+      "        .on_tap = [${1}]() {",
+      "            $0",
+      "        }",
+      "    },",
+      "    ${2:std::move(child)}",
+      ")"
+    ]
+  },
+  "Pixel0 Provider Class (pzprovider)": {
+    "prefix": ["pzprovider", "provider"],
+    "description": "Reactive ChangeNotifier / Provider state class",
+    "body": [
+      "class ${1:App}Provider : public pixelzero::ChangeNotifier {",
+      "public:",
+      "    void set_${2:value}(${3:int} v) {",
+      "        ${2:value}_ = v;",
+      "        notify_listeners();",
+      "    }",
+      "    ${3:int} ${2:value}() const { return ${2:value}_; }",
+      "",
+      "private:",
+      "    ${3:int} ${2:value}_ = {};",
+      "};"
+    ]
+  },
+  "Pixel0 Navigator Push (pznav)": {
+    "prefix": ["pznav", "navpush"],
+    "description": "Push a named route with optional typed argument",
+    "body": [
+      "Navigator::push(\"/${1:route}\", ${2:std::string(\"arg\")});"
+    ]
+  },
+  "Pixel0 Toast Notification (pztoast)": {
+    "prefix": ["pztoast", "toast"],
+    "description": "Show an auto-dismissing animated Toast notification",
+    "body": [
+      "Toast::show(\"${1:Saved!}\");"
+    ]
+  }
+}

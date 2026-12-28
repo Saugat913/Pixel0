@@ -1,0 +1,401 @@
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <string_view>
+
+namespace pixelzero {
+
+struct TextSelection {
+    size_t base = 0;
+    size_t extent = 0;
+
+    [[nodiscard]] size_t start() const noexcept { return std::min(base, extent); }
+    [[nodiscard]] size_t end() const noexcept { return std::max(base, extent); }
+    [[nodiscard]] bool is_collapsed() const noexcept { return base == extent; }
+};
+
+// PixelZero-drawn TextField/TextArea controller receiving OS IME preedit, commit, and clipboard callbacks
+class TextInputController {
+public:
+    explicit TextInputController(std::string initial = "")
+        : text_(std::move(initial)), selection_{text_.size(), text_.size()} {}
+
+    void set_on_changed(std::function<void(const std::string&)> cb) {
+        on_changed_ = std::move(cb);
+    }
+
+    // OS IME preedit / composition update (e.g., CJK/accented input)
+    void on_ime_preedit(std::string_view composing) {
+        composing_text_ = std::string(composing);
+    }
+
+    // OS IME commit text at current selection
+    void on_ime_commit(std::string_view committed) {
+        composing_text_.clear();
+        replace_selection(committed);
+    }
+
+    void on_backspace() {
+        if (!composing_text_.empty()) {
+            composing_text_.pop_back();
+            return;
+        }
+        if (!selection_.is_collapsed()) {
+            replace_selection("");
+            return;
+        }
+        if (selection_.base > 0) {
+            text_.erase(selection_.base - 1, 1);
+            selection_.base -= 1;
+            selection_.extent = selection_.base;
+            if (on_changed_) on_changed_(text_);
+        }
+    }
+
+    void set_selection(size_t base, size_t extent) {
+        selection_.base = std::min(base, text_.size());
+        selection_.extent = std::min(extent, text_.size());
+    }
+
+    [[nodiscard]] std::string selected_text() const {
+        return text_.substr(selection_.start(), selection_.end() - selection_.start());
+    }
+
+    void paste(std::string_view clipboard_text) {
+        on_ime_commit(clipboard_text);
+    }
+
+    [[nodiscard]] const std::string& text() const noexcept { return text_; }
+    [[nodiscard]] const std::string& composing_text() const noexcept { return composing_text_; }
+    [[nodiscard]] TextSelection selection() const noexcept { return selection_; }
+
+    [[nodiscard]] std::string display_text() const {
+        if (composing_text_.empty()) return text_;
+        std::string out = text_;
+        out.insert(selection_.start(), composing_text_);
+        return out;
+    }
+
+private:
+    void replace_selection(std::string_view replacement) {
+        size_t s = selection_.start();
+        size_t e = selection_.end();
+        text_.replace(s, e - s, replacement);
+        size_t cursor = s + replacement.size();
+        selection_ = {cursor, cursor};
+        if (on_changed_) on_changed_(text_);
+    }
+
+    std::string text_;
+    std::string composing_text_;
+    TextSelection selection_{};
+    std::function<void(const std::string&)> on_changed_;
+};
+
+// Global OS Soft Keyboard / IME Bridge (Android InputMethodManager / ANativeActivity + iOS UIKeyInput)
+class SoftKeyboard {
+public:
+    using TextCallback = std::function<void(const std::string&)>;
+
+    static void set_platform_handlers(std::function<void()> show_fn,
+                                      std::function<void()> hide_fn,
+                                      std::function<void(size_t)> cursor_fn = {},
+                                      std::function<void(const std::string&, size_t)> sync_text_fn = {}) {
+        std::lock_guard<std::mutex> lk(mu());
+        auto& s = state();
+        s.show_fn = std::move(show_fn);
+        s.hide_fn = std::move(hide_fn);
+        s.cursor_fn = std::move(cursor_fn);
+        s.sync_text_fn = std::move(sync_text_fn);
+    }
+
+    static size_t utf8_to_utf16_index(std::string_view utf8, size_t byte_pos) noexcept {
+        size_t limit = std::min(byte_pos, utf8.size());
+        size_t u16 = 0;
+        for (size_t i = 0; i < limit; ) {
+            unsigned char c = static_cast<unsigned char>(utf8[i]);
+            if (c < 0x80) { i += 1; u16 += 1; }
+            else if ((c & 0xE0) == 0xC0) { i += 2; u16 += 1; }
+            else if ((c & 0xF0) == 0xE0) { i += 3; u16 += 1; }
+            else if ((c & 0xF8) == 0xF0) { i += 4; u16 += 2; }
+            else { i += 1; u16 += 1; }
+        }
+        return u16;
+    }
+
+    static size_t utf16_to_utf8_index(std::string_view utf8, size_t u16_pos) noexcept {
+        size_t u16 = 0;
+        size_t i = 0;
+        while (i < utf8.size() && u16 < u16_pos) {
+            unsigned char c = static_cast<unsigned char>(utf8[i]);
+            size_t adv = 1;
+            size_t u16_adv = 1;
+            if (c < 0x80) { adv = 1; u16_adv = 1; }
+            else if ((c & 0xE0) == 0xC0) { adv = 2; u16_adv = 1; }
+            else if ((c & 0xF0) == 0xE0) { adv = 3; u16_adv = 1; }
+            else if ((c & 0xF8) == 0xF0) { adv = 4; u16_adv = 2; }
+            if (i + adv > utf8.size()) break;
+            i += adv;
+            u16 += u16_adv;
+        }
+        return i;
+    }
+
+    static void focus(std::string key, std::string initial_text, TextCallback on_changed, TextCallback on_submit = {}) {
+        std::function<void()> show_fn_copy;
+        {
+            std::lock_guard<std::mutex> lk(mu());
+            auto& s = state();
+            const bool same_field = s.active && !key.empty() && s.focused_key == key;
+            s.focused_key = std::move(key);
+            s.on_changed = std::move(on_changed);
+            s.on_submit = std::move(on_submit);
+            if (same_field) {
+                return;
+            }
+            s.text = std::move(initial_text);
+            s.cursor_pos = s.text.size();
+            s.active = true;
+            show_fn_copy = s.show_fn;
+        }
+        if (show_fn_copy) show_fn_copy();
+    }
+
+    static void unfocus() {
+        std::function<void()> hide_fn_copy;
+        {
+            std::lock_guard<std::mutex> lk(mu());
+            auto& s = state();
+            if (!s.active) return;
+            s.active = false;
+            s.focused_key.clear();
+            s.cursor_pos = 0;
+            s.on_changed = nullptr;
+            s.on_submit = nullptr;
+            hide_fn_copy = s.hide_fn;
+        }
+        if (hide_fn_copy) hide_fn_copy();
+    }
+
+    static bool is_active() noexcept {
+        std::lock_guard<std::mutex> lk(mu());
+        return state().active;
+    }
+
+    static bool is_focused(std::string_view key) noexcept {
+        std::lock_guard<std::mutex> lk(mu());
+        const auto& s = state();
+        return s.active && !key.empty() && s.focused_key == key;
+    }
+
+    static std::string current_text() {
+        std::lock_guard<std::mutex> lk(mu());
+        return state().text;
+    }
+
+    static size_t cursor_pos() noexcept {
+        std::lock_guard<std::mutex> lk(mu());
+        const auto& s = state();
+        return std::min(s.cursor_pos, s.text.size());
+    }
+
+    // Move cursor from UI tap or arrow keys (UTF-8 byte offset) and sync native EditText selection!
+    static void set_cursor(size_t byte_pos, bool notify_platform = true) {
+        std::function<void(size_t)> cfn;
+        size_t u16_pos = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu());
+            auto& s = state();
+            if (!s.active) return;
+            size_t clamped = std::min(byte_pos, s.text.size());
+            // Snap to UTF-8 codepoint boundary
+            while (clamped < s.text.size() && (static_cast<unsigned char>(s.text[clamped]) & 0xC0) == 0x80) {
+                ++clamped;
+            }
+            s.cursor_pos = clamped;
+            if (notify_platform && s.cursor_fn) {
+                cfn = s.cursor_fn;
+                u16_pos = utf8_to_utf16_index(s.text, clamped);
+            }
+        }
+        if (cfn) cfn(u16_pos);
+    }
+
+    static void move_cursor_left() {
+        size_t target = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu());
+            auto& s = state();
+            if (!s.active || s.cursor_pos == 0) return;
+            size_t p = std::min(s.cursor_pos, s.text.size()) - 1;
+            while (p > 0 && (static_cast<unsigned char>(s.text[p]) & 0xC0) == 0x80) --p;
+            target = p;
+        }
+        set_cursor(target, true);
+    }
+
+    static void move_cursor_right() {
+        size_t target = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu());
+            auto& s = state();
+            if (!s.active || s.cursor_pos >= s.text.size()) return;
+            size_t p = s.cursor_pos + 1;
+            while (p < s.text.size() && (static_cast<unsigned char>(s.text[p]) & 0xC0) == 0x80) ++p;
+            target = p;
+        }
+        set_cursor(target, true);
+    }
+
+    // Atomic full-string + UTF-16 cursor sync from native Android EditText / iOS UITextField IME
+    static void set_text_and_cursor(std::string utf8, int utf16_cursor) {
+        TextCallback cb;
+        std::string txt;
+        bool text_changed = false;
+        {
+            std::lock_guard<std::mutex> lk(mu());
+            auto& s = state();
+            if (!s.active) return;
+            text_changed = (s.text != utf8);
+            s.text = std::move(utf8);
+            if (utf16_cursor >= 0) {
+                s.cursor_pos = utf16_to_utf8_index(s.text, static_cast<size_t>(utf16_cursor));
+            } else {
+                s.cursor_pos = s.text.size();
+            }
+            if (text_changed) {
+                txt = s.text;
+                cb = s.on_changed;
+            }
+        }
+        if (text_changed && cb) cb(txt);
+    }
+
+    // Full-string sync from native Android EditText / iOS UITextField IME (thread-safe, zero ghost text!)
+    static void set_text(std::string utf8) {
+        set_text_and_cursor(std::move(utf8), -1);
+    }
+
+    static void set_cursor_from_utf16(int utf16_cursor) {
+        std::lock_guard<std::mutex> lk(mu());
+        auto& s = state();
+        if (!s.active || utf16_cursor < 0) return;
+        s.cursor_pos = utf16_to_utf8_index(s.text, static_cast<size_t>(utf16_cursor));
+    }
+
+    static void commit_text(std::string_view utf8) {
+        if (utf8 == "\n" || utf8 == "\r" || utf8 == "\r\n") {
+            submit();
+            return;
+        }
+        TextCallback cb;
+        std::function<void(const std::string&, size_t)> sync_fn;
+        std::string txt;
+        size_t u16_pos = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu());
+            auto& s = state();
+            if (!s.active || utf8.empty()) return;
+            std::string filtered;
+            filtered.reserve(utf8.size());
+            for (char ch : utf8) {
+                unsigned char uc = static_cast<unsigned char>(ch);
+                if (uc >= 32 && ch != '\n' && ch != '\r') {
+                    filtered.push_back(ch);
+                }
+            }
+            if (filtered.empty()) return;
+            size_t pos = std::min(s.cursor_pos, s.text.size());
+            s.text.insert(pos, filtered);
+            s.cursor_pos = pos + filtered.size();
+            txt = s.text;
+            u16_pos = utf8_to_utf16_index(s.text, s.cursor_pos);
+            cb = s.on_changed;
+            sync_fn = s.sync_text_fn;
+        }
+        if (sync_fn) sync_fn(txt, u16_pos);
+        if (cb) cb(txt);
+    }
+
+    static void backspace() {
+        TextCallback cb;
+        std::function<void(const std::string&, size_t)> sync_fn;
+        std::string txt;
+        size_t u16_pos = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu());
+            auto& s = state();
+            if (!s.active || s.text.empty()) return;
+            size_t pos = std::min(s.cursor_pos, s.text.size());
+            if (pos == 0) return;
+            size_t start = pos - 1;
+            while (start > 0 && (static_cast<unsigned char>(s.text[start]) & 0xC0) == 0x80) {
+                --start;
+            }
+            s.text.erase(start, pos - start);
+            s.cursor_pos = start;
+            txt = s.text;
+            u16_pos = utf8_to_utf16_index(s.text, s.cursor_pos);
+            cb = s.on_changed;
+            sync_fn = s.sync_text_fn;
+        }
+        if (sync_fn) sync_fn(txt, u16_pos);
+        if (cb) cb(txt);
+    }
+
+    // Programmatic clear/replace from app UI (e.g. Clear X button) while field may still be focused
+    static void clear_text() {
+        std::function<void(const std::string&, size_t)> sync_fn;
+        {
+            std::lock_guard<std::mutex> lk(mu());
+            auto& s = state();
+            s.text.clear();
+            s.cursor_pos = 0;
+            sync_fn = s.sync_text_fn;
+        }
+        if (sync_fn) sync_fn("", 0);
+    }
+
+    static void submit() {
+        TextCallback cb;
+        std::string txt;
+        {
+            std::lock_guard<std::mutex> lk(mu());
+            auto& s = state();
+            if (!s.active) return;
+            cb = s.on_submit;
+            txt = s.text;
+        }
+        unfocus();
+        if (cb) cb(txt);
+    }
+
+private:
+    static std::mutex& mu() noexcept {
+        static std::mutex m{};
+        return m;
+    }
+    struct State {
+        bool active = false;
+        std::string focused_key{};
+        std::string text{};
+        size_t cursor_pos = 0;
+        TextCallback on_changed{};
+        TextCallback on_submit{};
+        std::function<void()> show_fn{};
+        std::function<void()> hide_fn{};
+        std::function<void(size_t)> cursor_fn{};
+        std::function<void(const std::string&, size_t)> sync_text_fn{};
+    };
+
+    static State& state() noexcept {
+        static State s{};
+        return s;
+    }
+};
+
+} // namespace pixelzero

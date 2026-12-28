@@ -1,0 +1,2678 @@
+#include "pixelzero/foundation/ui/widgets.hpp"
+#include "pixelzero/foundation/ui/navigator.hpp"
+#include "pixelzero/foundation/assets/cache_manager.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <unordered_map>
+
+namespace pixelzero {
+
+UiPipeline::UiPipeline(ExpressiveTheme theme)
+    : theme_(std::move(theme)) {
+    auto f = text_engine_.load_default_font();
+    if (f.has_value()) default_font_ = f.value();
+}
+
+void UiPipeline::set_theme(ExpressiveTheme theme) {
+    theme_ = std::move(theme);
+    if (root_.is_valid()) {
+        if (auto n = elements_.get(root_); n.has_value()) {
+            n.value()->dirty = DirtyAll;
+        }
+    }
+}
+
+void UiPipeline::mount_or_update(const Widget& root_widget) {
+    root_ = reconcile(root_, ElementId{}, root_widget);
+}
+
+ElementId UiPipeline::reconcile(ElementId existing, ElementId parent, const Widget& w) {
+    auto remove_subtree = [&](ElementId root_id) {
+        std::vector<ElementId> stack;
+        if (root_id.is_valid()) stack.push_back(root_id);
+        while (!stack.empty()) {
+            ElementId cur = stack.back();
+            stack.pop_back();
+            if (auto res = elements_.get(cur); res.has_value()) {
+                auto* n = res.value();
+                if ((n->widget.kind == WidgetKind::ScrollView || n->widget.kind == WidgetKind::ListView) && !n->widget.key.empty()) {
+                    if (persisted_scroll_offsets_.size() >= 64 && !persisted_scroll_offsets_.count(n->widget.key)) {
+                        persisted_scroll_offsets_.erase(persisted_scroll_offsets_.begin());
+                    }
+                    persisted_scroll_offsets_[n->widget.key] = n->live_scroll_offset;
+                }
+                for (ElementId c : n->children) {
+                    if (c.is_valid()) stack.push_back(c);
+                }
+                elements_.remove(cur);
+            }
+        }
+    };
+
+    ElementId id = existing;
+    bool created = false;
+    if (id.is_valid()) {
+        auto node_res = elements_.get(id);
+        if (!node_res.has_value() || node_res.value()->widget.kind != w.kind || node_res.value()->widget.key != w.key) {
+            remove_subtree(id);
+            id = ElementId{};
+        }
+    }
+
+    if (!id.is_valid()) {
+        ElementNode node;
+        node.parent = parent;
+        node.widget = w;
+        node.dirty = DirtyAll;
+        if ((w.kind == WidgetKind::ScrollView || w.kind == WidgetKind::ListView) && !w.key.empty()) {
+            if (auto it = persisted_scroll_offsets_.find(w.key); it != persisted_scroll_offsets_.end()) {
+                node.live_scroll_offset = it->second;
+            }
+        }
+        id = elements_.emplace(std::move(node));
+        elements_.get(id).value()->id = id;
+        created = true;
+    }
+
+    ElementNode* node = elements_.get(id).value();
+    if (!node->springs_initialized) {
+        node->switch_spring.value = node->switch_spring.target = w.checked ? 1.0f : 0.0f;
+        node->slide_spring.value = node->slide_spring.target = (w.sliding_indicator_pos >= 0.0f) ? w.sliding_indicator_pos : 0.0f;
+        node->springs_initialized = true;
+    } else {
+        if (id != active_switch_id_) {
+            node->switch_spring.target = w.checked ? 1.0f : 0.0f;
+        }
+        if (w.sliding_indicator_pos >= 0.0f && id != active_slide_id_) {
+            node->slide_spring.target = w.sliding_indicator_pos;
+        }
+    }
+    if (w.animate_opacity || w.icon_spin || w.draggable_sheet ||
+        w.reorderable_list || w.draggable_list_item ||
+        w.kind == WidgetKind::ScrollView || w.kind == WidgetKind::ListView ||
+        w.kind == WidgetKind::Switch || w.sliding_indicator_count > 1 ||
+        (w.kind == WidgetKind::Slider && w.slider_wavy) ||
+        w.jelly_press || w.kind == WidgetKind::Button || w.kind == WidgetKind::IconButton ||
+        w.kind == WidgetKind::FloatingActionButton) {
+        register_animated_candidate(id);
+    }
+    if (!created) {
+        // Diff properties to set only minimal dirty flags
+        bool layout_changed =
+            node->widget.width != w.width ||
+            node->widget.height != w.height ||
+            node->widget.padding.left != w.padding.left ||
+            node->widget.padding.top != w.padding.top ||
+            node->widget.padding.right != w.padding.right ||
+            node->widget.padding.bottom != w.padding.bottom ||
+            node->widget.gap != w.gap ||
+            node->widget.flex != w.flex ||
+            node->widget.translate_x != w.translate_x ||
+            node->widget.translate_y != w.translate_y ||
+            node->widget.text != w.text ||
+            node->widget.children.size() != w.children.size();
+
+        bool paint_changed =
+            node->widget.background_color != w.background_color ||
+            node->widget.foreground_color != w.foreground_color ||
+            node->widget.corner_radius != w.corner_radius ||
+            node->widget.opacity != w.opacity ||
+            node->widget.scale != w.scale ||
+            node->widget.rotation_deg != w.rotation_deg ||
+            node->widget.hero_tag != w.hero_tag ||
+            node->widget.checked != w.checked ||
+            node->widget.focused != w.focused ||
+            node->widget.placeholder != w.placeholder ||
+            node->widget.slider_value != w.slider_value ||
+            node->widget.icon != w.icon ||
+            node->widget.icon_stroke_width != w.icon_stroke_width ||
+            node->widget.glass.mode != w.glass.mode;
+
+        node->widget = w;
+        if (layout_changed) node->dirty |= (DirtyNeedsLayout | DirtyNeedsPaint | DirtyNeedsComposite);
+        else if (paint_changed) node->dirty |= (DirtyNeedsPaint | DirtyNeedsComposite);
+    }
+
+    // O(N) child reconciliation: fast unkeyed positional path (zero map/vector allocs),
+    // and O(1) index-mapped keyed path when any child has an explicit key!
+    std::vector<ElementId> old_children = std::move(node->children);
+    std::vector<ElementId> new_children;
+    new_children.reserve(w.children.size());
+
+    bool has_any_key = false;
+    for (const auto& cw : w.children) {
+        if (!cw.key.empty()) { has_any_key = true; break; }
+    }
+    if (!has_any_key) {
+        for (ElementId cid : old_children) {
+            if (auto c = elements_.get(cid); c.has_value() && !c.value()->widget.key.empty()) {
+                has_any_key = true;
+                break;
+            }
+        }
+    }
+
+    if (!has_any_key) {
+        const size_t n_new = w.children.size();
+        const size_t n_old = old_children.size();
+        for (size_t i = 0; i < n_new; ++i) {
+            ElementId match = (i < n_old) ? old_children[i] : ElementId{};
+            ElementId child_id = reconcile(match, id, w.children[i]);
+            new_children.push_back(child_id);
+            node = elements_.get(id).value();
+        }
+        if (n_old > n_new) {
+            for (size_t j = n_new; j < n_old; ++j) {
+                remove_subtree(old_children[j]);
+            }
+            node = elements_.get(id).value();
+            node->dirty |= (DirtyNeedsLayout | DirtyNeedsPaint | DirtyNeedsComposite);
+        }
+    } else {
+        std::unordered_map<std::string_view, size_t> keyed_old;
+        keyed_old.reserve(old_children.size());
+        for (size_t j = 0; j < old_children.size(); ++j) {
+            if (auto c = elements_.get(old_children[j]); c.has_value() && !c.value()->widget.key.empty()) {
+                keyed_old.emplace(c.value()->widget.key, j);
+            }
+        }
+
+        std::vector<uint8_t> used(old_children.size(), 0);
+        for (size_t i = 0; i < w.children.size(); ++i) {
+            ElementId match{};
+            if (!w.children[i].key.empty()) {
+                auto kit = keyed_old.find(w.children[i].key);
+                if (kit != keyed_old.end()) {
+                    size_t idx = kit->second;
+                    match = old_children[idx];
+                    used[idx] = 1;
+                    keyed_old.erase(kit);
+                }
+            } else if (i < old_children.size() && !used[i]) {
+                match = old_children[i];
+                used[i] = 1;
+            }
+            ElementId child_id = reconcile(match, id, w.children[i]);
+            new_children.push_back(child_id);
+            node = elements_.get(id).value();
+        }
+
+        for (size_t j = 0; j < old_children.size(); ++j) {
+            if (!used[j]) {
+                remove_subtree(old_children[j]);
+                node = elements_.get(id).value();
+                node->dirty |= (DirtyNeedsLayout | DirtyNeedsPaint | DirtyNeedsComposite);
+            }
+        }
+    }
+    node->children = std::move(new_children);
+
+    // Bubble DirtyNeedsLayout from any dirty child up through non-boundary ancestors
+    for (ElementId cid : node->children) {
+        if (auto c = elements_.get(cid); c.has_value() && (c.value()->dirty & DirtyNeedsLayout)) {
+            node->dirty |= DirtyNeedsLayout;
+            break;
+        }
+    }
+    return id;
+}
+
+Status UiPipeline::update_leaf_paint(std::string_view key, Color new_bg) {
+    // Locate node by key and mark ONLY NeedsPaint | NeedsComposite (ZERO layout dirty!)
+    ElementId found{};
+    std::function<void(ElementId)> walk = [&](ElementId id) {
+        if (found.is_valid() || !id.is_valid()) return;
+        auto res = elements_.get(id);
+        if (!res.has_value()) return;
+        if (res.value()->widget.key == key) { found = id; return; }
+        auto kids = res.value()->children;
+        for (ElementId c : kids) walk(c);
+    };
+    walk(root_);
+    if (!found.is_valid()) return Status::NotFound("Element key not found");
+    auto* node = elements_.get(found).value();
+    node->widget.background_color = new_bg;
+    node->dirty |= (DirtyNeedsPaint | DirtyNeedsComposite);
+    // Notice: parent is NOT marked NeedsLayout!
+    return Status::Ok();
+}
+
+Status UiPipeline::update_leaf_text(std::string_view key, std::string new_text) {
+    ElementId found{};
+    std::function<void(ElementId)> walk = [&](ElementId id) {
+        if (found.is_valid() || !id.is_valid()) return;
+        auto res = elements_.get(id);
+        if (!res.has_value()) return;
+        if (res.value()->widget.key == key) { found = id; return; }
+        auto kids = res.value()->children;
+        for (ElementId c : kids) walk(c);
+    };
+    walk(root_);
+    if (!found.is_valid()) return Status::NotFound("Element key not found");
+    auto* node = elements_.get(found).value();
+    node->widget.text = std::move(new_text);
+    node->dirty |= (DirtyNeedsLayout | DirtyNeedsPaint | DirtyNeedsComposite);
+
+    // Bubble NeedsLayout ONLY up to the nearest relayout boundary!
+    ElementId cur = node->parent;
+    while (cur.is_valid()) {
+        auto pres = elements_.get(cur);
+        if (!pres.has_value()) break;
+        if (pres.value()->widget.relayout_boundary) {
+            // Stop here! Relayout boundary absorbs child size changes.
+            break;
+        }
+        pres.value()->dirty |= DirtyNeedsLayout;
+        cur = pres.value()->parent;
+    }
+    return Status::Ok();
+}
+
+void UiPipeline::mark_needs_layout(ElementId id) {
+    ElementId cur = id;
+    bool first = true;
+    while (cur.is_valid()) {
+        auto r = elements_.get(cur);
+        if (!r.has_value()) break;
+        auto* n = r.value();
+        if (first) {
+            n->dirty |= (DirtyNeedsLayout | DirtyNeedsPaint);
+            first = false;
+        } else {
+            if ((n->dirty & DirtyNeedsLayout) != 0) break;
+            n->dirty |= DirtyNeedsLayout;
+        }
+        cur = n->parent;
+    }
+}
+
+void UiPipeline::update_reorder_drag_targets() {
+    if (!reorder_active_ || !active_reorder_list_id_.is_valid()) return;
+    auto lr = elements_.get(active_reorder_list_id_);
+    if (!lr.has_value()) return;
+    auto* ln = lr.value();
+
+    // Compensate for live auto-scroll so the floating item stays glued under the finger!
+    reorder_drag_dy_ = (reorder_pointer_y_ - pointer_down_y_) + (ln->live_scroll_offset - reorder_start_scroll_);
+
+    // Compute exact content-space Y under the finger for 100% drift-free slot indexing!
+    size_t min_d = ln->children.size();
+    size_t max_d = 0;
+    for (size_t idx = 0; idx < ln->children.size(); ++idx) {
+        if (auto cr = elements_.get(ln->children[idx]); cr.has_value() && cr.value()->widget.draggable_list_item) {
+            if (idx < min_d) min_d = idx;
+            if (idx > max_d) max_d = idx;
+        }
+    }
+    if (min_d >= ln->children.size() || min_d > max_d) return;
+
+    float content_y = (reorder_pointer_y_ - ln->layout_rect.y) + ln->live_scroll_offset - ln->widget.padding.top;
+    // Walk exact cumulative un-shifted heights of children to find exact target slot!
+    float accum_y = 0.0f;
+    size_t resolved_tgt = max_d;
+    for (size_t idx = 0; idx < ln->children.size(); ++idx) {
+        float h = reorder_item_stride_;
+        if (auto cr = elements_.get(ln->children[idx]); cr.has_value()) {
+            h = std::max(1.0f, cr.value()->layout_rect.h) + ln->widget.gap;
+        }
+        if (idx >= min_d && idx <= max_d) {
+            if (content_y < accum_y + h * 0.5f) {
+                resolved_tgt = idx;
+                break;
+            }
+        }
+        accum_y += h;
+    }
+    reorder_target_idx_ = std::clamp(resolved_tgt, min_d, max_d);
+
+    for (size_t idx = 0; idx < ln->children.size(); ++idx) {
+        if (auto cr = elements_.get(ln->children[idx]); cr.has_value()) {
+            float goal = 0.0f;
+            if (idx != reorder_from_idx_) {
+                if (reorder_from_idx_ < reorder_target_idx_ &&
+                    idx > reorder_from_idx_ && idx <= reorder_target_idx_) {
+                    goal = -reorder_item_stride_;
+                } else if (reorder_from_idx_ > reorder_target_idx_ &&
+                           idx >= reorder_target_idx_ && idx < reorder_from_idx_) {
+                    goal = reorder_item_stride_;
+                }
+            }
+            cr.value()->reorder_offset_spring.target = goal;
+        }
+    }
+    mark_needs_layout(active_reorder_list_id_);
+}
+
+void UiPipeline::register_animated_candidate(ElementId id) {
+    if (!id.is_valid()) return;
+    uint64_t packed = (static_cast<uint64_t>(id.generation) << 32) | static_cast<uint64_t>(id.index);
+    if (animated_candidate_keys_.insert(packed).second) {
+        animated_candidates_.push_back(id);
+    }
+}
+
+void UiPipeline::shift_subtree(ElementId id, float dx, float dy) {
+    if (!id.is_valid() || (dx == 0.0f && dy == 0.0f)) return;
+    // Iterative translation of cached layout rects (zero measurement, zero text shaping!)
+    std::vector<ElementId> stack;
+    stack.reserve(32);
+    stack.push_back(id);
+    while (!stack.empty()) {
+        ElementId cur = stack.back();
+        stack.pop_back();
+        auto r = elements_.get(cur);
+        if (!r.has_value()) continue;
+        ElementNode* n = r.value();
+        n->layout_rect.x += dx;
+        n->layout_rect.y += dy;
+        for (ElementId c : n->children) {
+            if (c.is_valid()) stack.push_back(c);
+        }
+    }
+}
+
+Size UiPipeline::layout_node(ElementId id, BoxConstraints constraints, Vec2 origin) {
+    auto res = elements_.get(id);
+    if (!res.has_value()) return {};
+    ElementNode* node = res.value();
+    origin.x += node->widget.translate_x;
+    origin.y += node->widget.translate_y;
+
+    // Apply sheet vertical drag translation when dragging DraggableScrollableSheet!
+    if (node->widget.draggable_sheet && std::abs(node->sheet_drag_spring.value) > 0.5f) {
+        origin.y += std::max(0.0f, node->sheet_drag_spring.value);
+    }
+
+    // Origin-only layout fast path: when constraints are unchanged and node is layout-clean,
+    // translate the cached subtree in O(subtree) without remeasuring or reshaping text!
+    if ((node->dirty & DirtyNeedsLayout) == 0 && node->last_constraints == constraints) {
+        float dx = origin.x - node->layout_rect.x;
+        float dy = origin.y - node->layout_rect.y;
+        if (dx != 0.0f || dy != 0.0f) {
+            shift_subtree(id, dx, dy);
+        }
+        return Size{node->layout_rect.w, node->layout_rect.h};
+    }
+
+    ++last_metrics_.nodes_laid_out;
+    ++node->layout_count;
+    node->last_constraints = constraints;
+    const Widget& w = node->widget;
+
+    Size final_size{};
+
+    switch (w.kind) {
+        case WidgetKind::Text:
+        case WidgetKind::RichText:
+        case WidgetKind::Icon: {
+            if (w.kind == WidgetKind::Icon && w.icon.is_valid()) {
+                final_size = constraints.constrain({w.width.value_or(24.0f), w.height.value_or(24.0f)});
+                break;
+            }
+            float base_fsize = w.font_size > 0.0f ? w.font_size : theme_.typography.scaled(theme_.typography.body);
+            float text_scale = (w.animate_opacity && node->anim_scale > 0.0f) ? node->anim_scale : w.scale;
+            float fsize = std::max(8.0f, base_fsize * text_scale);
+            float max_w = std::isinf(constraints.max_width) ? 0.0f : constraints.max_width;
+            float line_h = fsize * 1.24f;
+            float tw = 0.0f;
+            float th = line_h;
+
+            if (default_font_.is_valid() && !w.text.empty()) {
+                uint16_t base_px = static_cast<uint16_t>(std::max(8.0f, std::round(base_fsize)));
+                const bool is_bold_lay = (w.font_weight == FontWeight::Bold || w.font_weight == FontWeight::SemiBold);
+                const float width_scale = (fsize / static_cast<float>(base_px)) * (is_bold_lay ? 1.11f : 1.02f);
+                auto measure_str = [&](std::string_view sv) -> float {
+                    auto sh = text_engine_.shape_and_rasterize_cached(default_font_, sv, base_px);
+                    if (sh.has_value()) {
+                        line_h = std::max(line_h, sh.value()->line_height * text_scale * 1.14f);
+                        bool has_non_ascii = false;
+                        for (unsigned char ch : sv) { if (ch >= 0x80) { has_non_ascii = true; break; } }
+                        return sh.value()->total_width * width_scale * (has_non_ascii ? 1.18f : 1.0f);
+                    }
+                    return static_cast<float>(sv.size()) * fsize * 0.58f;
+                };
+
+                float full_w = measure_str(w.text);
+                if (max_w <= 1.0f || full_w <= max_w || w.text_overflow == TextOverflow::Clip ||
+                    (w.text_overflow == TextOverflow::Ellipsis && w.max_lines == 1)) {
+                    tw = (max_w > 1.0f) ? std::min(full_w, max_w) : full_w;
+                    th = line_h;
+                } else {
+                    // Word-boundary wrapping strictly inside max_w!
+                    std::vector<std::string> lines;
+                    std::string cur;
+                    size_t pos = 0;
+                    while (pos < w.text.size()) {
+                        size_t next_sp = w.text.find(' ', pos);
+                        std::string word = (next_sp == std::string::npos)
+                            ? w.text.substr(pos)
+                            : w.text.substr(pos, next_sp - pos);
+                        pos = (next_sp == std::string::npos) ? w.text.size() : (next_sp + 1);
+                        std::string cand = cur.empty() ? word : (cur + " " + word);
+                        if (!cur.empty() && measure_str(cand) > max_w) {
+                            lines.push_back(cur);
+                            cur = word;
+                        } else {
+                            cur = cand;
+                        }
+                    }
+                    if (!cur.empty()) lines.push_back(cur);
+                    if (w.max_lines > 0 && lines.size() > w.max_lines) {
+                        lines.resize(w.max_lines);
+                    }
+                    for (const auto& ln : lines) {
+                        tw = std::max(tw, std::min(max_w, measure_str(ln)));
+                    }
+                    th = line_h * static_cast<float>(std::max<size_t>(1, lines.size()));
+                }
+            }
+            final_size = constraints.constrain({tw, th});
+            break;
+        }
+
+        case WidgetKind::Button:
+        case WidgetKind::IconButton:
+        case WidgetKind::FloatingActionButton:
+        case WidgetKind::AppBar:
+        case WidgetKind::Snackbar: {
+            float fsize = w.font_size > 0.0f ? w.font_size : theme_.typography.scaled(theme_.typography.label);
+            float tw = 0.0f;
+            float th = fsize * 1.2f;
+            if (default_font_.is_valid() && !w.text.empty()) {
+                auto shaped = text_engine_.shape_and_rasterize_cached(default_font_, w.text, static_cast<uint16_t>(fsize));
+                if (shaped.has_value()) { tw = shaped.value()->total_width; th = shaped.value()->line_height; }
+                if (w.icon.is_valid()) { tw += 26.0f; th = std::max(th, 20.0f); }
+            } else if (w.icon.is_valid()) {
+                tw = 24.0f;
+                th = 24.0f;
+            }
+            float bw = w.width.value_or(w.kind == WidgetKind::AppBar ? constraints.max_width : tw + w.padding.horizontal());
+            float bh = w.height.value_or(th + w.padding.vertical());
+            final_size = constraints.constrain({bw, bh});
+            break;
+        }
+
+        case WidgetKind::Row:
+        case WidgetKind::Column:
+        case WidgetKind::Scaffold:
+        case WidgetKind::ScrollView:
+        case WidgetKind::ListView:
+        case WidgetKind::TabBar: {
+            const bool is_scroll = (w.kind == WidgetKind::ScrollView || w.kind == WidgetKind::ListView);
+            const bool is_row = (w.kind == WidgetKind::Row || w.kind == WidgetKind::TabBar || (is_scroll && w.scroll_horizontal));
+            BoxConstraints inner = constraints.deflate(w.padding);
+            float main_avail = is_row ? inner.max_width : inner.max_height;
+            float cross_avail = is_row ? inner.max_height : inner.max_width;
+            if (std::isinf(main_avail)) main_avail = 0.0f;
+
+            // Pass 1: measure non-flex children and sum flex factors
+            float fixed_main = 0.0f;
+            float total_flex = 0.0f;
+            float max_cross = 0.0f;
+            std::vector<Size> child_sizes(node->children.size());
+
+            for (size_t i = 0; i < node->children.size(); ++i) {
+                auto cres = elements_.get(node->children[i]);
+                if (!cres.has_value()) continue;
+                auto* cnode = cres.value();
+                if (!is_scroll && cnode->widget.kind == WidgetKind::Expanded && cnode->widget.flex > 0.0f) {
+                    total_flex += cnode->widget.flex;
+                } else {
+                    BoxConstraints cc = is_row
+                        ? BoxConstraints{0.0f, std::numeric_limits<float>::infinity(), 0.0f, cross_avail}
+                        : BoxConstraints{0.0f, cross_avail, 0.0f, std::numeric_limits<float>::infinity()};
+                    child_sizes[i] = layout_node(node->children[i], cc, origin);
+                    fixed_main += is_row ? child_sizes[i].width : child_sizes[i].height;
+                    max_cross = std::max(max_cross, is_row ? child_sizes[i].height : child_sizes[i].width);
+                }
+            }
+
+            float total_gaps = node->children.size() > 1 ? w.gap * static_cast<float>(node->children.size() - 1) : 0.0f;
+            float remaining_main = std::max(0.0f, main_avail - fixed_main - total_gaps);
+
+            // Pass 2: layout flex children
+            if (total_flex > 0.0f) {
+                for (size_t i = 0; i < node->children.size(); ++i) {
+                    auto cres = elements_.get(node->children[i]);
+                    if (!cres.has_value()) continue;
+                    auto* cnode = cres.value();
+                    if (cnode->widget.kind == WidgetKind::Expanded && cnode->widget.flex > 0.0f) {
+                        float share = remaining_main * (cnode->widget.flex / total_flex);
+                        BoxConstraints cc = is_row
+                            ? BoxConstraints{share, share, 0.0f, cross_avail}
+                            : BoxConstraints{0.0f, cross_avail, share, share};
+                        child_sizes[i] = layout_node(node->children[i], cc, origin);
+                        max_cross = std::max(max_cross, is_row ? child_sizes[i].height : child_sizes[i].width);
+                    }
+                }
+            }
+
+            float total_main = fixed_main + total_gaps + (total_flex > 0.0f ? remaining_main : 0.0f);
+            float w_out = is_row ? (total_main + w.padding.horizontal()) : (max_cross + w.padding.horizontal());
+            float h_out = is_row ? (max_cross + w.padding.vertical()) : (total_main + w.padding.vertical());
+            if (w.kind == WidgetKind::Scaffold || (is_scroll && !w.scroll_horizontal)) {
+                if (!std::isinf(constraints.max_width)) w_out = constraints.max_width;
+                if (!std::isinf(constraints.max_height)) h_out = constraints.max_height;
+            } else if (is_scroll && w.scroll_horizontal) {
+                if (!std::isinf(constraints.max_width)) w_out = constraints.max_width;
+            } else if (is_row && !std::isinf(constraints.max_width) &&
+                       (w.main_axis == MainAxisAlignment::SpaceBetween || w.main_axis == MainAxisAlignment::SpaceEvenly || total_flex > 0.0f)) {
+                w_out = constraints.max_width;
+            } else if (!is_row && !std::isinf(constraints.max_width) && w.cross_axis == CrossAxisAlignment::Stretch) {
+                w_out = constraints.max_width;
+            }
+            final_size = constraints.constrain({w.width.value_or(w_out), w.height.value_or(h_out)});
+
+            if (is_scroll) {
+                float content_extent = is_row ? (total_main + w.padding.horizontal()) : (total_main + w.padding.vertical());
+                float view_extent = is_row ? final_size.width : final_size.height;
+                node->max_scroll_extent = std::max(0.0f, content_extent - view_extent);
+                if (w.scroll_to_child_index >= 0 &&
+                    static_cast<size_t>(w.scroll_to_child_index) < child_sizes.size()) {
+                    float child_pos = is_row ? w.padding.left : w.padding.top;
+                    for (int32_t k = 0; k < w.scroll_to_child_index; ++k) {
+                        child_pos += (is_row ? child_sizes[static_cast<size_t>(k)].width
+                                             : child_sizes[static_cast<size_t>(k)].height) + w.gap;
+                    }
+                    float child_sz_main = is_row
+                        ? child_sizes[static_cast<size_t>(w.scroll_to_child_index)].width
+                        : child_sizes[static_cast<size_t>(w.scroll_to_child_index)].height;
+                    float offset = w.scroll_to_child_center
+                        ? (child_pos + child_sz_main * 0.5f - view_extent * 0.5f)
+                        : (child_pos - w.scroll_to_child_lead);
+                    float next_goal = std::clamp(offset, 0.0f, node->max_scroll_extent);
+                    node->resolved_auto_scroll_target = next_goal;
+                    // Synchronize auto-scroll start on the EXACT same frame as active lyric scale/opacity!
+                    if (std::abs(next_goal - node->last_auto_scroll_target) > 0.5f) {
+                        node->auto_scroll_start = node->live_scroll_offset;
+                        node->last_auto_scroll_target = next_goal;
+                        node->auto_scroll_elapsed = theme_.accessibility.reduce_motion ? 0.48f : 0.0f;
+                    }
+                } else {
+                    node->resolved_auto_scroll_target = w.auto_scroll_target;
+                }
+                if (!node->scroll_dragging && std::abs(node->scroll_velocity) < 1.0f && w.scroll_offset != 0.0f && node->live_scroll_offset == 0.0f) {
+                    node->live_scroll_offset = w.scroll_offset;
+                }
+            }
+            float eff_scroll = is_scroll ? node->live_scroll_offset : w.scroll_offset;
+
+            // Pass 3: position children (with SpaceBetween/SpaceEvenly & RTL mirroring)
+            float cursor = is_row ? (origin.x + w.padding.left - (is_scroll ? eff_scroll : 0.0f))
+                                  : (origin.y + w.padding.top - eff_scroll);
+            float inner_main = (is_row ? final_size.width - w.padding.horizontal() : final_size.height - w.padding.vertical());
+            float inner_cross = (is_row ? final_size.height - w.padding.vertical() : final_size.width - w.padding.horizontal());
+            float extra = is_scroll ? 0.0f : std::max(0.0f, inner_main - total_main);
+            float dynamic_gap = w.gap;
+            if (w.main_axis == MainAxisAlignment::Center) cursor += extra * 0.5f;
+            else if (w.main_axis == MainAxisAlignment::End) cursor += extra;
+            else if (w.main_axis == MainAxisAlignment::SpaceBetween && node->children.size() > 1) {
+                dynamic_gap += extra / static_cast<float>(node->children.size() - 1);
+            } else if (w.main_axis == MainAxisAlignment::SpaceEvenly && !node->children.empty()) {
+                float step = extra / static_cast<float>(node->children.size() + 1);
+                cursor += step;
+                dynamic_gap += step;
+            }
+
+            const bool rtl_row = is_row && w.direction == TextDirection::Rtl;
+            for (size_t idx = 0; idx < node->children.size(); ++idx) {
+                size_t i = rtl_row ? (node->children.size() - 1 - idx) : idx;
+                float cw = child_sizes[i].width;
+                float ch = child_sizes[i].height;
+                if (w.cross_axis == CrossAxisAlignment::Stretch) {
+                    if (is_row) ch = inner_cross;
+                    else cw = inner_cross;
+                }
+                float cx = is_row ? cursor : (origin.x + w.padding.left);
+                float cy = is_row ? (origin.y + w.padding.top) : cursor;
+                if (w.cross_axis == CrossAxisAlignment::Center) {
+                    if (is_row) cy += (inner_cross - ch) * 0.5f;
+                    else cx += (inner_cross - cw) * 0.5f;
+                } else if (w.cross_axis == CrossAxisAlignment::End) {
+                    if (is_row) cy += (inner_cross - ch);
+                    else cx += (inner_cross - cw);
+                }
+                // Preserve child's Pass-1 measure constraints when size didn't change (enables O(1) scroll cache hits!)
+                // AND respect child's translate_x/translate_y + live DraggableList displacement!
+                auto cres_pos = elements_.get(node->children[i]);
+                if (cres_pos.has_value() &&
+                    std::abs(cw - child_sizes[i].width) < 0.01f &&
+                    std::abs(ch - child_sizes[i].height) < 0.01f) {
+                    auto* cn = cres_pos.value();
+                    float extra_y = cn->widget.translate_y;
+                    if (reorder_active_ && id == active_reorder_list_id_) {
+                        if (node->children[i] == active_reorder_item_id_) {
+                            extra_y += reorder_drag_dy_;
+                        } else {
+                            extra_y += cn->reorder_offset_spring.value;
+                        }
+                    } else if (std::abs(cn->reorder_offset_spring.value) > 0.1f) {
+                        extra_y += cn->reorder_offset_spring.value;
+                    }
+                    float target_x = cx + cn->widget.translate_x;
+                    float target_y = cy + extra_y;
+                    float dx = target_x - cn->layout_rect.x;
+                    float dy = target_y - cn->layout_rect.y;
+                    if (dx != 0.0f || dy != 0.0f) {
+                        shift_subtree(node->children[i], dx, dy);
+                    }
+                } else {
+                    layout_node(node->children[i], BoxConstraints::tight(cw, ch), {cx, cy});
+                }
+                cursor += (is_row ? cw : ch) + dynamic_gap;
+            }
+            break;
+        }
+
+        case WidgetKind::Stack: {
+            float max_w = std::isinf(constraints.max_width) ? 0.0f : constraints.max_width;
+            float max_h = std::isinf(constraints.max_height) ? 0.0f : constraints.max_height;
+            for (ElementId cid : node->children) {
+                auto cres = elements_.get(cid);
+                if (!cres.has_value()) continue;
+                auto* cnode = cres.value();
+                Vec2 corig = origin;
+                BoxConstraints cc = BoxConstraints::loose(constraints.max_width, constraints.max_height);
+                if (cnode->widget.kind == WidgetKind::Positioned) {
+                    if (cnode->widget.pos_left) corig.x = origin.x + *cnode->widget.pos_left;
+                    if (cnode->widget.pos_top) corig.y = origin.y + *cnode->widget.pos_top;
+                } else if (cnode->widget.kind == WidgetKind::Align || cnode->widget.kind == WidgetKind::Center ||
+                           cnode->widget.kind == WidgetKind::Column) {
+                    if (!std::isinf(constraints.max_width) && !std::isinf(constraints.max_height)) {
+                        cc = BoxConstraints::tight(constraints.max_width, constraints.max_height);
+                    }
+                }
+                Size cs = layout_node(cid, cc, corig);
+                max_w = std::max(max_w, (corig.x - origin.x) + cs.width);
+                max_h = std::max(max_h, (corig.y - origin.y) + cs.height);
+            }
+            final_size = constraints.constrain({max_w, max_h});
+            break;
+        }
+
+        case WidgetKind::Center:
+        case WidgetKind::Align: {
+            Size cs{};
+            if (!node->children.empty()) {
+                cs = layout_node(node->children[0], BoxConstraints::loose(constraints.max_width, constraints.max_height), origin);
+            }
+            float aw = std::isinf(constraints.max_width) ? cs.width : constraints.max_width;
+            float ah = std::isinf(constraints.max_height) ? cs.height : constraints.max_height;
+            final_size = constraints.constrain({aw, ah});
+            if (!node->children.empty()) {
+                float dx = (final_size.width - cs.width) * 0.5f;
+                float dy = (final_size.height - cs.height) * 0.5f;
+                if (w.alignment == Alignment::TopLeft) { dx = 0.0f; dy = 0.0f; }
+                else if (w.alignment == Alignment::TopCenter) { dy = 0.0f; }
+                else if (w.alignment == Alignment::TopRight) { dx = final_size.width - cs.width; dy = 0.0f; }
+                else if (w.alignment == Alignment::BottomLeft) { dx = 0.0f; dy = final_size.height - cs.height; }
+                else if (w.alignment == Alignment::BottomCenter) { dy = final_size.height - cs.height; }
+                else if (w.alignment == Alignment::BottomRight) { dx = final_size.width - cs.width; dy = final_size.height - cs.height; }
+                layout_node(node->children[0], BoxConstraints::tight(cs.width, cs.height), {origin.x + dx, origin.y + dy});
+            }
+            break;
+        }
+
+        case WidgetKind::Divider: {
+            float dw = std::isinf(constraints.max_width) ? 0.0f : constraints.max_width;
+            final_size = constraints.constrain({w.width.value_or(dw), w.height.value_or(1.0f)});
+            break;
+        }
+
+        case WidgetKind::CircularProgress: {
+            float sz = w.width.value_or(200.0f);
+            final_size = constraints.constrain({sz, sz});
+            if (!node->children.empty()) {
+                Size cs = layout_node(node->children[0], BoxConstraints::loose(final_size.width, final_size.height), origin);
+                float dx = (final_size.width - cs.width) * 0.5f;
+                float dy = (final_size.height - cs.height) * 0.5f;
+                layout_node(node->children[0], BoxConstraints::tight(cs.width, cs.height), {origin.x + dx, origin.y + dy});
+            }
+            break;
+        }
+
+        default: {
+            // Container, Padding, SafeArea, SizedBox, Expanded, Card, Dialog, TextField, Switch, Slider, etc.
+            BoxConstraints c = constraints;
+            if ((w.kind == WidgetKind::Slider || w.kind == WidgetKind::TextField || w.kind == WidgetKind::TextArea) &&
+                !w.width.has_value() && !std::isinf(constraints.max_width)) {
+                c.min_width = constraints.max_width;
+                c.max_width = constraints.max_width;
+            }
+            if (w.width) { c.min_width = *w.width; c.max_width = *w.width; }
+            if (w.height) { c.min_height = *w.height; c.max_height = *w.height; }
+            BoxConstraints inner = c.deflate(w.padding);
+
+            Size child_sz{};
+            if (!node->children.empty()) {
+                child_sz = layout_node(node->children[0], inner, {origin.x + w.padding.left, origin.y + w.padding.top});
+            }
+            float default_w = (w.kind == WidgetKind::Slider || w.kind == WidgetKind::TextField || w.kind == WidgetKind::TextArea)
+                ? (std::isinf(constraints.max_width) ? 240.0f : constraints.max_width)
+                : (child_sz.width + w.padding.horizontal());
+            float out_w = w.width.value_or(default_w);
+            float out_h = w.height.value_or(child_sz.height + w.padding.vertical());
+            final_size = constraints.constrain({out_w, out_h});
+            break;
+        }
+    }
+
+    node->layout_rect = Rect{origin.x, origin.y, final_size.width, final_size.height};
+    node->dirty &= static_cast<uint8_t>(~DirtyNeedsLayout);
+    return final_size;
+}
+
+void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_depth, std::optional<Rect> active_clip, float inherited_opacity) {
+    auto res = elements_.get(id);
+    if (!res.has_value()) return;
+    ElementNode* node = res.value();
+    const Widget& w = node->widget;
+    float node_op = (w.animate_opacity && node->anim_opacity >= 0.0f) ? node->anim_opacity : w.opacity;
+    const float eff_opacity = std::clamp(inherited_opacity * node_op, 0.0f, 1.0f);
+    if (eff_opacity <= 0.005f) return;
+
+    // Game-engine Frustum Culling: skip painting off-screen subtrees (while preserving ElementNode state!)
+    if (active_clip.has_value()) {
+        const Rect& r = node->layout_rect;
+        if (r.bottom() < active_clip->y - 24.0f || r.y > active_clip->bottom() + 24.0f ||
+            r.right() < active_clip->x - 24.0f || r.x > active_clip->right() + 24.0f) {
+            ++last_metrics_.nodes_culled;
+            return;
+        }
+    }
+
+    ++last_metrics_.nodes_painted;
+    ++node->paint_count;
+
+    // Truly lazy visibility-driven image loading: ONLY fetch network images once the widget is on-screen!
+    if (!w.image_url.empty() && w.image_path.empty()) {
+        if (auto cached_local = CacheManager::instance().get_or_fetch(w.image_url); cached_local.has_value()) {
+            node->widget.image_path = *cached_local;
+        }
+    }
+
+    GlassStyle effective_glass = resolve_effective_glass(w.glass, theme_.accessibility, glass_depth);
+    bool is_glass = effective_glass.mode != GlassMode::None;
+    const bool dark_ui = (static_cast<int>(theme_.colors.surface.r) + theme_.colors.surface.g + theme_.colors.surface.b) < 384;
+
+    // Apply playful squash-and-stretch jelly spring + explicit scale + 300ms EaseInOut Hero morph!
+    Rect draw_rect = node->layout_rect;
+    float draw_radius = w.corner_radius;
+    const bool push_rot = std::abs(w.rotation_deg) > 0.01f;
+    if (push_rot) {
+        snap.commands.push_back(DrawCommand{
+            .type = DrawCommandType::PushRotation,
+            .bounds = Rect{draw_rect.x + draw_rect.w * 0.5f, draw_rect.y + draw_rect.h * 0.5f, 0.0f, 0.0f},
+            .icon_rotation = w.rotation_deg * 0.01745329252f
+        });
+    }
+    if (!w.hero_tag.empty()) {
+        if (Navigator::is_transitioning()) {
+            if (!node->hero_ever_painted) {
+                if (auto src = HeroRegistry::source(w.hero_tag); src.has_value()) {
+                    float dist = std::abs(src->bounds.x - draw_rect.x) + std::abs(src->bounds.y - draw_rect.y) +
+                                 std::abs(src->bounds.w - draw_rect.w) + std::abs(src->bounds.h - draw_rect.h);
+                    if (dist > 8.0f) {
+                        node->hero_flight_active = true;
+                    }
+                }
+            }
+            if (node->hero_flight_active) {
+                if (auto src = HeroRegistry::source(w.hero_tag); src.has_value()) {
+                    float t = Navigator::transition_eased();
+                    draw_rect.x = src->bounds.x + (draw_rect.x - src->bounds.x) * t;
+                    draw_rect.y = src->bounds.y + (draw_rect.y - src->bounds.y) * t;
+                    draw_rect.w = src->bounds.w + (draw_rect.w - src->bounds.w) * t;
+                    draw_rect.h = src->bounds.h + (draw_rect.h - src->bounds.h) * t;
+                    draw_radius = src->corner_radius + (draw_radius - src->corner_radius) * t;
+                }
+            }
+        } else {
+            node->hero_flight_active = false;
+            HeroRegistry::record(w.hero_tag, draw_rect, draw_radius);
+        }
+        node->hero_ever_painted = true;
+    }
+    float node_sc = (w.animate_opacity && node->anim_scale > 0.0f) ? node->anim_scale : w.scale;
+    float s = node->scale_spring.value * node_sc;
+    if (std::abs(s - 1.0f) > 0.001f) {
+        float compress = 1.0f - s; // > 0 when pressed down
+        float sx = 1.0f + compress * 0.45f; // subtle horizontal widen on press
+        float sy = 1.0f - compress * 0.85f; // vertical squash on press
+        float cx = draw_rect.x + draw_rect.w * 0.5f;
+        float cy = draw_rect.y + draw_rect.h * 0.5f;
+        draw_rect.w *= sx;
+        draw_rect.h *= sy;
+        draw_rect.x = cx - draw_rect.w * 0.5f;
+        draw_rect.y = cy - draw_rect.h * 0.5f;
+    }
+
+    if (w.kind == WidgetKind::CircularProgress) {
+        snap.commands.push_back(DrawCommand{
+            .type = DrawCommandType::CircularArc,
+            .bounds = draw_rect,
+            .fill_color = w.foreground_color.value_or(theme_.colors.primary),
+            .border_color = w.background_color.value_or(Color::from_rgb(0x2C2C2E)),
+            .opacity = w.opacity,
+            .stroke_width = w.border_width > 0.0f ? w.border_width : 8.0f,
+            .progress = w.slider_value
+        });
+    } else if (w.kind == WidgetKind::Slider && w.slider_wavy) {
+        // Exact AOSP Media Notification SquigglyProgress geometry:
+        // wavelength = 22dp, half-amplitude = 1.75dp (~26 deg max bend angle), stroke = 3.0dp, vertical pill thumb!
+        float thumb_pad = 10.0f;
+        float cy = draw_rect.y + draw_rect.h * 0.5f;
+        float usable_w = std::max(1.0f, draw_rect.w - thumb_pad * 2.0f);
+        float norm = std::clamp(w.slider_value, 0.0f, 1.0f);
+        float thumb_cx = draw_rect.x + thumb_pad + usable_w * norm;
+        Color active_c = w.foreground_color.value_or(Color::from_rgb(0xFFFFFF));
+        float ks = node->knob_spring.value;
+
+        // 1. Unplayed right straight track (clean junction from thumb)
+        float right_start = thumb_cx + 2.5f;
+        float right_end = draw_rect.right() - 2.0f;
+        if (right_end > right_start + 2.0f) {
+            float rh = 2.6f;
+            snap.commands.push_back(DrawCommand{
+                .type = DrawCommandType::RoundedRect,
+                .bounds = Rect{right_start, cy - rh * 0.5f, right_end - right_start, rh},
+                .radii = CornerRadii::all(rh * 0.5f),
+                .fill_color = dark_ui ? Color{255, 255, 255, 76} : Color{0, 0, 0, 42},
+                .opacity = eff_opacity
+            });
+        }
+
+        // 2. Played left track: exact Android Media Notification SquigglyProgress curve
+        float left_start = draw_rect.x + 2.0f;
+        float left_end = thumb_cx - 2.5f;
+        float left_len = left_end - left_start;
+        if (left_len > 2.0f) {
+            if (node->wave_amp > 0.02f && left_len > 8.0f) {
+                constexpr float kLambda = 22.0f;
+                constexpr float kTwoPi = 6.2831853f;
+                constexpr float kDot = 3.0f;
+                const float max_amp = 1.75f * node->wave_amp;
+                const float step = 1.0f;
+                for (float x = left_start; x <= left_end; x += step) {
+                    float d_start = x - left_start;
+                    float d_end = left_end - x;
+                    // Smooth taper only right next to the thumb (just like AOSP SquigglyProgress transition)
+                    float thumb_fade = std::clamp(d_end / 7.0f, 0.0f, 1.0f);
+                    float y = cy + (max_amp * thumb_fade) * std::sin(kTwoPi * (d_start / kLambda) - node->wave_phase);
+                    snap.commands.push_back(DrawCommand{
+                        .type = DrawCommandType::RoundedRect,
+                        .bounds = Rect{x - kDot * 0.5f, y - kDot * 0.5f, kDot, kDot},
+                        .radii = CornerRadii::all(kDot * 0.5f),
+                        .fill_color = active_c,
+                        .opacity = eff_opacity
+                    });
+                }
+            } else {
+                float lh = 3.0f;
+                snap.commands.push_back(DrawCommand{
+                    .type = DrawCommandType::RoundedRect,
+                    .bounds = Rect{left_start, cy - lh * 0.5f, left_len, lh},
+                    .radii = CornerRadii::all(lh * 0.5f),
+                    .fill_color = active_c,
+                    .opacity = eff_opacity
+                });
+            }
+        }
+
+        // 3. AOSP vertical rounded pill thumb
+        float tw = 4.0f * ks;
+        float th = 16.0f * ks;
+        snap.commands.push_back(DrawCommand{
+            .type = DrawCommandType::RoundedRect,
+            .bounds = Rect{thumb_cx - tw * 0.5f, cy - th * 0.5f, tw, th},
+            .radii = CornerRadii::all(tw * 0.5f),
+            .fill_color = active_c,
+            .opacity = eff_opacity
+        });
+    } else if (w.kind == WidgetKind::Slider) {
+        // Apple iOS 26/27 UIKit LiquidSlider: 6dp track + 26x18dp pill thumb that morphs into Liquid Glass on drag!
+        float track_h = 6.0f;
+        float thumb_pad = 14.0f;
+        float track_y = draw_rect.y + (draw_rect.h - track_h) * 0.5f;
+        float usable_w = std::max(1.0f, draw_rect.w - thumb_pad * 2.0f);
+        float norm = std::clamp(w.slider_value, 0.0f, 1.0f);
+        float thumb_cx = draw_rect.x + thumb_pad + usable_w * norm;
+        Color active_c = w.foreground_color.value_or(Color::from_rgb(0x0A84FF));
+
+        // Inactive full track
+        snap.commands.push_back(DrawCommand{
+            .type = DrawCommandType::RoundedRect,
+            .bounds = Rect{draw_rect.x + 2.0f, track_y, std::max(4.0f, draw_rect.w - 4.0f), track_h},
+            .radii = CornerRadii::all(track_h * 0.5f),
+            .fill_color = dark_ui ? Color{255, 255, 255, 48} : Color{0, 0, 0, 32},
+            .opacity = w.opacity
+        });
+        // Active filled left track
+        float fill_w = std::max(track_h, thumb_cx - (draw_rect.x + 2.0f));
+        snap.commands.push_back(DrawCommand{
+            .type = DrawCommandType::RoundedRect,
+            .bounds = Rect{draw_rect.x + 2.0f, track_y, fill_w, track_h},
+            .radii = CornerRadii::all(track_h * 0.5f),
+            .fill_color = active_c,
+            .opacity = w.opacity
+        });
+
+        // Thumb: opaque crisp white pill at rest -> scales 1.32x and morphs into Clear optical LiquidGlass on drag!
+        float ks = node->knob_spring.value;
+        float tw = 26.0f * ks;
+        float th = 18.0f * ks;
+        Rect thumb_r{thumb_cx - tw * 0.5f, draw_rect.y + (draw_rect.h - th) * 0.5f, tw, th};
+        if (ks > 1.06f && GlassSystemConfig::enabled()) {
+            GlassStyle lens = GlassStyle::clear(dark_ui);
+            lens.refraction.refraction_strength = 0.95f;
+            lens.lighting.specular_intensity = 0.85f;
+            lens.lighting.border_width = 1.1f;
+            lens.lighting.border_alpha = 0.55f;
+            snap.glass_regions.push_back(GlassBackdropRegion{.capture_rect = thumb_r, .blur_radius = lens.blur_radius});
+            snap.commands.push_back(DrawCommand{
+                .type = DrawCommandType::LiquidGlassPanel,
+                .bounds = thumb_r,
+                .radii = CornerRadii::all(th * 0.5f),
+                .opacity = w.opacity,
+                .glass = lens,
+                .local_touch_pos = {thumb_cx, draw_rect.y + draw_rect.h * 0.5f},
+                .local_touch_glow = std::clamp((ks - 1.0f) * 2.5f, 0.0f, 0.85f)
+            });
+        } else {
+            snap.commands.push_back(DrawCommand{
+                .type = DrawCommandType::RoundedRect,
+                .bounds = Rect{thumb_r.x, thumb_r.y + 1.5f, thumb_r.w, thumb_r.h},
+                .radii = CornerRadii::all(th * 0.5f),
+                .fill_color = Color{0, 0, 0, static_cast<uint8_t>(dark_ui ? 72 : 44)},
+                .opacity = w.opacity
+            });
+            snap.commands.push_back(DrawCommand{
+                .type = DrawCommandType::RoundedRect,
+                .bounds = thumb_r,
+                .radii = CornerRadii::all(th * 0.5f),
+                .fill_color = Color{255, 255, 255, 253},
+                .border_color = dark_ui ? Color{255, 255, 255, 185} : Color{0, 0, 0, 32},
+                .border_width = 0.9f,
+                .opacity = w.opacity
+            });
+        }
+    } else if (w.kind == WidgetKind::Checkbox) {
+        // Apple circular 24x24 checkmark control
+        Color accent = Color::from_rgb(0x0A84FF);
+        snap.commands.push_back(DrawCommand{
+            .type = DrawCommandType::RoundedRect,
+            .bounds = draw_rect,
+            .radii = CornerRadii::all(draw_rect.h * 0.5f),
+            .fill_color = w.checked ? accent : (dark_ui ? Color::from_rgb(0x2C2C2E) : Color::from_rgb(0xE5E5EA)),
+            .border_color = w.checked ? accent : (dark_ui ? Color{255, 255, 255, 56} : Color{0, 0, 0, 42}),
+            .border_width = 1.5f,
+            .opacity = w.opacity
+        });
+        if (w.checked) {
+            snap.commands.push_back(DrawCommand{
+                .type = DrawCommandType::VectorIcon,
+                .bounds = Rect{draw_rect.x + 4.5f, draw_rect.y + 4.5f, draw_rect.w - 9.0f, draw_rect.h - 9.0f},
+                .fill_color = Color::from_rgb(0xFFFFFF),
+                .opacity = w.opacity,
+                .icon_id = static_cast<uint16_t>(Icons.check.id),
+                .stroke_width = 2.6f
+            });
+        }
+    } else if (w.kind == WidgetKind::TextField || w.kind == WidgetKind::TextArea) {
+        // UIKit 46dp capsule / 20dp multiline input with optional leading icon, vertically centered text & caret!
+        Color border_c = w.focused ? Color::from_rgb(0x0A84FF) : (dark_ui ? Color{255, 255, 255, 38} : Color{0, 0, 0, 32});
+        snap.commands.push_back(DrawCommand{
+            .type = DrawCommandType::RoundedRect,
+            .bounds = draw_rect,
+            .radii = CornerRadii::all(w.corner_radius),
+            .fill_color = w.background_color.value_or(dark_ui ? Color::from_rgb(0x1C1C1E) : Color::from_rgb(0xFFFFFF)),
+            .border_color = border_c,
+            .border_width = w.border_width,
+            .opacity = w.opacity
+        });
+
+        float text_left = draw_rect.x + w.padding.left;
+        if (w.leading_icon.is_valid()) {
+            float isz = 18.0f;
+            snap.commands.push_back(DrawCommand{
+                .type = DrawCommandType::VectorIcon,
+                .bounds = Rect{text_left, draw_rect.y + (draw_rect.h - isz) * 0.5f, isz, isz},
+                .fill_color = Color::from_rgb(0x8E8E93),
+                .opacity = w.opacity,
+                .icon_id = static_cast<uint16_t>(w.leading_icon.id),
+                .stroke_width = 2.0f
+            });
+            text_left += isz + 10.0f;
+        }
+
+        const bool is_focused = w.focused || SoftKeyboard::is_focused(w.key);
+        std::string live_text = is_focused ? SoftKeyboard::current_text() : w.text;
+        std::string shown = live_text.empty() ? w.placeholder : (w.secure ? std::string(live_text.size(), '*') : live_text);
+        Color txt_c = live_text.empty() ? Color::from_rgb(0x8E8E93) : (dark_ui ? Color::from_rgb(0xFFFFFF) : Color::from_rgb(0x1C1C1E));
+        float text_adv = 0.0f;
+        float line_h = 18.0f;
+        if (!shown.empty() && default_font_.is_valid()) {
+            auto shaped = text_engine_.shape_and_rasterize_cached(default_font_, shown, 15);
+            if (shaped.has_value()) {
+                text_adv = shaped.value()->total_width;
+                line_h = shaped.value()->line_height;
+                float ty = (w.kind == WidgetKind::TextField)
+                    ? (draw_rect.y + (draw_rect.h - line_h) * 0.5f)
+                    : (draw_rect.y + w.padding.top);
+                snap.commands.push_back(DrawCommand{
+                    .type = DrawCommandType::GlyphRun,
+                    .bounds = Rect{text_left, ty,
+                                   std::max(0.0f, draw_rect.right() - w.padding.right - text_left), line_h},
+                    .fill_color = txt_c,
+                    .opacity = w.opacity,
+                    .text = shown,
+                    .font_size = 15.5f,
+                    .glyphs = shaped.value()->quads
+                });
+            }
+        }
+        if (is_focused) {
+            float caret_offset = 0.0f;
+            if (!live_text.empty()) {
+                size_t cpos = std::min(SoftKeyboard::cursor_pos(), live_text.size());
+                if (cpos == live_text.size()) {
+                    caret_offset = text_adv;
+                } else if (cpos > 0 && default_font_.is_valid()) {
+                    std::string prefix = w.secure ? std::string(cpos, '*') : live_text.substr(0, cpos);
+                    auto psh = text_engine_.shape_and_rasterize_cached(default_font_, prefix, 15);
+                    if (psh.has_value()) caret_offset = psh.value()->total_width;
+                }
+            }
+            float cx = std::min(draw_rect.right() - w.padding.right, text_left + caret_offset + 1.0f);
+            float cy = (w.kind == WidgetKind::TextField)
+                ? (draw_rect.y + (draw_rect.h - 20.0f) * 0.5f)
+                : (draw_rect.y + w.padding.top);
+            snap.commands.push_back(DrawCommand{
+                .type = DrawCommandType::RoundedRect,
+                .bounds = Rect{cx, cy, 2.0f, 20.0f},
+                .radii = CornerRadii::all(1.0f),
+                .fill_color = Color::from_rgb(0x1ED760),
+                .opacity = w.opacity
+            });
+        }
+    } else if (w.kind == WidgetKind::Switch) {
+        // Sleek iOS 26/27 spring-animated UISwitch: 58x30 capsule track with 30x24 pill thumb + jelly stretch!
+        float t = std::clamp(node->switch_spring.value, 0.0f, 1.0f);
+        Color off_c = dark_ui ? Color::from_rgb(0x39393D) : Color::from_rgb(0xE5E5EA);
+        Color on_c  = Color::from_rgb(0x30D158);
+        Color track{
+            static_cast<uint8_t>(off_c.r + (on_c.r - off_c.r) * t),
+            static_cast<uint8_t>(off_c.g + (on_c.g - off_c.g) * t),
+            static_cast<uint8_t>(off_c.b + (on_c.b - off_c.b) * t),
+            255
+        };
+        snap.commands.push_back(DrawCommand{
+            .type = DrawCommandType::RoundedRect,
+            .bounds = draw_rect,
+            .radii = CornerRadii::all(draw_rect.h * 0.5f),
+            .fill_color = track,
+            .border_color = Color{255, 255, 255, 22},
+            .border_width = 0.8f,
+            .opacity = w.opacity
+        });
+        float pad = 3.0f;
+        float ks = node->knob_spring.value;
+        float knob_h = std::max(4.0f, (draw_rect.h - pad * 2.0f) * ks);
+        float vel_stretch = std::min(6.0f, std::abs(node->switch_spring.velocity) * 0.40f);
+        float knob_w = std::min(draw_rect.w * 0.68f, (draw_rect.h - pad * 2.0f) * 1.28f * ks + vel_stretch);
+        float travel = std::max(0.0f, draw_rect.w - pad * 2.0f - knob_w);
+        float knob_x = draw_rect.x + pad + travel * t;
+        float knob_y = draw_rect.y + (draw_rect.h - knob_h) * 0.5f;
+        Rect knob_r{knob_x, knob_y, knob_w, knob_h};
+        if (ks > 1.06f && GlassSystemConfig::enabled()) {
+            // Jelly hold-and-slide morphs the Switch thumb into a crystal-clear optical Liquid Glass lens!
+            GlassStyle lens = GlassStyle::clear(dark_ui);
+            lens.refraction.refraction_strength = 1.05f;
+            lens.refraction.chromatic_aberration = 0.0f;
+            lens.lighting.specular_intensity = 0.92f;
+            lens.lighting.border_width = 1.2f;
+            lens.lighting.border_alpha = 0.72f;
+            snap.glass_regions.push_back(GlassBackdropRegion{.capture_rect = knob_r, .blur_radius = lens.blur_radius});
+            snap.commands.push_back(DrawCommand{
+                .type = DrawCommandType::LiquidGlassPanel,
+                .bounds = knob_r,
+                .radii = CornerRadii::all(knob_h * 0.5f),
+                .opacity = w.opacity,
+                .glass = lens,
+                .local_touch_pos = {knob_x + knob_w * 0.5f, knob_y + knob_h * 0.5f},
+                .local_touch_glow = std::clamp((ks - 1.0f) * 2.4f, 0.0f, 0.85f)
+            });
+        } else {
+            snap.commands.push_back(DrawCommand{
+                .type = DrawCommandType::RoundedRect,
+                .bounds = Rect{knob_x, knob_y + 1.0f, knob_w, knob_h},
+                .radii = CornerRadii::all(knob_h * 0.5f),
+                .fill_color = Color{0, 0, 0, 52},
+                .opacity = w.opacity
+            });
+            snap.commands.push_back(DrawCommand{
+                .type = DrawCommandType::RoundedRect,
+                .bounds = knob_r,
+                .radii = CornerRadii::all(knob_h * 0.5f),
+                .fill_color = Color::from_rgb(0xFFFFFF),
+                .opacity = w.opacity
+            });
+        }
+    } else if (is_glass) {
+        snap.glass_regions.push_back(GlassBackdropRegion{
+            .capture_rect = draw_rect,
+            .blur_radius = effective_glass.blur_radius,
+            .morph_group_id = effective_glass.morph_group_id,
+            .backdrop_dirty = true
+        });
+        snap.commands.push_back(DrawCommand{
+            .type = DrawCommandType::LiquidGlassPanel,
+            .bounds = draw_rect,
+            .radii = CornerRadii::all(draw_radius),
+            .fill_color = w.background_color.value_or(effective_glass.tint_color),
+            .border_color = w.border_color.value_or(theme_.colors.outline),
+            .border_width = w.border_width,
+            .opacity = eff_opacity,
+            .glass = effective_glass,
+            .local_touch_pos = node->local_touch_pos,
+            .local_touch_glow = std::clamp(node->glow_spring.value, 0.0f, 1.0f)
+        });
+    } else if (w.glass.mode != GlassMode::None) {
+        // Liquid Glass disabled system-wide: render ultra-fast single-pass elevated dark/light UIKit surface (ZERO backdrop copy!)
+        Color surface_bg = w.background_color.value_or(
+            dark_ui ? Color{22, 22, 26, 250} : Color{246, 246, 248, 250});
+        Color surface_border = w.border_color.value_or(
+            dark_ui ? Color{255, 255, 255, 34} : Color{0, 0, 0, 22});
+        snap.commands.push_back(DrawCommand{
+            .type = DrawCommandType::RoundedRect,
+            .bounds = draw_rect,
+            .radii = CornerRadii::all(draw_radius),
+            .fill_color = surface_bg,
+            .gradient_end_color = w.gradient_end_color.value_or(surface_bg),
+            .has_gradient = w.gradient_end_color.has_value(),
+            .gradient_angle_deg = w.gradient_angle_deg,
+            .border_color = surface_border,
+            .border_width = w.border_width > 0.0f ? w.border_width : 0.85f,
+            .opacity = eff_opacity
+        });
+    } else if (w.background_color.has_value() || w.kind == WidgetKind::Button ||
+               w.kind == WidgetKind::Card || w.kind == WidgetKind::Divider) {
+        Color bg = w.background_color.value_or(
+            w.kind == WidgetKind::Button ? theme_.colors.primary :
+            w.kind == WidgetKind::Checkbox && w.checked ? theme_.colors.primary :
+            theme_.colors.surface_container);
+        snap.commands.push_back(DrawCommand{
+            .type = DrawCommandType::RoundedRect,
+            .bounds = draw_rect,
+            .radii = CornerRadii::all(draw_radius),
+            .fill_color = bg,
+            .gradient_end_color = w.gradient_end_color.value_or(bg),
+            .has_gradient = w.gradient_end_color.has_value(),
+            .gradient_angle_deg = w.gradient_angle_deg,
+            .border_color = w.border_color.value_or(theme_.colors.outline),
+            .border_width = w.border_width,
+            .opacity = eff_opacity
+        });
+    }
+
+    // Spring-sliding active pill for BottomNavigationBar / SegmentedControl (works smoothly with or without Liquid Glass!)
+    if (w.sliding_indicator_count > 0) {
+        float inner_w = std::max(1.0f, draw_rect.w - w.padding.horizontal());
+        float slot_w = inner_w / static_cast<float>(w.sliding_indicator_count);
+        float slide_idx = std::clamp(node->slide_spring.value, 0.0f, static_cast<float>(w.sliding_indicator_count - 1));
+        float ks = node->knob_spring.value;
+        float pop_t = std::clamp((ks - 1.0f) / 0.38f, 0.0f, 1.0f);
+        float vel_stretch = 1.0f + std::min(0.24f, std::abs(node->slide_spring.velocity) * 0.032f);
+        float base_h = std::max(4.0f, draw_rect.h - w.padding.vertical());
+        float pill_w = slot_w * (1.0f + 0.10f * pop_t) * vel_stretch;
+        float pill_h = base_h * (1.0f + 0.12f * pop_t);
+        float slot_cx = draw_rect.x + w.padding.left + (slide_idx + 0.5f) * slot_w;
+        float bar_cy = draw_rect.y + draw_rect.h * 0.5f;
+        Rect pill_rect{slot_cx - pill_w * 0.5f, bar_cy - pill_h * 0.5f, pill_w, pill_h};
+
+        if (pop_t > 0.04f && is_glass) {
+            GlassStyle lens = GlassStyle::clear(dark_ui);
+            lens.refraction.refraction_strength = 1.25f;
+            lens.refraction.chromatic_aberration = 0.0f;
+            lens.lighting.specular_intensity = 0.95f;
+            lens.lighting.border_width = 1.3f;
+            lens.lighting.border_alpha = 0.80f;
+            lens.lighting.dim = 0.0f;
+            snap.glass_regions.push_back(GlassBackdropRegion{.capture_rect = pill_rect, .blur_radius = lens.blur_radius});
+            snap.commands.push_back(DrawCommand{
+                .type = DrawCommandType::LiquidGlassPanel,
+                .bounds = pill_rect,
+                .radii = CornerRadii::all(pill_h * 0.5f),
+                .opacity = eff_opacity,
+                .glass = lens,
+                .local_touch_pos = {slot_cx, bar_cy},
+                .local_touch_glow = pop_t * 0.72f
+            });
+        } else {
+            Color pill_fill = (pop_t > 0.04f)
+                ? w.sliding_active_color.with_alpha(static_cast<uint8_t>(44 + pop_t * 36))
+                : (dark_ui ? Color{255, 255, 255, 28} : Color{255, 255, 255, 195});
+            Color pill_border = (pop_t > 0.04f)
+                ? w.sliding_active_color.with_alpha(150)
+                : (dark_ui ? Color{255, 255, 255, 52} : Color{0, 0, 0, 20});
+            snap.commands.push_back(DrawCommand{
+                .type = DrawCommandType::RoundedRect,
+                .bounds = pill_rect,
+                .radii = CornerRadii::all(pill_h * 0.5f),
+                .fill_color = pill_fill,
+                .border_color = pill_border,
+                .border_width = 0.9f,
+                .opacity = eff_opacity
+            });
+        }
+    }
+
+    float button_content_start_x = 0.0f;
+    bool button_has_icon_and_text = (w.kind == WidgetKind::Button && w.icon.is_valid() && !w.text.empty());
+
+    if (!w.text.empty() && (w.kind == WidgetKind::Text || w.kind == WidgetKind::RichText ||
+                            w.kind == WidgetKind::Icon || w.kind == WidgetKind::Button ||
+                            w.kind == WidgetKind::AppBar || w.kind == WidgetKind::Snackbar)) {
+        float base_fsize = w.font_size > 0.0f ? w.font_size : theme_.typography.scaled(theme_.typography.body);
+        float text_scale = (w.animate_opacity && node->anim_scale > 0.0f) ? node->anim_scale : w.scale;
+        float fsize = std::max(8.0f, base_fsize * text_scale);
+        // Rasterize at CONSTANT base_fsize (100% glyph-atlas & complex-text cache hit rate!) and scale on GPU!
+        uint16_t base_px = static_cast<uint16_t>(std::max(8.0f, std::round(base_fsize)));
+        Color fg = w.foreground_color.value_or(
+            w.kind == WidgetKind::Button ? theme_.colors.on_primary : theme_.colors.on_surface);
+        fg.a = static_cast<uint8_t>(std::clamp(std::round(static_cast<float>(fg.a) * eff_opacity), 0.0f, 255.0f));
+        const bool is_bold = (w.font_weight == FontWeight::Bold || w.font_weight == FontWeight::SemiBold);
+        const float width_scale = (fsize / static_cast<float>(base_px)) * (is_bold ? 1.11f : 1.02f);
+        float avail_w = std::max(0.0f, node->layout_rect.w - w.padding.horizontal());
+        float avail_h = std::max(0.0f, node->layout_rect.h - w.padding.vertical());
+
+        auto measure_str = [&](std::string_view sv) -> float {
+            if (!default_font_.is_valid()) return static_cast<float>(sv.size()) * fsize * 0.58f;
+            auto sh = text_engine_.shape_and_rasterize_cached(default_font_, sv, base_px);
+            if (!sh.has_value()) return 0.0f;
+            bool has_non_ascii = false;
+            for (unsigned char ch : sv) { if (ch >= 0x80) { has_non_ascii = true; break; } }
+            return sh.value()->total_width * width_scale * (has_non_ascii ? 1.18f : 1.0f);
+        };
+
+        auto ellipsize_line = [&](std::string s, float max_w) -> std::string {
+            float safe_w = std::max(0.0f, max_w - 4.0f);
+            if (safe_w <= 8.0f || measure_str(s) <= safe_w) return s;
+            while (s.size() > 1) {
+                s.pop_back();
+                if (measure_str(s + "...") <= safe_w) return s + "...";
+            }
+            return "...";
+        };
+
+        if (w.kind == WidgetKind::Text || w.kind == WidgetKind::RichText) {
+            // Respect TextOverflow::Wrap (default), Ellipsis, and Clip strictly inside layout_rect!
+            const bool need_clip = (w.text_overflow == TextOverflow::Clip || w.text_overflow == TextOverflow::Ellipsis);
+            if (need_clip) {
+                snap.commands.push_back(DrawCommand{.type = DrawCommandType::PushClip, .bounds = node->layout_rect});
+            }
+
+            std::vector<std::string> lines;
+            if (avail_w > 4.0f && measure_str(w.text) > avail_w - 2.0f && w.text_overflow != TextOverflow::Clip) {
+                if (w.text_overflow == TextOverflow::Ellipsis && w.max_lines == 1) {
+                    lines.push_back(ellipsize_line(w.text, avail_w));
+                } else {
+                    std::string cur;
+                    size_t pos = 0;
+                    while (pos < w.text.size()) {
+                        size_t next_sp = w.text.find(' ', pos);
+                        std::string word = (next_sp == std::string::npos)
+                            ? w.text.substr(pos)
+                            : w.text.substr(pos, next_sp - pos);
+                        pos = (next_sp == std::string::npos) ? w.text.size() : (next_sp + 1);
+                        std::string cand = cur.empty() ? word : (cur + " " + word);
+                        if (!cur.empty() && measure_str(cand) > avail_w) {
+                            lines.push_back(cur);
+                            cur = word;
+                        } else {
+                            cur = cand;
+                        }
+                    }
+                    if (!cur.empty()) lines.push_back(cur);
+                    if (w.max_lines > 0 && lines.size() > w.max_lines) {
+                        lines.resize(w.max_lines);
+                        if (w.text_overflow == TextOverflow::Ellipsis) {
+                            lines.back() = ellipsize_line(lines.back() + " ", avail_w);
+                        }
+                    } else if (w.text_overflow == TextOverflow::Ellipsis && !lines.empty() && measure_str(lines.back()) > avail_w) {
+                        lines.back() = ellipsize_line(lines.back(), avail_w);
+                    }
+                }
+            } else {
+                lines.push_back(w.text);
+            }
+
+            float line_step = fsize * 1.24f;
+            float cur_y = node->layout_rect.y + w.padding.top;
+
+            // Compute total chars for realtime karaoke word/character sweep!
+            size_t total_chars = 0;
+            for (const auto& ln : lines) total_chars += ln.size();
+            size_t lit_chars = (w.karaoke_progress >= 0.0f)
+                ? static_cast<size_t>(std::round(std::clamp(w.karaoke_progress, 0.0f, 1.0f) * static_cast<float>(total_chars)))
+                : total_chars;
+            size_t seen_chars = 0;
+
+            for (const auto& ln : lines) {
+                if (w.karaoke_progress >= 0.0f && default_font_.is_valid()) {
+                    // Word-snapped Realtime Karaoke Sweep (99.5% TextEngine cache hit rate -> buttery 60 FPS!)
+                    size_t raw_lit = (lit_chars > seen_chars) ? std::min(ln.size(), lit_chars - seen_chars) : 0;
+                    seen_chars += ln.size();
+                    size_t ln_lit = raw_lit;
+                    if (ln_lit > 0 && ln_lit < ln.size()) {
+                        size_t sp = ln.find(' ', ln_lit);
+                        ln_lit = (sp != std::string::npos) ? (sp + 1) : ln.size();
+                    }
+
+                    std::string pre = ln.substr(0, ln_lit);
+                    std::string post = ln.substr(ln_lit);
+                    float pre_w = 0.0f;
+
+                    if (!pre.empty()) {
+                        auto sh_pre = text_engine_.shape_and_rasterize_cached(default_font_, pre, base_px);
+                        if (sh_pre.has_value()) {
+                            pre_w = sh_pre.value()->total_width * text_scale;
+                            float shaped_lh = sh_pre.value()->line_height * text_scale;
+                            line_step = std::max(line_step, shaped_lh * 1.14f);
+                            float half_lead = std::max(0.0f, (line_step - shaped_lh) * 0.5f) + shaped_lh * 0.04f;
+                            snap.commands.push_back(DrawCommand{
+                                .type = DrawCommandType::GlyphRun,
+                                .bounds = Rect{node->layout_rect.x + w.padding.left, cur_y + half_lead, pre_w, shaped_lh},
+                                .fill_color = fg,
+                                .opacity = w.opacity,
+                                .text = pre,
+                                .font_size = base_fsize,
+                                .glyph_scale = text_scale,
+                                .font_bold = is_bold,
+                                .glyphs = sh_pre.value()->quads
+                            });
+                        }
+                    }
+                    if (!post.empty()) {
+                        auto sh_post = text_engine_.shape_and_rasterize_cached(default_font_, post, base_px);
+                        if (sh_post.has_value()) {
+                            float shaped_lh = sh_post.value()->line_height * text_scale;
+                            line_step = std::max(line_step, shaped_lh * 1.14f);
+                            float half_lead = std::max(0.0f, (line_step - shaped_lh) * 0.5f) + shaped_lh * 0.04f;
+                            snap.commands.push_back(DrawCommand{
+                                .type = DrawCommandType::GlyphRun,
+                                .bounds = Rect{node->layout_rect.x + w.padding.left + pre_w, cur_y + half_lead, std::max(0.0f, avail_w - pre_w), shaped_lh},
+                                .fill_color = fg.with_alpha(static_cast<uint8_t>(fg.a * 0.40f)),
+                                .opacity = w.opacity,
+                                .text = post,
+                                .font_size = base_fsize,
+                                .glyph_scale = text_scale,
+                                .font_bold = is_bold,
+                                .glyphs = sh_post.value()->quads
+                            });
+                        }
+                    }
+                } else {
+                    DrawCommand cmd{
+                        .type = DrawCommandType::GlyphRun,
+                        .bounds = Rect{node->layout_rect.x + w.padding.left, cur_y, avail_w, line_step},
+                        .fill_color = fg,
+                        .opacity = w.opacity,
+                        .text = ln,
+                        .font_size = base_fsize,
+                        .glyph_scale = text_scale,
+                        .font_bold = is_bold
+                    };
+                    if (default_font_.is_valid()) {
+                        auto shaped = text_engine_.shape_and_rasterize_cached(default_font_, ln, base_px);
+                        if (shaped.has_value()) {
+                            float shaped_lh = shaped.value()->line_height * text_scale;
+                            line_step = std::max(line_step, shaped_lh * 1.14f);
+                            // Distribute extra line-height leading evenly (CSS/Flutter half-leading + optical cap center)
+                            float half_lead = std::max(0.0f, (line_step - shaped_lh) * 0.5f) + shaped_lh * 0.04f;
+                            cmd.bounds.y = cur_y + half_lead;
+                            cmd.bounds.h = shaped_lh;
+                            cmd.glyphs = shaped.value()->quads;
+                        }
+                    }
+                    snap.commands.push_back(std::move(cmd));
+                }
+                cur_y += line_step;
+            }
+            if (need_clip) {
+                snap.commands.push_back(DrawCommand{.type = DrawCommandType::PopClip});
+            }
+        } else {
+            DrawCommand cmd{
+                .type = DrawCommandType::GlyphRun,
+                .bounds = Rect{node->layout_rect.x + w.padding.left, node->layout_rect.y + w.padding.top, avail_w, avail_h},
+                .fill_color = fg,
+                .opacity = w.opacity,
+                .text = w.text,
+                .font_size = base_fsize,
+                .glyph_scale = text_scale,
+                .font_bold = is_bold
+            };
+            if (default_font_.is_valid()) {
+                auto shaped = text_engine_.shape_and_rasterize_cached(default_font_, w.text, base_px);
+                if (shaped.has_value()) {
+                    if (w.kind == WidgetKind::Button) {
+                        float total_content_w = shaped.value()->total_width * text_scale + (button_has_icon_and_text ? 26.0f : 0.0f);
+                        button_content_start_x = node->layout_rect.x + (node->layout_rect.w - total_content_w) * 0.5f;
+                        cmd.bounds.x = button_content_start_x + (button_has_icon_and_text ? 26.0f : 0.0f);
+                        cmd.bounds.y = node->layout_rect.y + (node->layout_rect.h - shaped.value()->line_height * text_scale) * 0.5f;
+                    }
+                    cmd.glyphs = shaped.value()->quads;
+                }
+            }
+            snap.commands.push_back(std::move(cmd));
+        }
+    }
+
+    if (w.icon.is_valid()) {
+        Color fg = w.foreground_color.value_or(
+            (w.kind == WidgetKind::Button || w.kind == WidgetKind::IconButton || w.kind == WidgetKind::FloatingActionButton)
+                ? theme_.colors.on_primary
+                : theme_.colors.on_surface);
+        Rect icon_rect{};
+        if (w.kind == WidgetKind::Icon) {
+            icon_rect = node->layout_rect;
+        } else if (button_has_icon_and_text) {
+            icon_rect = Rect{
+                button_content_start_x,
+                node->layout_rect.y + (node->layout_rect.h - 18.0f) * 0.5f,
+                18.0f,
+                18.0f
+            };
+        } else {
+            float isz = (w.kind == WidgetKind::IconButton) ? std::min(22.0f, std::max(16.0f, node->layout_rect.w - 18.0f)) : 24.0f;
+            icon_rect = Rect{
+                node->layout_rect.x + (node->layout_rect.w - isz) * 0.5f,
+                node->layout_rect.y + (node->layout_rect.h - isz) * 0.5f,
+                isz,
+                isz
+            };
+        }
+        snap.commands.push_back(DrawCommand{
+            .type = DrawCommandType::VectorIcon,
+            .bounds = icon_rect,
+            .fill_color = fg,
+            .opacity = eff_opacity,
+            .icon_id = static_cast<uint16_t>(w.icon.id),
+            .stroke_width = w.icon_stroke_width,
+            .icon_rotation = w.icon_spin ? node->icon_spin_rad : 0.0f
+        });
+    }
+
+    if (!w.image_path.empty() || (w.kind == WidgetKind::Image && w.image_texture.is_valid())) {
+        snap.commands.push_back(DrawCommand{
+            .type = DrawCommandType::ImageQuad,
+            .bounds = draw_rect,
+            .radii = CornerRadii::all(draw_radius),
+            .opacity = eff_opacity,
+            .texture = w.image_texture,
+            .image_path = w.image_path
+        });
+    }
+
+    if (node->dirty & (DirtyNeedsPaint | DirtyNeedsComposite)) {
+        snap.damage_rects.push_back(node->layout_rect);
+    }
+
+    node->dirty &= static_cast<uint8_t>(~(DirtyNeedsPaint | DirtyNeedsComposite));
+
+    const bool clip_children = (w.kind == WidgetKind::ScrollView || w.kind == WidgetKind::ListView);
+    std::optional<Rect> child_clip = active_clip;
+    if (clip_children) {
+        snap.commands.push_back(DrawCommand{.type = DrawCommandType::PushClip, .bounds = node->layout_rect});
+        child_clip = node->layout_rect;
+    }
+
+    const size_t cmd_before_children = snap.commands.size();
+    uint32_t next_glass_depth = is_glass ? (glass_depth + 1) : glass_depth;
+
+    // Game-engine Occlusion Culling for Stack: if an upper layer opaquely covers the viewport,
+    // skip painting completely occluded layers underneath (while keeping all ElementNode states alive!).
+    size_t start_child = 0;
+    if (w.kind == WidgetKind::Stack && node->children.size() > 1 && active_clip.has_value()) {
+        for (size_t i = node->children.size(); i-- > 1; ) {
+            if (auto cres = elements_.get(node->children[i]); cres.has_value()) {
+                const auto* cn = cres.value();
+                const auto& cw = cn->widget;
+                bool opaque_bg = cw.background_color.has_value() && cw.background_color->a >= 250 && cw.opacity >= 0.99f;
+                bool covers_view = (cn->layout_rect.x <= active_clip->x + 1.0f &&
+                                    cn->layout_rect.y <= active_clip->y + 1.0f &&
+                                    cn->layout_rect.right() >= active_clip->right() - 1.0f &&
+                                    cn->layout_rect.bottom() >= active_clip->bottom() - 1.0f);
+                if (opaque_bg && covers_view && cw.glass.mode == GlassMode::None) {
+                    start_child = i;
+                    last_metrics_.nodes_occluded += static_cast<uint32_t>(i);
+                    break;
+                }
+            }
+        }
+    }
+    if (reorder_active_ && id == active_reorder_list_id_ && active_reorder_item_id_.is_valid()) {
+        // 1) Draw glowing drop-slot placeholder at the live target index so user sees exact landing spot!
+        if (reorder_target_idx_ < node->children.size()) {
+            if (auto item_r = elements_.get(active_reorder_item_id_); item_r.has_value()) {
+                float slot_h = item_r.value()->layout_rect.h;
+                float accum_slot_y = 0.0f;
+                for (size_t k = 0; k < reorder_target_idx_; ++k) {
+                    if (auto kr = elements_.get(node->children[k]); kr.has_value()) {
+                        accum_slot_y += std::max(1.0f, kr.value()->layout_rect.h) + w.gap;
+                    }
+                }
+                float slot_y = node->layout_rect.y + w.padding.top - node->live_scroll_offset + accum_slot_y;
+                Rect slot_r{
+                    node->layout_rect.x + w.padding.left + 2.0f,
+                    slot_y + 2.0f,
+                    std::max(10.0f, node->layout_rect.w - w.padding.horizontal() - 4.0f),
+                    std::max(10.0f, slot_h - 4.0f)
+                };
+                snap.commands.push_back(DrawCommand{
+                    .type = DrawCommandType::RoundedRect,
+                    .bounds = slot_r,
+                    .radii = CornerRadii::all(12.0f),
+                    .fill_color = Color{30, 215, 96, 28},
+                    .border_color = Color{30, 215, 96, 155},
+                    .border_width = 1.4f,
+                    .opacity = eff_opacity
+                });
+            }
+        }
+        // 2) Paint all non-dragged children first (smoothly displaced out of the way!)
+        for (size_t ci = start_child; ci < node->children.size(); ++ci) {
+            if (node->children[ci] == active_reorder_item_id_) continue;
+            paint_node(node->children[ci], snap, next_glass_depth, child_clip, eff_opacity);
+        }
+        // 3) Paint the floating dragged DraggableListItem LAST on top with elevation shadow & highlight!
+        if (auto item_r = elements_.get(active_reorder_item_id_); item_r.has_value()) {
+            Rect dr = item_r.value()->layout_rect;
+            snap.commands.push_back(DrawCommand{
+                .type = DrawCommandType::RoundedRect,
+                .bounds = Rect{dr.x - 2.0f, dr.y + 4.0f, dr.w + 4.0f, dr.h + 2.0f},
+                .radii = CornerRadii::all(14.0f),
+                .fill_color = Color{0, 0, 0, 125},
+                .opacity = eff_opacity
+            });
+            snap.commands.push_back(DrawCommand{
+                .type = DrawCommandType::RoundedRect,
+                .bounds = Rect{dr.x - 2.0f, dr.y - 1.0f, dr.w + 4.0f, dr.h + 2.0f},
+                .radii = CornerRadii::all(13.0f),
+                .fill_color = Color{38, 38, 46, 238},
+                .border_color = Color{30, 215, 96, 220},
+                .border_width = 1.4f,
+                .opacity = eff_opacity
+            });
+            paint_node(active_reorder_item_id_, snap, next_glass_depth, child_clip, eff_opacity);
+        }
+    } else {
+        for (size_t ci = start_child; ci < node->children.size(); ++ci) {
+            paint_node(node->children[ci], snap, next_glass_depth, child_clip, eff_opacity);
+        }
+    }
+
+    // Live hover accent tinting: whichever tab icon/label the BottomNavBar jelly knob hovers over gets accent color!
+    if (w.sliding_indicator_count > 1 && id == active_slide_id_) {
+        float inner_w = std::max(1.0f, draw_rect.w - w.padding.horizontal());
+        float slot_w = inner_w / static_cast<float>(w.sliding_indicator_count);
+        float slide_idx = std::clamp(node->slide_spring.value, 0.0f, static_cast<float>(w.sliding_indicator_count - 1));
+        float knob_cx = draw_rect.x + w.padding.left + (slide_idx + 0.5f) * slot_w;
+        float half_w = slot_w * 0.55f;
+        for (size_t ci = cmd_before_children; ci < snap.commands.size(); ++ci) {
+            auto& c = snap.commands[ci];
+            if (c.type == DrawCommandType::VectorIcon || c.type == DrawCommandType::GlyphRun) {
+                float cx = c.bounds.x + c.bounds.w * 0.5f;
+                if (std::abs(cx - knob_cx) <= half_w) {
+                    c.fill_color = w.sliding_active_color;
+                } else {
+                    c.fill_color = Color::from_rgb(0xAEAEB2);
+                }
+            }
+        }
+    }
+
+    // Spring Pull-to-Refresh indicator: rotates proportionally while pulling, spins while fetching, fades up on done!
+    if ((w.kind == WidgetKind::ScrollView || w.kind == WidgetKind::ListView) &&
+        !w.scroll_horizontal && w.on_refresh) {
+        float pull = std::max(0.0f, -node->live_scroll_offset);
+        if (pull > 1.5f || w.scroll_is_refreshing || node->ptr_fade > 0.02f) {
+            constexpr float kThresh = 56.0f;
+            float prog = std::clamp(pull / kThresh, 0.0f, 1.0f);
+            float alpha = w.scroll_is_refreshing
+                ? 1.0f
+                : (node->scroll_dragging ? prog : std::min(prog, node->ptr_fade));
+            if (alpha > 0.02f) {
+                float badge_sz = 38.0f;
+                float cx = draw_rect.x + draw_rect.w * 0.5f;
+                float cy = draw_rect.y + 4.0f + std::min(pull * 0.58f, 34.0f);
+                Rect badge_r{cx - badge_sz * 0.5f, cy - badge_sz * 0.5f, badge_sz, badge_sz};
+                snap.commands.push_back(DrawCommand{
+                    .type = DrawCommandType::RoundedRect,
+                    .bounds = badge_r,
+                    .radii = CornerRadii::all(badge_sz * 0.5f),
+                    .fill_color = Color{28, 28, 34, 238},
+                    .border_color = Color{255, 255, 255, 38},
+                    .border_width = 0.9f,
+                    .opacity = eff_opacity * alpha
+                });
+                float isz = 20.0f;
+                float rot = (w.scroll_is_refreshing || !node->scroll_dragging)
+                    ? node->ptr_spin_rad
+                    : (pull / kThresh) * 6.2831853f;
+                Color ic = (w.scroll_is_refreshing || pull >= kThresh)
+                    ? Color::from_rgb(0x1ED760)
+                    : Color::from_rgb(0xFFFFFF);
+                snap.commands.push_back(DrawCommand{
+                    .type = DrawCommandType::VectorIcon,
+                    .bounds = Rect{cx - isz * 0.5f, cy - isz * 0.5f, isz, isz},
+                    .fill_color = ic,
+                    .opacity = eff_opacity * alpha,
+                    .icon_id = static_cast<uint16_t>(Icons.loader.id),
+                    .stroke_width = 2.2f,
+                    .icon_rotation = rot
+                });
+            }
+        }
+    }
+
+    if (clip_children) {
+        snap.commands.push_back(DrawCommand{.type = DrawCommandType::PopClip});
+    }
+    if (push_rot) {
+        snap.commands.push_back(DrawCommand{.type = DrawCommandType::PopRotation});
+    }
+}
+
+void UiPipeline::build_frame_into(uint32_t viewport_w, uint32_t viewport_h, FrameSnapshot& snap) {
+    last_metrics_ = PipelineFrameMetrics{};
+    last_metrics_.total_elements = static_cast<uint32_t>(elements_.size());
+
+    snap.frame_index = ++frame_counter_;
+    snap.viewport_width = viewport_w;
+    snap.viewport_height = viewport_h;
+    snap.clear_color = theme_.colors.surface;
+    snap.commands.clear();
+    snap.damage_rects.clear();
+    snap.glass_regions.clear();
+    if (snap.commands.capacity() < last_cmd_count_ + 64) {
+        snap.commands.reserve(last_cmd_count_ + 64);
+    }
+
+    if (root_.is_valid()) {
+        auto t0 = std::chrono::steady_clock::now();
+        layout_node(root_, BoxConstraints::tight(static_cast<float>(viewport_w), static_cast<float>(viewport_h)), {0.0f, 0.0f});
+        auto t1 = std::chrono::steady_clock::now();
+        // Root viewport frustum clip enables game-engine occlusion & frustum culling across the entire tree!
+        paint_node(root_, snap, 0, Rect{0.0f, 0.0f, static_cast<float>(viewport_w), static_cast<float>(viewport_h)});
+        auto t2 = std::chrono::steady_clock::now();
+        last_metrics_.layout_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
+        last_metrics_.paint_ms  = std::chrono::duration<float, std::milli>(t2 - t1).count();
+    }
+    last_cmd_count_ = static_cast<uint32_t>(snap.commands.size());
+}
+
+FrameSnapshot UiPipeline::build_frame(uint32_t viewport_w, uint32_t viewport_h) {
+    FrameSnapshot snap;
+    build_frame_into(viewport_w, viewport_h, snap);
+    return snap;
+}
+
+static bool is_opaque_hit_surface(const Widget& w) noexcept {
+    if (w.blocks_hit_test) return true;
+    if (w.background_color.has_value() && w.background_color->a > 0) return true;
+    if (w.glass.mode != GlassMode::None) return true;
+    if (!w.image_path.empty() || w.image_texture.is_valid()) return true;
+    if (w.border_width > 0.0f && w.border_color.has_value() && w.border_color->a > 0) return true;
+    if (w.gestures.on_tap || w.gestures.on_double_tap || w.gestures.on_long_press ||
+        w.gestures.on_pan || w.gestures.on_horizontal_drag || w.gestures.on_vertical_drag ||
+        w.gestures.on_scroll || w.on_slide_select || w.reorder_handle) {
+        return true;
+    }
+    switch (w.kind) {
+        case WidgetKind::Button:
+        case WidgetKind::IconButton:
+        case WidgetKind::FloatingActionButton:
+        case WidgetKind::Slider:
+        case WidgetKind::Switch:
+        case WidgetKind::Checkbox:
+        case WidgetKind::TextField:
+        case WidgetKind::TextArea:
+        case WidgetKind::TabBar:
+        case WidgetKind::Dialog:
+        case WidgetKind::BottomSheet:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void UiPipeline::collect_hit_chain(ElementId id, float px, float py, std::vector<GestureArena::Competitor>& out) {
+    std::function<bool(ElementId)> walk = [&](ElementId cur_id) -> bool {
+        auto res = elements_.get(cur_id);
+        if (!res.has_value()) return false;
+        ElementNode* node = res.value();
+        if (!node->layout_rect.contains(px, py)) return false;
+
+        bool child_occluded = false;
+        // Depth-first reverse so topmost Stack child is tested first; higher Stack surfaces automatically occlude lower layers!
+        for (auto it = node->children.rbegin(); it != node->children.rend(); ++it) {
+            if (walk(*it)) {
+                child_occluded = true;
+                if (node->widget.kind == WidgetKind::Stack) break;
+            }
+        }
+
+        const auto& g = node->widget.gestures;
+        bool has_tap = static_cast<bool>(g.on_tap) || static_cast<bool>(g.on_double_tap) || static_cast<bool>(g.on_long_press);
+        bool has_drag = static_cast<bool>(g.on_pan) || static_cast<bool>(g.on_horizontal_drag) || static_cast<bool>(g.on_vertical_drag);
+        bool has_scroll = static_cast<bool>(g.on_scroll);
+        if (has_tap || has_drag || has_scroll) {
+            out.push_back(GestureArena::Competitor{
+                .target = cur_id,
+                .callbacks = g,
+                .accepts_tap = has_tap,
+                .accepts_drag = has_drag,
+                .accepts_scroll = has_scroll
+            });
+        }
+        return child_occluded || is_opaque_hit_surface(node->widget);
+    };
+    walk(id);
+}
+
+void UiPipeline::dispatch_scroll(float x, float y, float dx, float dy) {
+    if (!root_.is_valid()) return;
+    auto find_scroll = [&](auto&& pred) -> ElementId {
+        ElementId hit{};
+        std::function<bool(ElementId)> rec = [&](ElementId id) -> bool {
+            if (hit.is_valid() || !id.is_valid()) return false;
+            auto res = elements_.get(id);
+            if (!res.has_value()) return false;
+            const auto* n = res.value();
+            if (!n->layout_rect.contains(x, y)) return false;
+            bool child_occluded = false;
+            for (auto it = n->children.rbegin(); it != n->children.rend(); ++it) {
+                if (rec(*it)) {
+                    child_occluded = true;
+                    if (hit.is_valid()) return true;
+                    if (n->widget.kind == WidgetKind::Stack) break;
+                }
+            }
+            if (!hit.is_valid() && pred(*n)) hit = id;
+            return hit.is_valid() || child_occluded || is_opaque_hit_surface(n->widget);
+        };
+        rec(root_);
+        return hit;
+    };
+    const bool prefer_horiz = std::abs(dx) > std::abs(dy);
+    ElementId target = find_scroll([prefer_horiz](const ElementNode& n) {
+        return (n.widget.kind == WidgetKind::ScrollView || n.widget.kind == WidgetKind::ListView) &&
+               n.widget.scroll_horizontal == prefer_horiz;
+    });
+    if (!target.is_valid()) {
+        target = find_scroll([](const ElementNode& n) {
+            return (n.widget.kind == WidgetKind::ScrollView || n.widget.kind == WidgetKind::ListView);
+        });
+    }
+    if (!target.is_valid()) return;
+    if (auto res = elements_.get(target); res.has_value()) {
+        auto* sn = res.value();
+        float delta = sn->widget.scroll_horizontal ? (dx * 88.0f) : (dy * 88.0f);
+        float base = sn->has_wheel_target ? sn->wheel_target_scroll : sn->live_scroll_offset;
+        sn->wheel_target_scroll = std::clamp(base - delta, 0.0f, std::max(0.0f, sn->max_scroll_extent));
+        sn->has_wheel_target = true;
+        sn->scroll_velocity = 0.0f;
+        sn->user_scroll_hold_sec = 2.8f;
+        mark_needs_layout(target);
+    }
+}
+
+void UiPipeline::dispatch_pointer(const PointerEvent& ev) {
+    // Helper: find innermost hit element matching predicate, with automatic Stack Z-index occlusion!
+    auto find_innermost = [&](float px, float py, auto&& pred) -> ElementId {
+        ElementId hit{};
+        std::function<bool(ElementId)> rec = [&](ElementId id) -> bool {
+            if (hit.is_valid() || !id.is_valid()) return false;
+            auto res = elements_.get(id);
+            if (!res.has_value()) return false;
+            const auto* n = res.value();
+            if (!n->layout_rect.contains(px, py)) return false;
+            bool child_occluded = false;
+            for (auto it = n->children.rbegin(); it != n->children.rend(); ++it) {
+                if (rec(*it)) {
+                    child_occluded = true;
+                    if (hit.is_valid()) return true;
+                    if (n->widget.kind == WidgetKind::Stack) break;
+                }
+            }
+            if (!hit.is_valid() && pred(*n)) hit = id;
+            return hit.is_valid() || child_occluded || is_opaque_hit_surface(n->widget);
+        };
+        rec(root_);
+        return hit;
+    };
+
+    auto scrub_slider = [&](ElementNode* sn, float px) {
+        float pad = 14.0f;
+        float uw = std::max(1.0f, sn->layout_rect.w - pad * 2.0f);
+        float norm = std::clamp((px - (sn->layout_rect.x + pad)) / uw, 0.0f, 1.0f);
+        sn->widget.slider_value = norm;
+        sn->dirty |= DirtyNeedsPaint;
+        if (sn->widget.gestures.on_horizontal_drag) {
+            sn->widget.gestures.on_horizontal_drag(norm);
+        }
+    };
+
+    auto scrub_slide_bar = [&](ElementNode* bn, float px, bool fire_cb) {
+        uint32_t n = bn->widget.sliding_indicator_count;
+        if (n == 0) return;
+        float inner_w = std::max(1.0f, bn->layout_rect.w - bn->widget.padding.horizontal());
+        float slot_w = inner_w / static_cast<float>(n);
+        float pos = std::clamp((px - (bn->layout_rect.x + bn->widget.padding.left)) / slot_w - 0.5f,
+                               0.0f, static_cast<float>(n - 1));
+        bn->slide_spring.target = pos;
+        bn->dirty |= DirtyNeedsPaint;
+        int rounded = std::clamp(static_cast<int>(std::round(pos)), 0, static_cast<int>(n - 1));
+        if (fire_cb && rounded != last_slide_idx_) {
+            last_slide_idx_ = rounded;
+            if (bn->widget.on_slide_select) {
+                bn->widget.on_slide_select(static_cast<size_t>(rounded));
+            }
+        }
+    };
+
+    if (ev.type == PointerEventType::Down) {
+        pointer_down_x_ = ev.x;
+        pointer_down_y_ = ev.y;
+        last_pointer_x_ = ev.x;
+        last_pointer_y_ = ev.y;
+        last_pointer_ms_ = ev.timestamp_ms;
+        pointer_dragged_ = false;
+        switch_dragged_ = false;
+        active_slider_id_ = ElementId{};
+        active_switch_id_ = ElementId{};
+        active_slide_id_ = ElementId{};
+        active_sheet_id_ = ElementId{};
+        active_scroll_id_ = ElementId{};
+        active_reorder_id_ = ElementId{};
+        active_reorder_list_id_ = ElementId{};
+        active_reorder_item_id_ = ElementId{};
+        reorder_drag_dy_ = 0.0f;
+        reorder_active_ = false;
+        reorder_hold_sec_ = 0.0f;
+        last_slide_idx_ = -1;
+
+        // 0) TextField IME focus management: focus tapped TextField, or unfocus if tapped elsewhere
+        ElementId tf_hit = find_innermost(ev.x, ev.y, [](const ElementNode& n) {
+            return n.widget.kind == WidgetKind::TextField || n.widget.kind == WidgetKind::TextArea;
+        });
+        if (tf_hit.is_valid()) {
+            if (auto res = elements_.get(tf_hit); res.has_value()) {
+                auto* tnode = res.value();
+                const auto& tw = tnode->widget;
+                const bool was_focused = SoftKeyboard::is_focused(tw.key);
+                SoftKeyboard::focus(tw.key, tw.text, tw.on_text_changed, tw.on_text_submit);
+                // Tap-to-position cursor at exact character under finger!
+                std::string cur_txt = SoftKeyboard::current_text();
+                if (!cur_txt.empty() && default_font_.is_valid()) {
+                    float text_left = tnode->layout_rect.x + tw.padding.left;
+                    if (tw.leading_icon.is_valid()) text_left += 18.0f + 10.0f;
+                    float rel_x = ev.x - text_left;
+                    size_t best_byte = 0;
+                    float best_dist = std::abs(rel_x);
+                    size_t byte_i = 0;
+                    while (byte_i < cur_txt.size()) {
+                        unsigned char c = static_cast<unsigned char>(cur_txt[byte_i]);
+                        size_t adv = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0 ? 2 : ((c & 0xF0) == 0xE0 ? 3 : 4));
+                        byte_i = std::min(cur_txt.size(), byte_i + adv);
+                        std::string pref = tw.secure ? std::string(byte_i, '*') : cur_txt.substr(0, byte_i);
+                        auto psh = text_engine_.shape_and_rasterize_cached(default_font_, pref, 15);
+                        float pw = psh.has_value() ? psh.value()->total_width : 0.0f;
+                        float d = std::abs(rel_x - pw);
+                        if (d <= best_dist) {
+                            best_dist = d;
+                            best_byte = byte_i;
+                        }
+                    }
+                    SoftKeyboard::set_cursor(best_byte, true);
+                } else if (!was_focused) {
+                    SoftKeyboard::set_cursor(0, true);
+                }
+                tnode->dirty |= DirtyNeedsPaint;
+            }
+        } else if (SoftKeyboard::is_active()) {
+            SoftKeyboard::unfocus();
+        }
+
+        // 0b) Long-press drag reorder handle inside DraggableList (quick tap = normal on_tap, 260ms hold = live drag!)
+        active_reorder_id_ = find_innermost(ev.x, ev.y, [](const ElementNode& n) {
+            return n.widget.reorder_handle;
+        });
+        if (active_reorder_id_.is_valid()) {
+            reorder_active_ = false;
+            reorder_hold_sec_ = 0.0f;
+            reorder_drag_dy_ = 0.0f;
+            // Walk up to find enclosing DraggableListItem and DraggableList
+            ElementId cur = active_reorder_id_;
+            while (cur.is_valid()) {
+                auto r = elements_.get(cur);
+                if (!r.has_value()) break;
+                if (!active_reorder_item_id_.is_valid() && r.value()->widget.draggable_list_item) {
+                    active_reorder_item_id_ = cur;
+                }
+                if (r.value()->widget.reorderable_list) {
+                    active_reorder_list_id_ = cur;
+                    break;
+                }
+                cur = r.value()->parent;
+            }
+            if (active_reorder_list_id_.is_valid() && active_reorder_item_id_.is_valid()) {
+                if (auto lr = elements_.get(active_reorder_list_id_); lr.has_value()) {
+                    reorder_pointer_y_ = ev.y;
+                    reorder_start_scroll_ = lr.value()->live_scroll_offset;
+                    const auto& ch = lr.value()->children;
+                    for (size_t idx = 0; idx < ch.size(); ++idx) {
+                        if (ch[idx] == active_reorder_item_id_) {
+                            reorder_from_idx_ = idx;
+                            reorder_target_idx_ = idx;
+                            break;
+                        }
+                    }
+                    if (auto ir = elements_.get(active_reorder_item_id_); ir.has_value()) {
+                        reorder_item_stride_ = std::max(36.0f, ir.value()->layout_rect.h + lr.value()->widget.gap);
+                    }
+                }
+            }
+            return;
+        }
+
+        // 1) Exclusive hold-and-drag lockout for LiquidSlider
+        active_slider_id_ = find_innermost(ev.x, ev.y, [](const ElementNode& n) {
+            return n.widget.kind == WidgetKind::Slider;
+        });
+        if (active_slider_id_.is_valid()) {
+            if (auto res = elements_.get(active_slider_id_); res.has_value()) {
+                res.value()->knob_spring.target = 1.32f;
+                scrub_slider(res.value(), ev.x);
+            }
+            return;
+        }
+
+        // 2) Exclusive hold-and-slide jelly lockout for Switch
+        active_switch_id_ = find_innermost(ev.x, ev.y, [](const ElementNode& n) {
+            return n.widget.kind == WidgetKind::Switch;
+        });
+        if (active_switch_id_.is_valid()) {
+            if (auto res = elements_.get(active_switch_id_); res.has_value()) {
+                res.value()->knob_spring.target = 1.26f;
+                res.value()->dirty |= DirtyNeedsPaint;
+            }
+            return;
+        }
+
+        // 3) Exclusive hold-and-drag jelly lens lockout for BottomNavigationBar / SegmentedControl
+        // NOTE: Only commits page/selection on release (Up), NOT in realtime while sliding!
+        active_slide_id_ = find_innermost(ev.x, ev.y, [](const ElementNode& n) {
+            return n.widget.sliding_indicator_count > 1 && static_cast<bool>(n.widget.on_slide_select);
+        });
+        if (active_slide_id_.is_valid()) {
+            if (auto res = elements_.get(active_slide_id_); res.has_value()) {
+                res.value()->knob_spring.target = 1.38f;
+                last_slide_idx_ = static_cast<int>(std::round(res.value()->widget.sliding_indicator_pos));
+                scrub_slide_bar(res.value(), ev.x, false);
+            }
+            return;
+        }
+
+        // 3b) Drag-to-close header zone (top 72dp) of DraggableScrollableSheet!
+        active_sheet_id_ = find_innermost(ev.x, ev.y, [y = ev.y](const ElementNode& n) {
+            return n.widget.draggable_sheet && (y - n.layout_rect.y) <= 78.0f;
+        });
+        if (active_sheet_id_.is_valid()) {
+            if (auto res = elements_.get(active_sheet_id_); res.has_value()) {
+                res.value()->sheet_dragging = true;
+            }
+        }
+
+        // 4) Enclosing ScrollView & innermost interactive button/glass
+        active_scroll_id_ = find_innermost(ev.x, ev.y, [](const ElementNode& n) {
+            return n.widget.kind == WidgetKind::ScrollView || n.widget.kind == WidgetKind::ListView;
+        });
+        if (active_sheet_id_.is_valid()) {
+            ElementId shid = active_sheet_id_;
+            active_sheet_id_ = ElementId{};
+            if (auto res = elements_.get(shid); res.has_value()) {
+                auto* sh = res.value();
+                sh->sheet_dragging = false;
+                if (sh->sheet_drag_spring.value > 110.0f && sh->widget.on_sheet_dismiss) {
+                    sh->sheet_drag_spring.value = sh->sheet_drag_spring.target = 0.0f;
+                    sh->widget.on_sheet_dismiss();
+                    return;
+                }
+                sh->sheet_drag_spring.target = 0.0f;
+                mark_needs_layout(shid);
+            }
+        }
+        if (active_scroll_id_.is_valid()) {
+            if (auto sres = elements_.get(active_scroll_id_); sres.has_value()) {
+                sres.value()->scroll_velocity = 0.0f;
+                sres.value()->scroll_dragging = false;
+            }
+        }
+
+        pressed_glass_id_ = find_innermost(ev.x, ev.y, [](const ElementNode& n) {
+            return n.widget.jelly_press ||
+                   n.widget.kind == WidgetKind::Button ||
+                   n.widget.kind == WidgetKind::IconButton ||
+                   n.widget.kind == WidgetKind::FloatingActionButton;
+        });
+        if (pressed_glass_id_.is_valid()) {
+            if (auto res = elements_.get(pressed_glass_id_); res.has_value()) {
+                res.value()->local_touch_pos = {ev.x, ev.y};
+                res.value()->glow_spring.target = 1.0f;
+                res.value()->scale_spring.target = 0.94f;
+            }
+        }
+    } else if (ev.type == PointerEventType::Move) {
+        if (active_reorder_id_.is_valid()) {
+            reorder_pointer_y_ = ev.y;
+            if (reorder_active_) {
+                update_reorder_drag_targets();
+                if (auto res = elements_.get(active_reorder_id_); res.has_value()) {
+                    if (res.value()->widget.on_reorder_drag) {
+                        res.value()->widget.on_reorder_drag(reorder_drag_dy_);
+                    }
+                }
+                return;
+            }
+            // If user starts swiping before long-press threshold, cancel reorder handle so scroll takes over
+            if (std::hypot(ev.x - pointer_down_x_, ev.y - pointer_down_y_) > 14.0f) {
+                active_reorder_id_ = ElementId{};
+                active_reorder_list_id_ = ElementId{};
+                active_reorder_item_id_ = ElementId{};
+                reorder_hold_sec_ = 0.0f;
+            } else {
+                return;
+            }
+        }
+        if (active_slider_id_.is_valid()) {
+            if (auto res = elements_.get(active_slider_id_); res.has_value()) {
+                scrub_slider(res.value(), ev.x);
+            }
+            return;
+        }
+        if (active_switch_id_.is_valid()) {
+            if (auto res = elements_.get(active_switch_id_); res.has_value()) {
+                auto* sw = res.value();
+                if (std::abs(ev.x - pointer_down_x_) > 4.0f) {
+                    switch_dragged_ = true;
+                }
+                if (switch_dragged_) {
+                    float norm = std::clamp((ev.x - sw->layout_rect.x) / std::max(1.0f, sw->layout_rect.w), 0.0f, 1.0f);
+                    sw->switch_spring.value = norm;
+                    sw->switch_spring.target = norm;
+                    sw->switch_spring.velocity = 0.0f;
+                    sw->dirty |= DirtyNeedsPaint;
+                }
+            }
+            return;
+        }
+        if (active_slide_id_.is_valid()) {
+            if (auto res = elements_.get(active_slide_id_); res.has_value()) {
+                scrub_slide_bar(res.value(), ev.x, false);
+            }
+            return;
+        }
+
+        if (active_sheet_id_.is_valid()) {
+            if (auto res = elements_.get(active_sheet_id_); res.has_value()) {
+                auto* sh = res.value();
+                float dy = std::max(0.0f, ev.y - pointer_down_y_);
+                if (dy > 6.0f) pointer_dragged_ = true;
+                sh->sheet_drag_spring.value = dy;
+                sh->sheet_drag_spring.target = dy;
+                sh->sheet_drag_spring.velocity = 0.0f;
+                mark_needs_layout(active_sheet_id_);
+            }
+            if (pointer_dragged_) return;
+        }
+
+        float dist = std::hypot(ev.x - pointer_down_x_, ev.y - pointer_down_y_);
+        if (!pointer_dragged_ && dist > 8.0f) {
+            pointer_dragged_ = true;
+            // Disambiguate horizontal vs vertical ScrollView cleanly on drag start!
+            bool horiz_gesture = std::abs(ev.x - pointer_down_x_) > std::abs(ev.y - pointer_down_y_);
+            ElementId matched_scroll = find_innermost(pointer_down_x_, pointer_down_y_, [horiz_gesture](const ElementNode& n) {
+                return (n.widget.kind == WidgetKind::ScrollView || n.widget.kind == WidgetKind::ListView) &&
+                       n.widget.scroll_horizontal == horiz_gesture;
+            });
+            if (matched_scroll.is_valid()) {
+                active_scroll_id_ = matched_scroll;
+                if (auto sres = elements_.get(active_scroll_id_); sres.has_value()) {
+                    auto* sn = sres.value();
+                    // Two-way Pull-to-Refresh gate: ONLY arm when user starts a deliberate drag ALREADY at top (<= 1px),
+                    // not from a mouse wheel scroll, not while already refreshing, and past cooldown!
+                    sn->ptr_armed = (!ev.is_wheel && !sn->widget.scroll_horizontal &&
+                                     sn->widget.on_refresh && !sn->widget.scroll_is_refreshing &&
+                                     sn->live_scroll_offset <= 1.0f &&
+                                     ev.timestamp_ms >= sn->ptr_cooldown_until_ms);
+                }
+            }
+
+            if (pressed_glass_id_.is_valid()) {
+                if (auto res = elements_.get(pressed_glass_id_); res.has_value()) {
+                    res.value()->glow_spring.target = 0.0f;
+                    res.value()->scale_spring.target = 1.0f;
+                }
+                pressed_glass_id_ = ElementId{};
+            }
+        }
+
+        if (pointer_dragged_ && active_scroll_id_.is_valid()) {
+            if (auto sres = elements_.get(active_scroll_id_); sres.has_value()) {
+                auto* sn = sres.value();
+                sn->scroll_dragging = true;
+                sn->user_scroll_hold_sec = 2.8f; // Let user freely browse lyrics before resuming auto-center
+                float raw_delta = sn->widget.scroll_horizontal ? (last_pointer_x_ - ev.x) : (last_pointer_y_ - ev.y);
+                float dt_s = std::clamp(static_cast<float>(ev.timestamp_ms > last_pointer_ms_ ? (ev.timestamp_ms - last_pointer_ms_) : 16) * 0.001f, 0.004f, 0.05f);
+
+                float resist = 0.92f;
+                if (sn->live_scroll_offset < 0.0f) {
+                    resist = 0.68f / (1.0f + (-sn->live_scroll_offset) / 68.0f);
+                } else if (sn->live_scroll_offset > sn->max_scroll_extent) {
+                    resist = 0.68f / (1.0f + (sn->live_scroll_offset - sn->max_scroll_extent) / 68.0f);
+                }
+                if (sn->has_wheel_target) {
+                    sn->has_wheel_target = false;
+                }
+                float min_drag_bound = sn->ptr_armed ? -92.0f : 0.0f;
+                float applied = raw_delta * resist;
+                sn->live_scroll_offset = std::clamp(sn->live_scroll_offset + applied, min_drag_bound, sn->max_scroll_extent + (ev.is_wheel ? 0.0f : 92.0f));
+                if (ev.is_wheel) {
+                    // Smooth, responsive desktop mouse-wheel glide (avoids 5,000px/s synthetic touch-fling!)
+                    sn->scroll_velocity = std::clamp(applied * 6.5f, -720.0f, 720.0f);
+                } else {
+                    sn->scroll_velocity = sn->scroll_velocity * 0.50f + (applied / dt_s) * 0.50f;
+                }
+                mark_needs_layout(active_scroll_id_);
+            }
+        } else if (pressed_glass_id_.is_valid()) {
+            if (auto res = elements_.get(pressed_glass_id_); res.has_value()) {
+                bool inside = res.value()->layout_rect.contains(ev.x, ev.y);
+                res.value()->local_touch_pos = {ev.x, ev.y};
+                res.value()->glow_spring.target = inside ? 1.0f : 0.0f;
+                res.value()->scale_spring.target = inside ? 0.94f : 1.0f;
+            }
+        }
+        last_pointer_x_ = ev.x;
+        last_pointer_y_ = ev.y;
+        last_pointer_ms_ = ev.timestamp_ms;
+    } else if (ev.type == PointerEventType::Up || ev.type == PointerEventType::Cancel) {
+        if (active_reorder_id_.is_valid()) {
+            ElementId rid = active_reorder_id_;
+            ElementId lid = active_reorder_list_id_;
+            bool was_dragging = reorder_active_;
+            size_t from_i = reorder_from_idx_;
+            size_t to_i = reorder_target_idx_;
+            active_reorder_id_ = ElementId{};
+            active_reorder_list_id_ = ElementId{};
+            active_reorder_item_id_ = ElementId{};
+            reorder_active_ = false;
+            reorder_hold_sec_ = 0.0f;
+            reorder_drag_dy_ = 0.0f;
+            if (lid.is_valid()) {
+                if (auto lr = elements_.get(lid); lr.has_value()) {
+                    for (ElementId cid : lr.value()->children) {
+                        if (auto cr = elements_.get(cid); cr.has_value()) {
+                            cr.value()->reorder_offset_spring.value = 0.0f;
+                            cr.value()->reorder_offset_spring.target = 0.0f;
+                            cr.value()->reorder_offset_spring.velocity = 0.0f;
+                        }
+                    }
+                    mark_needs_layout(lid);
+                    if (was_dragging && ev.type == PointerEventType::Up) {
+                        // Normalize to 0-based DraggableListItem indices (ignoring any non-draggable headers/footers)
+                        size_t drag_from = 0, drag_to = 0;
+                        size_t d_ord = 0;
+                        for (size_t idx = 0; idx < lr.value()->children.size(); ++idx) {
+                            auto cr = elements_.get(lr.value()->children[idx]);
+                            if (!cr.has_value() || !cr.value()->widget.draggable_list_item) continue;
+                            if (idx == from_i) drag_from = d_ord;
+                            if (idx == to_i) drag_to = d_ord;
+                            ++d_ord;
+                        }
+                        if (lr.value()->widget.on_drag_end) {
+                            auto cb = lr.value()->widget.on_drag_end;
+                            cb(drag_from, drag_to);
+                            return;
+                        }
+                        if (drag_from != drag_to && lr.value()->widget.on_reorder) {
+                            auto cb = lr.value()->widget.on_reorder;
+                            cb(drag_from, drag_to);
+                            return;
+                        }
+                    }
+                }
+            }
+            if (auto res = elements_.get(rid); res.has_value()) {
+                if (was_dragging) {
+                    if (res.value()->widget.on_reorder_end) res.value()->widget.on_reorder_end();
+                } else if (ev.type == PointerEventType::Up && res.value()->widget.gestures.on_tap) {
+                    res.value()->widget.gestures.on_tap();
+                }
+            }
+            return;
+        }
+        if (active_slider_id_.is_valid()) {
+            if (auto res = elements_.get(active_slider_id_); res.has_value()) {
+                res.value()->knob_spring.target = 1.0f;
+            }
+            active_slider_id_ = ElementId{};
+            return;
+        }
+        if (active_switch_id_.is_valid()) {
+            ElementId sid = active_switch_id_;
+            active_switch_id_ = ElementId{};
+            if (auto res = elements_.get(sid); res.has_value()) {
+                auto* sw = res.value();
+                sw->knob_spring.target = 1.0f;
+                bool desired = switch_dragged_ ? (sw->switch_spring.value >= 0.5f) : !sw->widget.checked;
+                sw->switch_spring.target = desired ? 1.0f : 0.0f;
+                if (desired != sw->widget.checked && sw->widget.gestures.on_tap) {
+                    sw->widget.gestures.on_tap();
+                }
+            }
+            switch_dragged_ = false;
+            return;
+        }
+        if (active_slide_id_.is_valid()) {
+            ElementId bid = active_slide_id_;
+            active_slide_id_ = ElementId{};
+            if (auto res = elements_.get(bid); res.has_value()) {
+                auto* bn = res.value();
+                bn->knob_spring.target = 1.0f;
+                float snapped = std::round(std::clamp(bn->slide_spring.target, 0.0f,
+                                                      static_cast<float>(bn->widget.sliding_indicator_count - 1)));
+                bn->slide_spring.target = snapped;
+                int final_idx = static_cast<int>(snapped);
+                if (final_idx != last_slide_idx_ && bn->widget.on_slide_select) {
+                    bn->widget.on_slide_select(static_cast<size_t>(final_idx));
+                }
+            }
+            last_slide_idx_ = -1;
+            return;
+        }
+        if (active_sheet_id_.is_valid()) {
+            ElementId shid = active_sheet_id_;
+            active_sheet_id_ = ElementId{};
+            if (auto res = elements_.get(shid); res.has_value()) {
+                auto* sh = res.value();
+                sh->sheet_dragging = false;
+                if (sh->sheet_drag_spring.value > 110.0f && sh->widget.on_sheet_dismiss) {
+                    sh->sheet_drag_spring.value = sh->sheet_drag_spring.target = 0.0f;
+                    sh->widget.on_sheet_dismiss();
+                    return;
+                }
+                sh->sheet_drag_spring.target = 0.0f;
+                mark_needs_layout(shid);
+            }
+        }
+        if (active_scroll_id_.is_valid()) {
+            if (auto sres = elements_.get(active_scroll_id_); sres.has_value()) {
+                auto* sn = sres.value();
+                bool was_armed = sn->ptr_armed;
+                sn->scroll_dragging = false;
+                sn->ptr_armed = false;
+                if (was_armed && !ev.is_wheel && !sn->widget.scroll_horizontal && sn->widget.on_refresh &&
+                    !sn->widget.scroll_is_refreshing && sn->live_scroll_offset <= -68.0f &&
+                    ev.timestamp_ms >= sn->ptr_cooldown_until_ms) {
+                    sn->ptr_spin_rad = std::fmod((-sn->live_scroll_offset / 68.0f) * 6.2831853f, 6.2831853f);
+                    sn->ptr_fade = 1.0f;
+                    sn->scroll_velocity = 0.0f;
+                    sn->ptr_cooldown_until_ms = ev.timestamp_ms + 2500;
+                    sn->widget.on_refresh();
+                } else if (sn->live_scroll_offset < 0.0f) {
+                    sn->ptr_fade = std::clamp(-sn->live_scroll_offset / 68.0f, 0.0f, 1.0f);
+                    sn->scroll_velocity = 0.0f;
+                }
+            }
+            active_scroll_id_ = ElementId{};
+        }
+        if (pressed_glass_id_.is_valid()) {
+            if (auto res = elements_.get(pressed_glass_id_); res.has_value()) {
+                res.value()->glow_spring.target = 0.0f;
+                res.value()->scale_spring.target = 1.0f;
+                res.value()->scale_spring.velocity += 0.75f;
+            }
+            pressed_glass_id_ = ElementId{};
+        }
+    }
+
+    if (ev.type == PointerEventType::Down || ev.type == PointerEventType::Scroll) {
+        std::vector<GestureArena::Competitor> chain;
+        if (root_.is_valid()) {
+            collect_hit_chain(root_, ev.x, ev.y, chain);
+        }
+        gesture_arena_.begin_pointer(ev, std::move(chain));
+        if (ev.type == PointerEventType::Scroll) {
+            if (ev.type == PointerEventType::Up && pointer_dragged_) {
+        PointerEvent cancel_ev = ev;
+        cancel_ev.type = PointerEventType::Cancel;
+        gesture_arena_.update_pointer(cancel_ev);
+        return;
+    }
+    gesture_arena_.update_pointer(ev);
+        }
+        return;
+    }
+    if (ev.type == PointerEventType::Up && pointer_dragged_) {
+        PointerEvent cancel_ev = ev;
+        cancel_ev.type = PointerEventType::Cancel;
+        gesture_arena_.update_pointer(cancel_ev);
+        return;
+    }
+    gesture_arena_.update_pointer(ev);
+}
+
+bool UiPipeline::step_animations(float dt_sec) {
+    dt_sec = std::clamp(dt_sec, 0.001f, 0.05f);
+    bool any_active = false;
+    // Detect 260ms long-press on a reorder handle to enter live DraggableList drag mode!
+    if (active_reorder_id_.is_valid()) {
+        if (!reorder_active_) {
+            reorder_hold_sec_ += dt_sec;
+            any_active = true;
+            if (reorder_hold_sec_ >= 0.26f) {
+                reorder_active_ = true;
+                if (active_reorder_list_id_.is_valid()) {
+                    mark_needs_layout(active_reorder_list_id_);
+                    if (auto lr = elements_.get(active_reorder_list_id_); lr.has_value() && lr.value()->widget.on_drag_start) {
+                        size_t drag_from = 0, d_ord = 0;
+                        for (size_t idx = 0; idx < lr.value()->children.size(); ++idx) {
+                            auto cr = elements_.get(lr.value()->children[idx]);
+                            if (!cr.has_value() || !cr.value()->widget.draggable_list_item) continue;
+                            if (idx == reorder_from_idx_) { drag_from = d_ord; break; }
+                            ++d_ord;
+                        }
+                        lr.value()->widget.on_drag_start(drag_from);
+                    }
+                }
+                if (auto res = elements_.get(active_reorder_id_); res.has_value()) {
+                    if (res.value()->widget.on_reorder_start) {
+                        res.value()->widget.on_reorder_start();
+                    }
+                }
+            }
+        } else {
+            // Smooth edge auto-scrolling when dragging near/past the top or bottom of DraggableList!
+            if (active_reorder_list_id_.is_valid()) {
+                if (auto lr = elements_.get(active_reorder_list_id_); lr.has_value()) {
+                    auto* ln = lr.value();
+                    constexpr float kEdgeZone = 58.0f;
+                    constexpr float kMaxAutoSpeed = 360.0f;
+                    float top_edge = ln->layout_rect.y + kEdgeZone;
+                    float bot_edge = ln->layout_rect.bottom() - kEdgeZone;
+                    float old_off = ln->live_scroll_offset;
+                    if (reorder_pointer_y_ < top_edge && ln->live_scroll_offset > 0.0f) {
+                        float factor = std::clamp((top_edge - reorder_pointer_y_) / kEdgeZone, 0.18f, 1.8f);
+                        ln->live_scroll_offset = std::max(0.0f, ln->live_scroll_offset - kMaxAutoSpeed * factor * dt_sec);
+                    } else if (reorder_pointer_y_ > bot_edge && ln->live_scroll_offset < ln->max_scroll_extent) {
+                        float factor = std::clamp((reorder_pointer_y_ - bot_edge) / kEdgeZone, 0.18f, 1.8f);
+                        ln->live_scroll_offset = std::min(ln->max_scroll_extent, ln->live_scroll_offset + kMaxAutoSpeed * factor * dt_sec);
+                    }
+                    if (std::abs(ln->live_scroll_offset - old_off) > 0.01f) {
+                        ln->scroll_velocity = 0.0f;
+                        update_reorder_drag_targets();
+                    }
+                }
+            }
+            any_active = true;
+        }
+    }
+    size_t write_idx = 0;
+    for (size_t i = 0; i < animated_candidates_.size(); ++i) {
+        ElementId id = animated_candidates_[i];
+        auto res = elements_.get(id);
+        if (!res.has_value()) {
+            uint64_t packed = (static_cast<uint64_t>(id.generation) << 32) | static_cast<uint64_t>(id.index);
+            animated_candidate_keys_.erase(packed);
+            continue;
+        }
+        animated_candidates_[write_idx++] = id;
+        auto* n = res.value();
+        if (n->scale_spring.step(dt_sec)) any_active = true;
+        if (n->glow_spring.step(dt_sec)) any_active = true;
+        if (n->switch_spring.step(dt_sec)) any_active = true;
+        if (n->slide_spring.step(dt_sec)) any_active = true;
+        if (n->knob_spring.step(dt_sec)) any_active = true;
+        if (n->reorder_offset_spring.step(dt_sec)) {
+            if (n->parent.is_valid()) mark_needs_layout(n->parent);
+            any_active = true;
+        }
+        if (!n->sheet_dragging && n->sheet_drag_spring.step(dt_sec)) {
+            mark_needs_layout(id);
+            any_active = true;
+        }
+        if (n->widget.kind == WidgetKind::Slider && n->widget.slider_wavy) {
+            float target_amp = (n->widget.slider_wave_active && !theme_.accessibility.reduce_motion) ? 1.0f : 0.0f;
+            float diff = target_amp - n->wave_amp;
+            if (std::abs(diff) > 0.005f) {
+                n->wave_amp += diff * std::min(1.0f, dt_sec * 8.0f);
+                n->dirty |= DirtyNeedsPaint;
+                any_active = true;
+            } else {
+                n->wave_amp = target_amp;
+            }
+            if (n->wave_amp > 0.01f) {
+                n->wave_phase = std::fmod(n->wave_phase + dt_sec * 3.0f, 6.2831853f);
+                n->dirty |= DirtyNeedsPaint;
+                any_active = true;
+            }
+        }
+        if (n->widget.icon_spin && !theme_.accessibility.reduce_motion) {
+            n->icon_spin_rad = std::fmod(n->icon_spin_rad + dt_sec * 5.2f, 6.2831853f);
+            n->dirty |= DirtyNeedsPaint;
+            any_active = true;
+        }
+
+        // Inertial momentum, elastic overscroll & smooth Apple-style auto-centering scroll (lyrics!)
+        // Smooth 480ms cubic-bezier(0.22, 1, 0.36, 1) opacity & scale transitions — 100% locked to ScrollView scroll!
+        if (n->widget.animate_opacity) {
+            constexpr float kDur = 0.48f;
+            auto ease_out_quart = [](float t) {
+                float u = 1.0f - std::clamp(t, 0.0f, 1.0f);
+                return 1.0f - u * u * u * u;
+            };
+            if (n->anim_opacity < 0.0f) {
+                n->anim_opacity = n->anim_opacity_start = n->anim_opacity_target = n->widget.opacity;
+                n->anim_opacity_elapsed = kDur;
+            } else if (std::abs(n->widget.opacity - n->anim_opacity_target) > 0.005f) {
+                n->anim_opacity_start = n->anim_opacity;
+                n->anim_opacity_target = n->widget.opacity;
+                n->anim_opacity_elapsed = theme_.accessibility.reduce_motion ? kDur : 0.0f;
+            }
+            if (n->anim_opacity_elapsed < kDur) {
+                n->anim_opacity_elapsed = std::min(kDur, n->anim_opacity_elapsed + dt_sec);
+                float e = ease_out_quart(n->anim_opacity_elapsed / kDur);
+                n->anim_opacity = n->anim_opacity_start + (n->anim_opacity_target - n->anim_opacity_start) * e;
+                n->dirty |= DirtyNeedsPaint;
+                any_active = true;
+            } else {
+                n->anim_opacity = n->anim_opacity_target;
+            }
+
+            if (n->anim_scale < 0.0f) {
+                n->anim_scale = n->anim_scale_start = n->anim_scale_target = n->widget.scale;
+                n->anim_scale_elapsed = kDur;
+            } else if (std::abs(n->widget.scale - n->anim_scale_target) > 0.002f) {
+                n->anim_scale_start = n->anim_scale;
+                n->anim_scale_target = n->widget.scale;
+                n->anim_scale_elapsed = theme_.accessibility.reduce_motion ? kDur : 0.0f;
+            }
+            if (n->anim_scale_elapsed < kDur) {
+                n->anim_scale_elapsed = std::min(kDur, n->anim_scale_elapsed + dt_sec);
+                float e = ease_out_quart(n->anim_scale_elapsed / kDur);
+                n->anim_scale = n->anim_scale_start + (n->anim_scale_target - n->anim_scale_start) * e;
+                n->dirty |= (DirtyNeedsLayout | DirtyNeedsPaint | DirtyNeedsComposite);
+                ElementId anc = n->parent;
+                while (anc.is_valid()) {
+                    if (auto ar = elements_.get(anc); ar.has_value()) {
+                        ar.value()->dirty |= DirtyNeedsLayout;
+                        anc = ar.value()->parent;
+                    } else break;
+                }
+                any_active = true;
+            } else {
+                n->anim_scale = n->anim_scale_target;
+            }
+        }
+
+        if ((n->widget.kind == WidgetKind::ScrollView || n->widget.kind == WidgetKind::ListView) && !n->scroll_dragging) {
+            if (n->user_scroll_hold_sec > 0.0f) {
+                n->user_scroll_hold_sec = std::max(0.0f, n->user_scroll_hold_sec - dt_sec);
+            }
+            if (n->has_wheel_target && !n->scroll_dragging) {
+                float diff = n->wheel_target_scroll - n->live_scroll_offset;
+                if (std::abs(diff) > 0.25f) {
+                    float k = 1.0f - std::exp(-14.0f * dt_sec);
+                    n->live_scroll_offset += diff * k;
+                    mark_needs_layout(n->id);
+                    any_active = true;
+                } else {
+                    n->live_scroll_offset = n->wheel_target_scroll;
+                    n->has_wheel_target = false;
+                    mark_needs_layout(n->id);
+                }
+            }
+            const bool ptr_active = (!n->widget.scroll_horizontal && n->widget.on_refresh && n->widget.scroll_is_refreshing);
+            if (ptr_active) {
+                n->ptr_fade = 1.0f;
+                n->ptr_spin_rad = std::fmod(n->ptr_spin_rad + dt_sec * 5.8f, 6.2831853f);
+                n->dirty |= DirtyNeedsPaint;
+                any_active = true;
+            } else if (n->ptr_fade > 0.01f) {
+                n->ptr_fade = std::max(0.0f, n->ptr_fade - dt_sec * 4.2f);
+                n->ptr_spin_rad = std::fmod(n->ptr_spin_rad + dt_sec * 3.2f, 6.2831853f);
+                n->dirty |= DirtyNeedsPaint;
+                any_active = true;
+            }
+            float min_bound = ptr_active ? -58.0f : 0.0f;
+            float target = std::clamp(n->live_scroll_offset, min_bound, n->max_scroll_extent);
+            bool out_of_bounds = std::abs(n->live_scroll_offset - target) > 0.25f;
+            if (out_of_bounds) {
+                float sub_dt = dt_sec * 0.25f;
+                for (int k = 0; k < 4; ++k) {
+                    float force = -240.0f * (n->live_scroll_offset - target) - 31.0f * n->scroll_velocity;
+                    n->scroll_velocity += force * sub_dt;
+                    n->live_scroll_offset += n->scroll_velocity * sub_dt;
+                }
+                if (std::abs(n->live_scroll_offset - target) < 0.25f && std::abs(n->scroll_velocity) < 2.0f) {
+                    n->live_scroll_offset = target;
+                    n->scroll_velocity = 0.0f;
+                } else {
+                    any_active = true;
+                }
+                mark_needs_layout(id);
+            } else if (std::abs(n->scroll_velocity) > 6.0f) {
+                n->live_scroll_offset += n->scroll_velocity * dt_sec;
+                n->live_scroll_offset = std::clamp(n->live_scroll_offset, -76.0f, n->max_scroll_extent + 76.0f);
+                n->scroll_velocity *= std::exp(-5.8f * dt_sec);
+                mark_needs_layout(id);
+                any_active = true;
+            } else {
+                n->scroll_velocity = 0.0f;
+                float auto_goal = n->resolved_auto_scroll_target;
+                if (auto_goal >= 0.0f && n->user_scroll_hold_sec <= 0.0f) {
+                    constexpr float kScrollDur = 0.48f; // 480ms cubic-bezier(0.22, 1, 0.36, 1)
+                    float goal = std::clamp(auto_goal, 0.0f, n->max_scroll_extent);
+                    if (std::abs(goal - n->last_auto_scroll_target) > 0.5f) {
+                        n->auto_scroll_start = n->live_scroll_offset;
+                        n->last_auto_scroll_target = goal;
+                        n->auto_scroll_elapsed = theme_.accessibility.reduce_motion ? kScrollDur : 0.0f;
+                    }
+                    if (n->auto_scroll_elapsed < kScrollDur) {
+                        n->auto_scroll_elapsed = std::min(kScrollDur, n->auto_scroll_elapsed + dt_sec);
+                        float u = 1.0f - std::clamp(n->auto_scroll_elapsed / kScrollDur, 0.0f, 1.0f);
+                        float eased = 1.0f - u * u * u * u;
+                        n->live_scroll_offset = std::clamp(
+                            n->auto_scroll_start + (goal - n->auto_scroll_start) * eased,
+                            0.0f, n->max_scroll_extent);
+                        mark_needs_layout(id);
+                        any_active = true;
+                    } else if (std::abs(goal - n->live_scroll_offset) > 0.45f) {
+                        n->live_scroll_offset = goal;
+                        mark_needs_layout(id);
+                    }
+                }
+            }
+        }
+
+    }
+    animated_candidates_.resize(write_idx);
+    return any_active;
+}
+
+bool UiPipeline::has_active_animations() const noexcept {
+    if (active_reorder_id_.is_valid()) return true;
+    for (ElementId id : animated_candidates_) {
+        auto res = elements_.get(id);
+        if (!res.has_value()) continue;
+        const auto* n = res.value();
+        if (n->scale_spring.is_active() || n->glow_spring.is_active() ||
+            n->switch_spring.is_active() || n->slide_spring.is_active() ||
+            n->knob_spring.is_active() || n->reorder_offset_spring.is_active() ||
+            (!n->sheet_dragging && n->sheet_drag_spring.is_active())) {
+            return true;
+        }
+        if (n->widget.animate_opacity && (n->anim_opacity_elapsed < 0.48f || n->anim_scale_elapsed < 0.48f)) {
+            return true;
+        }
+        if (n->widget.kind == WidgetKind::Slider && n->widget.slider_wavy &&
+            (n->widget.slider_wave_active || n->wave_amp > 0.01f)) {
+            return true;
+        }
+        if (n->widget.icon_spin && !theme_.accessibility.reduce_motion) {
+            return true;
+        }
+        if ((n->widget.kind == WidgetKind::ScrollView || n->widget.kind == WidgetKind::ListView) && !n->scroll_dragging) {
+            if (n->has_wheel_target) return true;
+            const bool ptr_active = (!n->widget.scroll_horizontal && n->widget.on_refresh && n->widget.scroll_is_refreshing);
+            if (ptr_active || n->ptr_fade > 0.01f) {
+                return true;
+            }
+            float min_bound = ptr_active ? -58.0f : 0.0f;
+            float target = std::clamp(n->live_scroll_offset, min_bound, n->max_scroll_extent);
+            if (std::abs(n->live_scroll_offset - target) > 0.25f || std::abs(n->scroll_velocity) > 6.0f) {
+                return true;
+            }
+            float auto_goal = n->resolved_auto_scroll_target;
+            if (auto_goal >= 0.0f && n->user_scroll_hold_sec <= 0.0f) {
+                float goal = std::clamp(auto_goal, 0.0f, n->max_scroll_extent);
+                if (std::abs(goal - n->live_scroll_offset) > 0.45f) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+Result<const ElementNode*> UiPipeline::find_by_key(std::string_view key) const {
+    const ElementNode* found = nullptr;
+    std::function<void(ElementId)> walk = [&](ElementId id) {
+        if (found || !id.is_valid()) return;
+        auto res = elements_.get(id);
+        if (!res.has_value()) return;
+        if (res.value()->widget.key == key) { found = res.value(); return; }
+        for (ElementId c : res.value()->children) walk(c);
+    };
+    walk(root_);
+    if (!found) return Err<const ElementNode*>(Status::NotFound("Element key not found"));
+    return found;
+}
+
+} // namespace pixelzero

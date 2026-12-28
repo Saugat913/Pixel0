@@ -1,0 +1,323 @@
+{
+  "widgets": [
+    {
+      "name": "Scaffold",
+      "category": "Layout",
+      "signature": "Widget Scaffold(ScaffoldProps p)",
+      "description": "Top-level screen container providing background color, optional AppBar, body, floating overlay, and bottom navigation bar.",
+      "props": ["key", "app_bar", "body", "bottom_navigation_bar", "floating_action_button", "background_color"],
+      "snippet": "Scaffold({\n\t.background_color = Color::from_rgb(0x0B0B0D),\n\t.body = $0\n})"
+    },
+    {
+      "name": "SafeArea",
+      "category": "Layout",
+      "signature": "Widget SafeArea(Widget child, bool top = true, bool bottom = true, std::string key = {})",
+      "description": "Insets its child by the device's hardware safe areas (status bar, punch-hole cutout, Dynamic Island, home indicator) via PlatformInsets.",
+      "props": ["child", "top", "bottom", "key"],
+      "snippet": "SafeArea($0)"
+    },
+    {
+      "name": "Column",
+      "category": "Layout",
+      "signature": "Widget Column(FlexProps p)",
+      "description": "Arranges child widgets vertically with configurable gap, main-axis alignment, and cross-axis alignment.",
+      "props": ["key", "gap", "main_axis", "cross_axis", "padding", "children"],
+      "snippet": "Column({\n\t.gap = ${1:10.0f},\n\t.cross_axis = CrossAxisAlignment::${2|Stretch,Start,Center,End|},\n\t.children = {\n\t\t$0\n\t}\n})"
+    },
+    {
+      "name": "Row",
+      "category": "Layout",
+      "signature": "Widget Row(FlexProps p)",
+      "description": "Arranges child widgets horizontally with configurable gap and optical vertical cross-axis centering.",
+      "props": ["key", "gap", "main_axis", "cross_axis", "padding", "children"],
+      "snippet": "Row({\n\t.gap = ${1:10.0f},\n\t.cross_axis = CrossAxisAlignment::${2|Center,Start,End,Stretch|},\n\t.children = {\n\t\t$0\n\t}\n})"
+    },
+    {
+      "name": "Stack",
+      "category": "Layout",
+      "signature": "Widget Stack(std::vector<Widget> children, std::string key = {})",
+      "description": "Layers children on top of each other with automatic Z-index hit-test occlusion so top surfaces intercept touches cleanly.",
+      "props": ["children", "key"],
+      "snippet": "Stack({\n\t$0\n})"
+    },
+    {
+      "name": "Positioned",
+      "category": "Layout",
+      "signature": "Widget Positioned(PositionedProps p)",
+      "description": "Positions a child at explicit left/top/right/bottom offsets inside a Stack.",
+      "props": ["left", "top", "right", "bottom", "width", "height", "child"],
+      "snippet": "Positioned({\n\t.left = ${1:0.0f},\n\t.right = ${2:0.0f},\n\t.bottom = ${3:0.0f},\n\t.child = $0\n})"
+    },
+    {
+      "name": "Container",
+      "category": "Layout",
+      "signature": "Widget Container(ContainerProps p)",
+      "description": "Versatile box widget supporting size, padding, corner_radius, background color, gradients, borders, Liquid Glass, and child widgets.",
+      "props": ["key", "width", "height", "padding", "corner_radius", "border_width", "color", "gradient_end", "border_color", "glass", "children"],
+      "snippet": "Container({\n\t.padding = EdgeInsets::all(${1:14.0f}),\n\t.corner_radius = ${2:14.0f},\n\t.color = Color::from_rgb(0x${3:18181C}),\n\t.children = {\n\t\t$0\n\t}\n})"
+    },
+    {
+      "name": "Padding",
+      "category": "Layout",
+      "signature": "Widget Padding(PaddingProps p)",
+      "description": "Applies EdgeInsets padding around its children.",
+      "props": ["padding", "children"],
+      "snippet": "Padding({\n\t.padding = EdgeInsets::symmetric(${1:16.0f}, ${2:8.0f}),\n\t.children = {$0}\n})"
+    },
+    {
+      "name": "Center",
+      "category": "Layout",
+      "signature": "Widget Center(Widget child, std::string key = {})",
+      "description": "Centers its child both horizontally and vertically inside available space.",
+      "props": ["child", "key"],
+      "snippet": "Center($0)"
+    },
+    {
+      "name": "Expanded",
+      "category": "Layout",
+      "signature": "Widget Expanded(ExpandedProps p)",
+      "description": "Expands a child inside a Row or Column to fill remaining main-axis space according to flex weight.",
+      "props": ["flex", "children"],
+      "snippet": "Expanded({\n\t.flex = 1.0f,\n\t.children = {$0}\n})"
+    },
+    {
+      "name": "Spacer",
+      "category": "Layout",
+      "signature": "Widget Spacer(float flex = 1.0f)",
+      "description": "Flexible empty spacer inside a Row or Column.",
+      "props": ["flex"],
+      "snippet": "Spacer()"
+    },
+    {
+      "name": "SizedBox",
+      "category": "Layout",
+      "signature": "Widget SizedBox(SizedBoxProps p)",
+      "description": "Fixed-dimension box for explicit spacing or constraining a child.",
+      "props": ["width", "height", "children"],
+      "snippet": "SizedBox({.height = ${1:12.0f}})"
+    },
+    {
+      "name": "Divider",
+      "category": "Display",
+      "signature": "Widget Divider(Color color = Color::from_rgb(0x2C2C2E), float thickness = 1.0f)",
+      "description": "Horizontal hairline divider.",
+      "props": ["color", "thickness"],
+      "snippet": "Divider(Color{255, 255, 255, 18}, 0.6f)"
+    },
+    {
+      "name": "Text",
+      "category": "Display",
+      "signature": "Widget Text(std::string content, TextProps p = {})",
+      "description": "Shaped text using embedded Google Sans (HarfBuzz + FreeType) with automatic Minikin/CoreText complex-script fallback and optical half-leading.",
+      "props": ["font_size", "weight", "color", "overflow", "max_lines", "align", "animate_opacity"],
+      "snippet": "Text(\"${1:Label}\", {\n\t.font_size = ${2:16.0f},\n\t.weight = FontWeight::${3|Regular,Medium,SemiBold,Bold|},\n\t.color = Color::from_rgb(0xFFFFFF)\n})"
+    },
+    {
+      "name": "Icon",
+      "category": "Display",
+      "signature": "Widget Icon(IconData icon, IconProps p = {})",
+      "description": "Crisp GPU vector Lucide icon with optional stroke_width, color, and rotation.",
+      "props": ["size", "stroke_width", "color", "rotation"],
+      "snippet": "Icon(Icons.${1:sparkles}, {.size = ${2:22.0f}, .color = Color::from_rgb(0xFFFFFF)})"
+    },
+    {
+      "name": "CachedNetworkImage",
+      "category": "Display",
+      "signature": "Widget CachedNetworkImage(CachedNetworkImageProps p)",
+      "description": "Downloads, disk-caches, and decodes remote images asynchronously into a 24 MiB LRU cache with aspect-fill GPU UV cover-crop.",
+      "props": ["url", "width", "height", "corner_radius", "fallback_start", "fallback_end", "fallback_icon"],
+      "snippet": "CachedNetworkImage({\n\t.url = ${1:url},\n\t.width = ${2:100.0f},\n\t.height = ${3:100.0f},\n\t.corner_radius = ${4:12.0f}\n})"
+    },
+    {
+      "name": "CircularProgress",
+      "category": "Display",
+      "signature": "Widget CircularProgress(CircularProgressProps p)",
+      "description": "Smooth animated circular loading spinner.",
+      "props": ["size", "stroke_width", "color"],
+      "snippet": "CircularProgress({.size = 24.0f, .color = Color::from_rgb(0x1ED760)})"
+    },
+    {
+      "name": "Button",
+      "category": "Input",
+      "signature": "Widget Button(ButtonProps p)",
+      "description": "Interactive button with spring jelly-press feedback, optional icon, rounded pill shape, and on_tap callback.",
+      "props": ["label", "icon", "width", "height", "corner_radius", "font_size", "weight", "color", "text_color", "on_tap"],
+      "snippet": "Button({\n\t.label = \"${1:Action}\",\n\t.height = 46.0f,\n\t.corner_radius = 23.0f,\n\t.color = Color::from_rgb(0xFFFFFF),\n\t.text_color = Color::from_rgb(0x000000),\n\t.on_tap = []() { $0 }\n})"
+    },
+    {
+      "name": "IconButton",
+      "category": "Input",
+      "signature": "Widget IconButton(ButtonProps p)",
+      "description": "Circular icon-only interactive button.",
+      "props": ["key", "icon", "width", "height", "color", "text_color", "on_tap"],
+      "snippet": "IconButton({\n\t.icon = Icons.${1:chevron_left},\n\t.width = 38.0f,\n\t.height = 38.0f,\n\t.color = Color{255, 255, 255, 18},\n\t.text_color = Color::from_rgb(0xFFFFFF),\n\t.on_tap = []() { $0 }\n})"
+    },
+    {
+      "name": "GestureDetector",
+      "category": "Input",
+      "signature": "Widget GestureDetector(GestureCallbacks cbs, Widget child, std::string key = {})",
+      "description": "Attaches on_tap, on_long_press, or drag callbacks to any child widget.",
+      "props": ["on_tap", "on_long_press"],
+      "snippet": "GestureDetector(GestureCallbacks{.on_tap = []() { $0 }}, ${1:child})"
+    },
+    {
+      "name": "TextField",
+      "category": "Input",
+      "signature": "Widget TextField(TextFieldProps p)",
+      "description": "Single-line text input backed by native Android EditText / iOS UITextField IME with UTF-16 cursor synchronization.",
+      "props": ["key", "text", "placeholder", "on_changed", "on_submit"],
+      "snippet": "TextField({\n\t.key = \"${1:search_input}\",\n\t.text = ${2:query},\n\t.placeholder = \"${3:Type here...}\",\n\t.on_changed = [](const std::string& v) { $0 }\n})"
+    },
+    {
+      "name": "TextArea",
+      "category": "Input",
+      "signature": "Widget TextArea(TextFieldProps p)",
+      "description": "Multi-line text input field with native IME support.",
+      "props": ["key", "text", "placeholder", "on_changed"],
+      "snippet": "TextArea({\n\t.key = \"${1:notes_input}\",\n\t.text = ${2:notes},\n\t.placeholder = \"${3:Enter text...}\",\n\t.on_changed = [](const std::string& v) { $0 }\n})"
+    },
+    {
+      "name": "Switch",
+      "category": "Input",
+      "signature": "Widget Switch(ToggleProps p)",
+      "description": "iOS-style spring-animated toggle switch supporting tap and hold-and-slide gestures.",
+      "props": ["key", "value", "on_changed"],
+      "snippet": "Switch({.key = \"${1:opt_switch}\", .value = ${2:enabled}, .on_changed = [](bool v) { $0 }})"
+    },
+    {
+      "name": "Slider",
+      "category": "Input",
+      "signature": "Widget Slider(SliderProps p)",
+      "description": "Interactive scrubber/slider with smooth dragging and optional Material wave style.",
+      "props": ["key", "value", "min", "max", "on_changed", "on_change_end"],
+      "snippet": "Slider({.key = \"${1:volume_slider}\", .value = ${2:val}, .on_changed = [](float v) { $0 }})"
+    },
+    {
+      "name": "ScrollView",
+      "category": "Lists",
+      "signature": "Widget ScrollView(ScrollProps p)",
+      "description": "Inertial spring-physics scroll container (vertical or horizontal) with origin-only O(1) subtree translation.",
+      "props": ["key", "horizontal", "gap", "padding", "on_refresh", "children"],
+      "snippet": "ScrollView({\n\t.key = \"${1:main_scroll}\",\n\t.gap = 12.0f,\n\t.children = {\n\t\t$0\n\t}\n})"
+    },
+    {
+      "name": "ListViewBuilder",
+      "category": "Lists",
+      "signature": "Widget ListViewBuilder(ListViewBuilderProps p)",
+      "description": "Virtualized lazy list that only materializes visible rows plus a small overscan window for 120 FPS scrolling on huge datasets.",
+      "props": ["key", "item_count", "estimated_item_extent", "gap", "padding", "item_builder"],
+      "snippet": "ListViewBuilder({\n\t.key = \"${1:lazy_list}\",\n\t.item_count = ${2:items.size()},\n\t.estimated_item_extent = 64.0f,\n\t.item_builder = [&](size_t i) -> Widget {\n\t\t$0\n\t}\n})"
+    },
+    {
+      "name": "DraggableList",
+      "category": "Lists",
+      "signature": "Widget DraggableList(DraggableListProps p)",
+      "description": "Reorderable list with long-press drag, floating row elevation, glowing drop-slot indicator, spring neighbor displacement, and top/bottom edge auto-scrolling.",
+      "props": ["key", "gap", "on_drag_start", "on_drag_end", "children"],
+      "snippet": "DraggableList({\n\t.key = \"${1:queue_list}\",\n\t.gap = 6.0f,\n\t.on_drag_end = [](size_t from, size_t to) { $0 },\n\t.children = std::move(${2:items})\n})"
+    },
+    {
+      "name": "DraggableListItem",
+      "category": "Lists",
+      "signature": "Widget DraggableListItem(DraggableListItemProps p)",
+      "description": "Marks a child row inside a DraggableList as reorderable.",
+      "props": ["key", "draggable", "child"],
+      "snippet": "DraggableListItem({.key = ${1:row_key}, .draggable = true, .child = $0})"
+    },
+    {
+      "name": "DraggableScrollableSheet",
+      "category": "Overlay",
+      "signature": "Widget DraggableScrollableSheet(DraggableSheetProps p)",
+      "description": "Physics-driven draggable bottom sheet with grab handle, close button, gradient backdrop, and swipe-to-dismiss.",
+      "props": ["key", "title", "height_fraction", "is_dark", "ambient_start", "ambient_end", "on_dismiss", "children"],
+      "snippet": "DraggableScrollableSheet({\n\t.key = \"${1:sheet}\",\n\t.title = \"${2:Title}\",\n\t.height_fraction = 0.6f,\n\t.is_dark = true,\n\t.on_dismiss = []() { Navigator::pop(); },\n\t.children = {$0}\n})"
+    },
+    {
+      "name": "showModalBottomSheet",
+      "category": "Overlay",
+      "signature": "void showModalBottomSheet(std::function<Widget()> builder)",
+      "description": "Pushes a modal bottom sheet onto the Navigator overlay stack without manually managing boolean state.",
+      "props": ["builder"],
+      "snippet": "showModalBottomSheet([]() -> Widget {\n\treturn $0;\n});"
+    },
+    {
+      "name": "BottomNavigationBar",
+      "category": "Navigation",
+      "signature": "Widget BottomNavigationBar(BottomNavBarProps p)",
+      "description": "Adaptive bottom navigation bar with spring indicator and hold-to-scrub tab selection.",
+      "props": ["items", "current_index", "on_tap"],
+      "snippet": "BottomNavigationBar({\n\t.current_index = ${1:tab},\n\t.on_tap = [](size_t idx) { $0 }\n})"
+    },
+    {
+      "name": "Navigator",
+      "category": "Navigation",
+      "signature": "Navigator::push(route, args) / Navigator::pop() / Navigator::push_replacement(route)",
+      "description": "Imperative route stack manager supporting typed RouteArgs, push, pop, push_replacement, and modal overlays.",
+      "props": ["push", "pop", "push_replacement", "current_route"],
+      "snippet": "Navigator::push(\"/${1:route}\", ${2:arg});"
+    },
+    {
+      "name": "Provider",
+      "category": "Native",
+      "signature": "Provider<T>::of()",
+      "description": "Global reactive state container (ChangeNotifier) accessible from any screen or widget.",
+      "props": ["of", "notify_listeners"],
+      "snippet": "auto& ${1:state} = Provider<${2:MyProvider}>::of();"
+    },
+    {
+      "name": "Toast",
+      "category": "Overlay",
+      "signature": "Toast::show(std::string message, float duration_sec = 2.0f)",
+      "description": "Auto-dismissing animated toast pill notification.",
+      "props": ["show"],
+      "snippet": "Toast::show(\"${1:Done}\");"
+    },
+    {
+      "name": "Compute",
+      "category": "Native",
+      "signature": "Compute::run(std::function<void()> task)",
+      "description": "Offloads heavy I/O, JSON parsing, SQLite, or image processing to Pixel0's native background thread pool.",
+      "props": ["run"],
+      "snippet": "Compute::run([=]() {\n\t$0\n});"
+    },
+    {
+      "name": "CacheManager",
+      "category": "Native",
+      "signature": "CacheManager::instance()",
+      "description": "Disk + bounded 24 MiB LRU decoded-image cache, native OAuth WebView launcher, and OS file picker bridge.",
+      "props": ["instance", "cache_dir", "peek_cached", "launch_google_auth"],
+      "snippet": "CacheManager::instance()"
+    },
+    {
+      "name": "SoftKeyboard",
+      "category": "Native",
+      "signature": "SoftKeyboard::focus / unfocus / set_text_and_cursor / clear_text",
+      "description": "Cross-platform native IME controller synchronized with Android EditText and iOS UITextField.",
+      "props": ["focus", "unfocus", "current_text", "clear_text", "submit"],
+      "snippet": "SoftKeyboard::unfocus();"
+    },
+    {
+      "name": "MediaQuery",
+      "category": "Native",
+      "signature": "MediaQuery::width() / height() / is_landscape() / scale()",
+      "description": "Provides live logical viewport dimensions, pixel ratio, and portrait/landscape orientation.",
+      "props": ["width", "height", "is_landscape", "scale"],
+      "snippet": "MediaQuery::is_landscape()"
+    },
+    {
+      "name": "PlatformInsets",
+      "category": "Native",
+      "signature": "PlatformInsets::get()",
+      "description": "Returns live OS safe-area insets (top, bottom, left, right) and soft keyboard height.",
+      "props": ["get", "keyboard_height"],
+      "snippet": "PlatformInsets::get()"
+    }
+  ],
+  "icons": [
+    "home", "search", "library", "music", "play", "pause", "skip_back", "skip_forward",
+    "shuffle", "repeat", "heart", "plus", "x", "check", "check_circle", "chevron_left",
+    "chevron_right", "chevron_down", "chevron_up", "settings", "user", "sparkles",
+    "download", "upload", "trash", "list_music", "mic", "more_horizontal", "volume_2",
+    "wifi_off", "globe", "folder", "disc", "radio", "clock", "star", "share_2", "edit_2"
+  ]
+}

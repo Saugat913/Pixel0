@@ -1,0 +1,1171 @@
+#include "pixelzero/foundation/platform/desktop_platform.hpp"
+
+#if defined(_WIN32) && defined(PIXELZERO_HAS_GLFW)
+
+#ifndef NOMINMAX
+#  define NOMINMAX
+#endif
+#define GLFW_INCLUDE_NONE
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3.h>
+#include <GLFW/glfw3native.h>
+#include <audioclient.h>
+#include <commdlg.h>
+#include <dpapi.h>
+#include <dwmapi.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mmdeviceapi.h>
+#include <objbase.h>
+#include <propvarutil.h>
+#include <shellapi.h>
+#include <wincodec.h>
+#include <windows.h>
+#include <winhttp.h>
+
+#include "pixelzero/foundation/assets/cache_manager.hpp"
+#include "pixelzero/foundation/audio/audio_player.hpp"
+#include "pixelzero/foundation/platform/native_modules.hpp"
+#include "pixelzero/foundation/runtime.hpp"
+
+#include <atomic>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace pixelzero::platform {
+
+namespace {
+
+static std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+static HttpRawResponse win32_http_request(const std::string& url,
+                                          const std::vector<std::string>& headers,
+                                          const std::string* post_body,
+                                          long timeout_s) {
+    HttpRawResponse out{};
+    std::wstring wurl = utf8_to_wide(url);
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256]{};
+    wchar_t path[2048]{};
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = 2048;
+    if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) return out;
+
+    HINTERNET hSession = WinHttpOpen(L"Pixel0Desktop/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) return out;
+    int ms = static_cast<int>((timeout_s > 0 ? timeout_s : 15) * 1000);
+    WinHttpSetTimeouts(hSession, ms, ms, ms, ms);
+
+    HINTERNET hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);
+    if (!hConnect) { WinHttpCloseHandle(hSession); return out; }
+
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET hReq = WinHttpOpenRequest(hConnect, post_body ? L"POST" : L"GET", path,
+                                        nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!hReq) { WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession); return out; }
+
+    for (const auto& h : headers) {
+        std::wstring wh = utf8_to_wide(h + "\r\n");
+        WinHttpAddRequestHeaders(hReq, wh.c_str(), static_cast<DWORD>(wh.size()), WINHTTP_ADDREQ_FLAG_ADD);
+    }
+
+    LPVOID body_ptr = post_body ? const_cast<char*>(post_body->data()) : WINHTTP_NO_REQUEST_DATA;
+    DWORD body_len = post_body ? static_cast<DWORD>(post_body->size()) : 0;
+    if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, body_ptr, body_len, body_len, 0) &&
+        WinHttpReceiveResponse(hReq, nullptr)) {
+        DWORD status = 0, slen = sizeof(status);
+        if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen, WINHTTP_NO_HEADER_INDEX)) {
+            out.status = static_cast<long>(status);
+        }
+        DWORD avail = 0;
+        while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+            size_t prev = out.body.size();
+            out.body.resize(prev + avail);
+            DWORD got = 0;
+            if (!WinHttpReadData(hReq, out.body.data() + prev, avail, &got)) {
+                out.body.resize(prev);
+                break;
+            }
+            out.body.resize(prev + got);
+        }
+    }
+
+    WinHttpCloseHandle(hReq);
+    WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+    return out;
+}
+
+static std::string wide_to_utf8(const std::wstring& w);
+
+// Pure C++ zero-dependency DASH Fragmented MP4 (ftypdash / moof+mdat) -> ADTS (.aac) remuxer.
+// Windows Media Foundation IMFSourceReader returns 0 samples on local ftypdash files, whereas
+// ADTS .aac decodes 100% natively on every Windows 10/11 PC with full duration, seeking & audio!
+static uint32_t pz_rd32_be(const uint8_t* p) noexcept {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+static uint64_t pz_rd64_be(const uint8_t* p) noexcept {
+    return (static_cast<uint64_t>(pz_rd32_be(p)) << 32) | pz_rd32_be(p + 4);
+}
+static bool remux_dash_m4a_to_adts_file(const std::string& m4a_path, std::string& out_aac_path) {
+    std::ifstream ifs(m4a_path, std::ios::binary | std::ios::ate);
+    if (!ifs) return false;
+    auto sz = ifs.tellg();
+    if (sz < 24 || sz > 256 * 1024 * 1024) return false;
+    std::vector<uint8_t> in(static_cast<size_t>(sz));
+    ifs.seekg(0);
+    if (!ifs.read(reinterpret_cast<char*>(in.data()), sz)) return false;
+    if (std::memcmp(in.data() + 4, "ftyp", 4) != 0) return false;
+
+    // Only remux DASH/fragmented MP4 (contains "dash" brand or a "moof" box)
+    bool is_dash = (in.size() >= 12 && std::memcmp(in.data() + 8, "dash", 4) == 0);
+    if (!is_dash) {
+        size_t scan = 0;
+        while (scan + 8 <= in.size()) {
+            uint64_t bsz = pz_rd32_be(in.data() + scan);
+            size_t hdr = 8;
+            if (bsz == 1 && scan + 16 <= in.size()) { bsz = pz_rd64_be(in.data() + scan + 8); hdr = 16; }
+            else if (bsz == 0) bsz = in.size() - scan;
+            if (bsz < hdr || scan + bsz > in.size()) break;
+            if (std::memcmp(in.data() + scan + 4, "moof", 4) == 0) { is_dash = true; break; }
+            scan += static_cast<size_t>(bsz);
+        }
+    }
+    if (!is_dash) return false;
+
+    int aot = 2, sr_idx = 4, ch_cfg = 2; // AAC-LC, 44100Hz, Stereo defaults
+    std::vector<uint8_t> out;
+    out.reserve(in.size());
+    std::vector<uint32_t> pending_sizes;
+
+    size_t pos = 0;
+    while (pos + 8 <= in.size()) {
+        uint64_t bsz = pz_rd32_be(in.data() + pos);
+        size_t hdr = 8;
+        if (bsz == 1 && pos + 16 <= in.size()) { bsz = pz_rd64_be(in.data() + pos + 8); hdr = 16; }
+        else if (bsz == 0) bsz = in.size() - pos;
+        if (bsz < hdr || pos + bsz > in.size()) break;
+        const uint8_t* tag = in.data() + pos + 4;
+        const uint8_t* body = in.data() + pos + hdr;
+        size_t blen = static_cast<size_t>(bsz - hdr);
+
+        if (std::memcmp(tag, "moov", 4) == 0) {
+            for (size_t i = 0; i + 12 < blen; ++i) {
+                if (std::memcmp(body + i, "esds", 4) == 0) {
+                    size_t lim = std::min(blen, i + 128);
+                    for (size_t j = i + 8; j + 6 < lim; ++j) {
+                        if (body[j] == 0x05) {
+                            size_t k = j + 1;
+                            while (k < lim && (body[k] & 0x80)) ++k;
+                            ++k;
+                            if (k + 1 < lim) {
+                                uint16_t asc = (static_cast<uint16_t>(body[k]) << 8) | body[k + 1];
+                                int t_aot = (asc >> 11) & 0x1F;
+                                int t_sr = (asc >> 7) & 0x0F;
+                                int t_ch = (asc >> 3) & 0x0F;
+                                if (t_aot >= 1 && t_aot <= 4 && t_sr <= 12 && t_ch >= 1 && t_ch <= 7) {
+                                    aot = t_aot; sr_idx = t_sr; ch_cfg = t_ch;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        } else if (std::memcmp(tag, "moof", 4) == 0) {
+            pending_sizes.clear();
+            size_t mp = 0;
+            while (mp + 8 <= blen) {
+                uint32_t msz = pz_rd32_be(body + mp);
+                if (msz < 8 || mp + msz > blen) break;
+                if (std::memcmp(body + mp + 4, "traf", 4) == 0) {
+                    const uint8_t* tb = body + mp + 8;
+                    size_t tlen = msz - 8, tp = 0;
+                    uint32_t traf_def_sz = 0;
+                    while (tp + 8 <= tlen) {
+                        uint32_t tsz = pz_rd32_be(tb + tp);
+                        if (tsz < 8 || tp + tsz > tlen) break;
+                        const uint8_t* x = tb + tp + 8;
+                        size_t xl = tsz - 8;
+                        if (std::memcmp(tb + tp + 4, "tfhd", 4) == 0 && xl >= 8) {
+                            uint32_t fl = pz_rd32_be(x) & 0x00FFFFFFu;
+                            size_t o = 8;
+                            if (fl & 0x01) o += 8;
+                            if (fl & 0x02) o += 4;
+                            if (fl & 0x08) o += 4;
+                            if ((fl & 0x10) && o + 4 <= xl) traf_def_sz = pz_rd32_be(x + o);
+                        } else if (std::memcmp(tb + tp + 4, "trun", 4) == 0 && xl >= 8) {
+                            uint32_t fl = pz_rd32_be(x) & 0x00FFFFFFu;
+                            uint32_t sc = pz_rd32_be(x + 4);
+                            size_t o = 8;
+                            if (fl & 0x000001) o += 4;
+                            if (fl & 0x000004) o += 4;
+                            for (uint32_t i = 0; i < sc; ++i) {
+                                uint32_t ssz = traf_def_sz;
+                                if (fl & 0x000100) o += 4;
+                                if (fl & 0x000200) { if (o + 4 > xl) break; ssz = pz_rd32_be(x + o); o += 4; }
+                                if (fl & 0x000400) o += 4;
+                                if (fl & 0x000800) o += 4;
+                                if (ssz > 0) pending_sizes.push_back(ssz);
+                            }
+                        }
+                        tp += tsz;
+                    }
+                }
+                mp += msz;
+            }
+        } else if (std::memcmp(tag, "mdat", 4) == 0 && !pending_sizes.empty()) {
+            size_t mo = 0;
+            for (uint32_t fsz : pending_sizes) {
+                if (mo + fsz > blen) break;
+                uint32_t full_len = fsz + 7;
+                uint8_t adts[7] = {
+                    0xFF, 0xF1,
+                    static_cast<uint8_t>(((aot - 1) << 6) | (sr_idx << 2) | ((ch_cfg >> 2) & 1)),
+                    static_cast<uint8_t>(((ch_cfg & 3) << 6) | ((full_len >> 11) & 3)),
+                    static_cast<uint8_t>((full_len >> 3) & 0xFF),
+                    static_cast<uint8_t>(((full_len & 7) << 5) | 0x1F),
+                    0xFC
+                };
+                out.insert(out.end(), adts, adts + 7);
+                out.insert(out.end(), body + mo, body + mo + fsz);
+                mo += fsz;
+            }
+            pending_sizes.clear();
+        }
+        pos += static_cast<size_t>(bsz);
+    }
+    if (out.size() <= 1024) return false;
+
+    out_aac_path = m4a_path + ".aac";
+    std::string tmp = out_aac_path + ".part";
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    ofs.close();
+    std::error_code ec;
+    std::filesystem::rename(tmp, out_aac_path, ec);
+    return !ec;
+}
+
+// Pure Win32 Native Media Foundation (IMFSourceReader) -> Direct WASAPI (IAudioClient) Audio Engine:
+// - Decodes M4A/AAC, MP3, MP4, FLAC, WAV natively via Windows Media Foundation
+// - Streams 32-bit float PCM directly to the user-selected WASAPI IMMDevice endpoint
+// - Supports live output device switching, zero-latency volume scaling, seeking, and hardware position sync
+class Win32AudioEngine {
+public:
+    static Win32AudioEngine& instance() {
+        static Win32AudioEngine eng{};
+        return eng;
+    }
+
+    std::vector<AudioOutputDevice> list_output_devices() {
+        std::vector<AudioOutputDevice> out;
+        (void)CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        IMMDeviceEnumerator* enumerator = nullptr;
+        HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                      IID_PPV_ARGS(&enumerator));
+        if (FAILED(hr) || !enumerator) {
+            return {AudioOutputDevice{.id = "", .name = "System Default", .is_default = true, .is_active = true}};
+        }
+
+        std::string default_id;
+        IMMDevice* def_dev = nullptr;
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &def_dev)) && def_dev) {
+            LPWSTR wid = nullptr;
+            if (SUCCEEDED(def_dev->GetId(&wid)) && wid) {
+                default_id = wide_to_utf8(wid);
+                CoTaskMemFree(wid);
+            }
+            def_dev->Release();
+        }
+
+        std::string active_id;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            active_id = selected_device_id_.empty() ? default_id : selected_device_id_;
+        }
+
+        IMMDeviceCollection* coll = nullptr;
+        if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &coll)) && coll) {
+            UINT count = 0;
+            coll->GetCount(&count);
+            for (UINT i = 0; i < count; ++i) {
+                IMMDevice* dev = nullptr;
+                if (FAILED(coll->Item(i, &dev)) || !dev) continue;
+                AudioOutputDevice info{};
+                LPWSTR wid = nullptr;
+                if (SUCCEEDED(dev->GetId(&wid)) && wid) {
+                    info.id = wide_to_utf8(wid);
+                    CoTaskMemFree(wid);
+                }
+                IPropertyStore* props = nullptr;
+                if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props)) && props) {
+                    PROPVARIANT pv;
+                    PropVariantInit(&pv);
+                    if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) {
+                        info.name = wide_to_utf8(pv.pwszVal);
+                    }
+                    PropVariantClear(&pv);
+                    props->Release();
+                }
+                if (info.name.empty()) info.name = "Audio Output " + std::to_string(i + 1);
+                info.is_default = (info.id == default_id);
+                info.is_active = (info.id == active_id);
+                out.push_back(std::move(info));
+                dev->Release();
+            }
+            coll->Release();
+        }
+        enumerator->Release();
+        if (out.empty()) {
+            out.push_back(AudioOutputDevice{.id = "", .name = "System Default", .is_default = true, .is_active = true});
+        }
+        return out;
+    }
+
+    bool set_output_device(const std::string& device_id) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            selected_device_id_ = device_id;
+        }
+        device_switch_req_.store(true, std::memory_order_release);
+        return true;
+    }
+
+    void set_volume(float vol) {
+        volume_.store(std::clamp(vol, 0.0f, 1.0f), std::memory_order_release);
+    }
+
+    void load_and_play(const std::string& stream_url, const MediaMetadata& meta) {
+        uint64_t gen = load_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        playing_.store(true, std::memory_order_release);
+        pending_seek_sec_.store(-1.0f, std::memory_order_release);
+        if (stream_url.empty()) {
+            playing_.store(false, std::memory_order_release);
+            return;
+        }
+
+        // Download/cache on background thread, then stream decoded float PCM directly to WASAPI
+        std::thread([this, stream_url, meta, gen]() {
+            std::string local_file = stream_url;
+            if (stream_url.rfind("http://", 0) == 0 || stream_url.rfind("https://", 0) == 0) {
+                std::string cdir = CacheManager::instance().cache_dir();
+                if (cdir.empty()) cdir = native::FileSystem::app_cache_dir();
+                std::error_code ec;
+                std::filesystem::create_directories(cdir + "/audio", ec);
+                std::string key = !meta.id.empty() ? meta.id : std::to_string(std::hash<std::string>{}(stream_url));
+                std::string ext = (stream_url.find("mime=audio%2Fwebm") != std::string::npos ||
+                                   stream_url.find("mime=audio/webm") != std::string::npos) ? ".webm" : ".m4a";
+                local_file = cdir + "/audio/" + key + ext;
+                if (!std::filesystem::exists(local_file, ec) || std::filesystem::file_size(local_file, ec) < 4096) {
+                    std::vector<std::string> base_hdrs;
+                    if (!meta.user_agent.empty()) base_hdrs.push_back("User-Agent: " + meta.user_agent);
+                    else base_hdrs.push_back("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+
+                    // Fast 1.5 MB chunked Range download for YouTube CDN (bypasses single-stream throttling -> <1s!)
+                    const bool is_yt_cdn = (stream_url.find("googlevideo.com") != std::string::npos);
+                    std::string body_all;
+                    if (is_yt_cdn) {
+                        constexpr size_t kChunk = 1536 * 1024;
+                        size_t offset = 0;
+                        for (int part = 0; part < 24; ++part) {
+                            if (load_gen_.load(std::memory_order_acquire) != gen) return;
+                            auto hdrs = base_hdrs;
+                            hdrs.push_back("Range: bytes=" + std::to_string(offset) + "-" + std::to_string(offset + kChunk - 1));
+                            auto r = win32_http_request(stream_url, hdrs, nullptr, 15);
+                            if (load_gen_.load(std::memory_order_acquire) != gen) return;
+                            if (r.status < 200 || r.status >= 300 || r.body.empty()) break;
+                            body_all.append(r.body);
+                            offset += r.body.size();
+                            if (r.body.size() < kChunk) break;
+                        }
+                    } else {
+                        auto r = win32_http_request(stream_url, base_hdrs, nullptr, 20);
+                        if (load_gen_.load(std::memory_order_acquire) != gen) return;
+                        if (r.status >= 200 && r.status < 300) body_all = std::move(r.body);
+                    }
+
+                    if (body_all.size() > 1024) {
+                        if (body_all.size() >= 4 &&
+                            static_cast<unsigned char>(body_all[0]) == 0x1A &&
+                            static_cast<unsigned char>(body_all[1]) == 0x45) {
+                            local_file = cdir + "/audio/" + key + ".webm";
+                        } else if (body_all.size() >= 8 && body_all.compare(4, 4, "ftyp") == 0) {
+                            local_file = cdir + "/audio/" + key + ".m4a";
+                        }
+                        std::string tmp = local_file + ".part";
+                        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+                        if (ofs) {
+                            ofs.write(body_all.data(), static_cast<std::streamsize>(body_all.size()));
+                            ofs.close();
+                            std::filesystem::rename(tmp, local_file, ec);
+                        }
+                    } else {
+                        AudioPlayer::instance().sync_native_state(0.0f, meta.duration_sec > 1.0f ? meta.duration_sec : 180.0f, false);
+                        return;
+                    }
+                }
+            }
+            if (load_gen_.load(std::memory_order_acquire) != gen) return;
+            stream_file_to_wasapi(local_file, meta, gen);
+        }).detach();
+    }
+
+    void set_playing(bool playing) {
+        playing_.store(playing, std::memory_order_release);
+    }
+
+    void seek(float pos_sec) {
+        pending_seek_sec_.store(std::max(0.0f, pos_sec), std::memory_order_release);
+    }
+
+private:
+    void stream_file_to_wasapi(const std::string& file_path, const MediaMetadata& meta, uint64_t gen) {
+        (void)CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        HRESULT mf_hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+        if (FAILED(mf_hr)) {
+            AudioPlayer::instance().sync_native_state(0.0f, meta.duration_sec > 1.0f ? meta.duration_sec : 180.0f, false);
+            return;
+        }
+
+        float resume_pos_sec = 0.0f;
+        float track_dur = meta.duration_sec > 1.0f ? meta.duration_sec : 180.0f;
+        bool finished_naturally = false;
+        uint64_t total_frames_rendered = 0;
+
+        // If this is a YouTube DASH fragmented MP4 (ftypdash), transparently remux to native ADTS .aac once (<10ms)
+        std::string play_path = file_path;
+        {
+            std::error_code ec;
+            std::string cached_aac = file_path + ".aac";
+            if (std::filesystem::exists(cached_aac, ec) && std::filesystem::file_size(cached_aac, ec) > 4096) {
+                play_path = cached_aac;
+            } else {
+                std::string remuxed;
+                if (remux_dash_m4a_to_adts_file(file_path, remuxed)) {
+                    play_path = remuxed;
+                }
+            }
+        }
+
+        while (load_gen_.load(std::memory_order_acquire) == gen && !finished_naturally) {
+            device_switch_req_.store(false, std::memory_order_release);
+
+            // 1. Open selected WASAPI output endpoint (or system default)
+            IMMDeviceEnumerator* enumerator = nullptr;
+            IMMDevice* device = nullptr;
+            IAudioClient* audio_client = nullptr;
+            IAudioRenderClient* render_client = nullptr;
+            WAVEFORMATEX* mix_fmt = nullptr;
+            IMFSourceReader* reader = nullptr;
+
+            auto cleanup = [&]() {
+                if (audio_client) { audio_client->Stop(); audio_client->Release(); audio_client = nullptr; }
+                if (render_client) { render_client->Release(); render_client = nullptr; }
+                if (mix_fmt) { CoTaskMemFree(mix_fmt); mix_fmt = nullptr; }
+                if (reader) { reader->Release(); reader = nullptr; }
+                if (device) { device->Release(); device = nullptr; }
+                if (enumerator) { enumerator->Release(); enumerator = nullptr; }
+            };
+
+            // 1. Open local audio file with Media Foundation IMFSourceReader FIRST so we know its native sample rate/channels!
+            std::wstring wpath = utf8_to_wide(play_path);
+            if (FAILED(MFCreateSourceReaderFromURL(wpath.c_str(), nullptr, &reader)) || !reader) {
+                cleanup();
+                break;
+            }
+            (void)reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+            (void)reader->SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
+
+            // Query true duration
+            PROPVARIANT dur_var;
+            PropVariantInit(&dur_var);
+            if (SUCCEEDED(reader->GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &dur_var)) &&
+                (dur_var.vt == VT_I8 || dur_var.vt == VT_UI8)) {
+                float d = static_cast<float>(dur_var.uhVal.QuadPart) / 10'000'000.0f;
+                if (d > 1.0f) track_dur = d;
+            }
+            PropVariantClear(&dur_var);
+
+            // Request decoded 32-bit IEEE float PCM at the file's NATIVE sample rate & channel count!
+            // (Forcing a different sample rate on IMFSourceReader fails with MF_E_TOPO_CODEC_NOT_FOUND on 44.1kHz AAC -> 48kHz USB DAC!)
+            IMFMediaType* partial_type = nullptr;
+            if (SUCCEEDED(MFCreateMediaType(&partial_type)) && partial_type) {
+                partial_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+                partial_type->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
+                HRESULT st_hr = reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, partial_type);
+                partial_type->Release();
+                if (FAILED(st_hr)) {
+                    cleanup();
+                    break;
+                }
+            }
+
+            // Read back the decoder's ACTUAL sample rate, channels, and bits-per-sample
+            IMFMediaType* actual_type = nullptr;
+            if (FAILED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, &actual_type)) || !actual_type) {
+                cleanup();
+                break;
+            }
+            UINT32 sample_rate = 44100;
+            UINT32 channels = 2;
+            UINT32 bits_per_sample = 32;
+            (void)actual_type->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sample_rate);
+            (void)actual_type->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &channels);
+            (void)actual_type->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits_per_sample);
+            actual_type->Release();
+            if (sample_rate == 0) sample_rate = 44100;
+            if (channels == 0) channels = 2;
+            const uint32_t frame_bytes = channels * (bits_per_sample / 8);
+
+            // 2. Open selected WASAPI output endpoint (or system default) & let WASAPI AUTOCONVERTPCM resample 44.1k -> 48k natively!
+            if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) || !enumerator) {
+                cleanup();
+                break;
+            }
+            std::string want_dev;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                want_dev = selected_device_id_;
+            }
+            if (!want_dev.empty()) {
+                std::wstring wdev = utf8_to_wide(want_dev);
+                (void)enumerator->GetDevice(wdev.c_str(), &device);
+            }
+            if (!device) {
+                (void)enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device);
+            }
+            if (!device || FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&audio_client))) || !audio_client) {
+                cleanup();
+                break;
+            }
+
+            WAVEFORMATEX out_fmt{};
+            out_fmt.wFormatTag = (bits_per_sample == 32) ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
+            out_fmt.nChannels = static_cast<WORD>(channels);
+            out_fmt.nSamplesPerSec = sample_rate;
+            out_fmt.wBitsPerSample = static_cast<WORD>(bits_per_sample);
+            out_fmt.nBlockAlign = static_cast<WORD>(frame_bytes);
+            out_fmt.nAvgBytesPerSec = sample_rate * frame_bytes;
+            out_fmt.cbSize = 0;
+
+            constexpr DWORD kAutoConvert = 0x80000000u | 0x08000000u; // AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | SRC_DEFAULT_QUALITY
+            HRESULT init_hr = audio_client->Initialize(
+                AUDCLNT_SHAREMODE_SHARED, kAutoConvert, 1'000'000, 0, &out_fmt, nullptr);
+            UINT32 buf_frames = 0;
+            if (FAILED(init_hr) ||
+                FAILED(audio_client->GetBufferSize(&buf_frames)) || buf_frames == 0 ||
+                FAILED(audio_client->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&render_client))) || !render_client) {
+                cleanup();
+                break;
+            }
+
+            if (resume_pos_sec > 0.1f) {
+                PROPVARIANT pos_var;
+                PropVariantInit(&pos_var);
+                pos_var.vt = VT_I8;
+                pos_var.hVal.QuadPart = static_cast<LONGLONG>(resume_pos_sec * 10'000'000.0f);
+                (void)reader->SetCurrentPosition(GUID_NULL, pos_var);
+                PropVariantClear(&pos_var);
+            }
+
+            if (FAILED(audio_client->Start())) {
+                cleanup();
+                break;
+            }
+            bool wasapi_running = true;
+            AudioPlayer::instance().sync_native_state(resume_pos_sec, track_dur, playing_.load(std::memory_order_acquire));
+
+            // 3. Real-time PCM decode -> volume scale -> WASAPI render loop
+            std::vector<float> pcm_scratch;
+            while (load_gen_.load(std::memory_order_acquire) == gen &&
+                   !device_switch_req_.load(std::memory_order_acquire)) {
+                // Handle pause/resume cleanly
+                if (!playing_.load(std::memory_order_acquire)) {
+                    if (wasapi_running) {
+                        audio_client->Stop();
+                        wasapi_running = false;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    continue;
+                }
+                if (!wasapi_running) {
+                    audio_client->Start();
+                    wasapi_running = true;
+                }
+
+                // Handle seek request
+                float seek_t = pending_seek_sec_.exchange(-1.0f, std::memory_order_acq_rel);
+                if (seek_t >= 0.0f) {
+                    PROPVARIANT pos_var;
+                    PropVariantInit(&pos_var);
+                    pos_var.vt = VT_I8;
+                    pos_var.hVal.QuadPart = static_cast<LONGLONG>(seek_t * 10'000'000.0f);
+                    if (SUCCEEDED(reader->SetCurrentPosition(GUID_NULL, pos_var))) {
+                        audio_client->Stop();
+                        audio_client->Reset();
+                        audio_client->Start();
+                        resume_pos_sec = seek_t;
+                        AudioPlayer::instance().sync_native_position(seek_t);
+                    }
+                    PropVariantClear(&pos_var);
+                }
+
+                DWORD flags = 0;
+                LONGLONG ts_100ns = 0;
+                IMFSample* sample = nullptr;
+                HRESULT rhr = reader->ReadSample(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, nullptr, &flags, &ts_100ns, &sample);
+                if (FAILED(rhr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
+                    if (sample) sample->Release();
+                    if (flags & MF_SOURCE_READERF_ENDOFSTREAM) finished_naturally = true;
+                    break;
+                }
+                if (!sample) continue;
+
+                resume_pos_sec = static_cast<float>(std::max<LONGLONG>(0, ts_100ns)) / 10'000'000.0f;
+                AudioPlayer::instance().sync_native_position(resume_pos_sec);
+
+                IMFMediaBuffer* buf = nullptr;
+                if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
+                    BYTE* raw = nullptr;
+                    DWORD raw_len = 0;
+                    if (SUCCEEDED(buf->Lock(&raw, nullptr, &raw_len)) && raw && raw_len >= frame_bytes) {
+                        size_t total_frames = raw_len / frame_bytes;
+                        pcm_scratch.resize(total_frames * channels);
+                        std::memcpy(pcm_scratch.data(), raw, total_frames * frame_bytes);
+                        buf->Unlock();
+
+                        size_t offset_frames = 0;
+                        while (offset_frames < total_frames &&
+                               load_gen_.load(std::memory_order_acquire) == gen &&
+                               !device_switch_req_.load(std::memory_order_acquire)) {
+                            if (!playing_.load(std::memory_order_acquire)) {
+                                if (wasapi_running) { audio_client->Stop(); wasapi_running = false; }
+                                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                                continue;
+                            }
+                            if (!wasapi_running) { audio_client->Start(); wasapi_running = true; }
+                            if (pending_seek_sec_.load(std::memory_order_acquire) >= 0.0f) break;
+
+                            UINT32 padding = 0;
+                            if (FAILED(audio_client->GetCurrentPadding(&padding))) break;
+                            UINT32 avail = (buf_frames > padding) ? (buf_frames - padding) : 0;
+                            if (avail == 0) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                                continue;
+                            }
+                            UINT32 chunk = static_cast<UINT32>(std::min<size_t>(avail, total_frames - offset_frames));
+                            BYTE* dst = nullptr;
+                            if (SUCCEEDED(render_client->GetBuffer(chunk, &dst)) && dst) {
+                                float vol = volume_.load(std::memory_order_acquire);
+                                const float* src = pcm_scratch.data() + offset_frames * channels;
+                                float* out_f = reinterpret_cast<float*>(dst);
+                                size_t n_samp = static_cast<size_t>(chunk) * channels;
+                                for (size_t i = 0; i < n_samp; ++i) {
+                                    out_f[i] = src[i] * vol;
+                                }
+                                render_client->ReleaseBuffer(chunk, 0);
+                                offset_frames += chunk;
+                                total_frames_rendered += chunk;
+                            } else {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                            }
+                        }
+                    } else {
+                        buf->Unlock();
+                    }
+                    buf->Release();
+                }
+                sample->Release();
+            }
+
+            cleanup();
+            if (!device_switch_req_.load(std::memory_order_acquire)) break;
+        }
+
+        MFShutdown();
+        // NEVER auto-skip on 0-frame decode errors — only advance to next track after real audio finished playing!
+        if (finished_naturally && total_frames_rendered > 0 && resume_pos_sec > 2.0f &&
+            load_gen_.load(std::memory_order_acquire) == gen) {
+            AudioPlayer::instance().dispatch_remote_next();
+        } else if (load_gen_.load(std::memory_order_acquire) == gen) {
+            AudioPlayer::instance().sync_native_state(resume_pos_sec, track_dur, false);
+        }
+    }
+
+    std::mutex mu_;
+    std::atomic<uint64_t> load_gen_{0};
+    std::atomic<bool> playing_{false};
+    std::atomic<float> volume_{0.85f};
+    std::atomic<float> pending_seek_sec_{-1.0f};
+    std::atomic<bool> device_switch_req_{false};
+    std::string selected_device_id_{};
+};
+
+static void init_win32_desktop_audio_once() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+
+    AudioPlayer::instance().set_platform_bridge(
+        [](const std::string& stream_url, const MediaMetadata& meta) {
+            Win32AudioEngine::instance().load_and_play(stream_url, meta);
+        },
+        [](bool playing) {
+            Win32AudioEngine::instance().set_playing(playing);
+        },
+        [](float pos_sec) {
+            Win32AudioEngine::instance().seek(pos_sec);
+        },
+        [](const MediaMetadata&, const PlaybackState&) {}
+    );
+    AudioPlayer::instance().set_device_bridge(
+        []() { return Win32AudioEngine::instance().list_output_devices(); },
+        [](const std::string& id) { return Win32AudioEngine::instance().set_output_device(id); },
+        [](float vol) { Win32AudioEngine::instance().set_volume(vol); }
+    );
+}
+
+static std::optional<DecodedImage> win32_decode_image_rgba(const std::string& path) {
+    if (path.empty()) return std::nullopt;
+    (void)CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IWICImagingFactory* factory = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&factory));
+    if (FAILED(hr) || !factory) return std::nullopt;
+
+    std::wstring wpath = utf8_to_wide(path);
+    IWICBitmapDecoder* decoder = nullptr;
+    hr = factory->CreateDecoderFromFilename(wpath.c_str(), nullptr, GENERIC_READ,
+                                            WICDecodeMetadataCacheOnDemand, &decoder);
+    if (FAILED(hr) || !decoder) {
+        factory->Release();
+        return std::nullopt;
+    }
+
+    IWICBitmapFrameDecode* frame = nullptr;
+    hr = decoder->GetFrame(0, &frame);
+    if (FAILED(hr) || !frame) {
+        decoder->Release();
+        factory->Release();
+        return std::nullopt;
+    }
+
+    IWICFormatConverter* conv = nullptr;
+    hr = factory->CreateFormatConverter(&conv);
+    std::optional<DecodedImage> result{};
+    if (SUCCEEDED(hr) && conv) {
+        hr = conv->Initialize(frame, GUID_WICPixelFormat32bppRGBA,
+                              WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+        if (SUCCEEDED(hr)) {
+            UINT w = 0, h = 0;
+            if (SUCCEEDED(conv->GetSize(&w, &h)) && w > 0 && h > 0 && w <= 4096 && h <= 4096) {
+                DecodedImage img{};
+                img.width = static_cast<uint32_t>(w);
+                img.height = static_cast<uint32_t>(h);
+                img.rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+                if (SUCCEEDED(conv->CopyPixels(nullptr, w * 4, static_cast<UINT>(img.rgba.size()), img.rgba.data()))) {
+                    detail::detect_content_crop(img);
+                    result = std::move(img);
+                }
+            }
+        }
+        conv->Release();
+    }
+    frame->Release();
+    decoder->Release();
+    factory->Release();
+    return result;
+}
+
+static std::string wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+// Native Win32 System Tray (Shell_NotifyIconW + TrackPopupMenu right-click context menu)
+class Win32TrayHost {
+public:
+    static Win32TrayHost& instance() {
+        static Win32TrayHost inst{};
+        return inst;
+    }
+
+    Status configure(const std::string& tooltip,
+                     const std::vector<TrayMenuItem>& items,
+                     std::function<void()> on_activate) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            tooltip_ = tooltip;
+            items_ = items;
+            on_activate_ = std::move(on_activate);
+        }
+        if (visible_.load(std::memory_order_acquire)) {
+            update_tip_on_tray();
+        }
+        return Status::Ok();
+    }
+
+    Status show() {
+        ensure_hwnd();
+        if (!hwnd_) return Status::Internal("Failed to create tray message window");
+        if (visible_.exchange(true, std::memory_order_acq_rel)) {
+            update_tip_on_tray();
+            return Status::Ok();
+        }
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = hwnd_;
+        nid.uID = 1001;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_APP + 42;
+        HINSTANCE hinst = GetModuleHandleW(nullptr);
+        nid.hIcon = LoadIconW(hinst, L"IDI_ICON1");
+        if (!nid.hIcon) nid.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512)); // IDI_APPLICATION
+        std::wstring wtip;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            wtip = utf8_to_wide(tooltip_.empty() ? "Pixel0 App" : tooltip_);
+        }
+        wcsncpy_s(nid.szTip, wtip.c_str(), _TRUNCATE);
+        if (!Shell_NotifyIconW(NIM_ADD, &nid)) {
+            visible_.store(false, std::memory_order_release);
+            return Status::Internal("Shell_NotifyIconW(NIM_ADD) failed");
+        }
+        return Status::Ok();
+    }
+
+    void hide() {
+        if (!visible_.exchange(false, std::memory_order_acq_rel)) return;
+        if (!hwnd_) return;
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = hwnd_;
+        nid.uID = 1001;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+
+    [[nodiscard]] bool is_visible() const noexcept {
+        return visible_.load(std::memory_order_acquire);
+    }
+
+private:
+    static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == WM_APP + 42) {
+            auto ev = LOWORD(lp);
+            if (ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK) {
+                SystemTray::trigger_activate();
+                return 0;
+            }
+            if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
+                Win32TrayHost::instance().show_context_menu(hwnd);
+                return 0;
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    void ensure_hwnd() {
+        if (hwnd_) return;
+        HINSTANCE hinst = GetModuleHandleW(nullptr);
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = &Win32TrayHost::tray_wnd_proc;
+        wc.hInstance = hinst;
+        wc.lpszClassName = L"Pixel0TrayMsgWnd";
+        RegisterClassW(&wc);
+        hwnd_ = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hinst, nullptr);
+    }
+
+    void update_tip_on_tray() {
+        if (!hwnd_ || !visible_.load(std::memory_order_acquire)) return;
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = hwnd_;
+        nid.uID = 1001;
+        nid.uFlags = NIF_TIP;
+        std::wstring wtip;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            wtip = utf8_to_wide(tooltip_.empty() ? "Pixel0 App" : tooltip_);
+        }
+        wcsncpy_s(nid.szTip, wtip.c_str(), _TRUNCATE);
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+
+    void show_context_menu(HWND hwnd) {
+        std::vector<TrayMenuItem> copy;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            copy = items_;
+        }
+        if (copy.empty()) return;
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        for (size_t i = 0; i < copy.size(); ++i) {
+            if (copy[i].is_separator) {
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            } else {
+                UINT flags = MF_STRING | (copy[i].enabled ? MF_ENABLED : MF_GRAYED);
+                std::wstring wlabel = utf8_to_wide(copy[i].label);
+                AppendMenuW(menu, flags, static_cast<UINT_PTR>(i + 1), wlabel.c_str());
+            }
+        }
+        POINT pt{};
+        GetCursorPos(&pt);
+        SetForegroundWindow(hwnd);
+        UINT chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        if (chosen >= 1 && chosen <= copy.size()) {
+            const auto& item = copy[chosen - 1];
+            if (!item.id.empty()) {
+                SystemTray::trigger_menu_item(item.id);
+            } else if (item.on_click) {
+                item.on_click();
+            }
+        }
+    }
+
+    std::mutex mu_;
+    std::string tooltip_;
+    std::vector<TrayMenuItem> items_;
+    std::function<void()> on_activate_;
+    std::atomic<bool> visible_{false};
+    HWND hwnd_ = nullptr;
+};
+
+static void init_win32_native_modules_once() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+
+    // 0. Native System Tray (Shell_NotifyIconW + Right-Click Context Menu)
+    SystemTray::set_backend({
+        .configure = [](const std::string& tip, const std::vector<TrayMenuItem>& items, std::function<void()> on_act) {
+            return Win32TrayHost::instance().configure(tip, items, std::move(on_act));
+        },
+        .show = []() { return Win32TrayHost::instance().show(); },
+        .hide = []() { Win32TrayHost::instance().hide(); },
+        .is_visible = []() { return Win32TrayHost::instance().is_visible(); }
+    });
+
+    // 1. Clipboard (Win32 CF_UNICODETEXT)
+    native::Clipboard::set_backend({
+        .set_text = [](const std::string& text) -> Status {
+            if (!OpenClipboard(nullptr)) return Status::Internal("OpenClipboard failed");
+            EmptyClipboard();
+            std::wstring w = utf8_to_wide(text);
+            HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t));
+            if (!hmem) { CloseClipboard(); return Status::Internal("GlobalAlloc failed"); }
+            auto* dst = static_cast<wchar_t*>(GlobalLock(hmem));
+            if (dst) {
+                std::memcpy(dst, w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+                GlobalUnlock(hmem);
+            }
+            SetClipboardData(CF_UNICODETEXT, hmem);
+            CloseClipboard();
+            return Status::Ok();
+        },
+        .get_text = []() -> Result<std::string> {
+            if (!OpenClipboard(nullptr)) return Err<std::string>(Status::Internal("OpenClipboard failed"));
+            HANDLE h = GetClipboardData(CF_UNICODETEXT);
+            std::string out;
+            if (h) {
+                auto* src = static_cast<const wchar_t*>(GlobalLock(h));
+                if (src) { out = wide_to_utf8(std::wstring(src)); GlobalUnlock(h); }
+            }
+            CloseClipboard();
+            return out;
+        }
+    });
+
+    // 2. UrlLauncher (Win32 ShellExecuteW)
+    native::UrlLauncher::set_handler([](const std::string& url) -> Status {
+        std::wstring w = utf8_to_wide(url);
+        auto rc = reinterpret_cast<intptr_t>(ShellExecuteW(nullptr, L"open", w.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+        return rc > 32 ? Status::Ok() : Status::Internal("ShellExecuteW failed");
+    });
+
+    // 3. SystemTheme (Windows Registry AppsUseLightTheme)
+    native::SystemTheme::set_provider([]() -> native::SystemThemeMode {
+        DWORD val = 0, sz = sizeof(val);
+        if (RegGetValueW(HKEY_CURRENT_USER,
+                         L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                         L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS) {
+            return (val == 1) ? native::SystemThemeMode::Light : native::SystemThemeMode::Dark;
+        }
+        return native::SystemThemeMode::Dark;
+    });
+
+    // 4. SecureStorage (Windows DPAPI CryptProtectData / CryptUnprotectData in persistent %LOCALAPPDATA%\Pixel0\data\secure)
+    native::SecureStorage::set_backend({
+        .write = [](const std::string& key, const std::string& value) -> Status {
+            std::error_code ec;
+            auto dir = std::filesystem::path(native::FileSystem::app_data_dir()) / "secure";
+            std::filesystem::create_directories(dir, ec);
+            DATA_BLOB in{static_cast<DWORD>(value.size()), reinterpret_cast<BYTE*>(const_cast<char*>(value.data()))};
+            DATA_BLOB out{};
+            if (!CryptProtectData(&in, L"Pixel0", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+                return Status::Internal("CryptProtectData failed");
+            }
+            std::string fname = std::to_string(std::hash<std::string>{}(key)) + ".dpapi";
+            std::ofstream ofs(dir / fname, std::ios::binary | std::ios::trunc);
+            if (ofs) ofs.write(reinterpret_cast<const char*>(out.pbData), static_cast<std::streamsize>(out.cbData));
+            LocalFree(out.pbData);
+            return ofs.good() ? Status::Ok() : Status::Internal("Failed writing secure blob");
+        },
+        .read = [](const std::string& key) -> Result<std::string> {
+            auto path = std::filesystem::path(native::FileSystem::app_data_dir()) / "secure" / (std::to_string(std::hash<std::string>{}(key)) + ".dpapi");
+            auto bytes = native::FileSystem::read_bytes(path.generic_string());
+            if (!bytes.has_value()) return Err<std::string>(bytes.error());
+            DATA_BLOB in{static_cast<DWORD>(bytes->size()), bytes->data()};
+            DATA_BLOB out{};
+            if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+                return Err<std::string>(Status::Internal("CryptUnprotectData failed"));
+            }
+            std::string plain(reinterpret_cast<const char*>(out.pbData), out.cbData);
+            LocalFree(out.pbData);
+            return plain;
+        },
+        .remove = [](const std::string& key) -> Status {
+            std::error_code ec;
+            auto path = std::filesystem::path(native::FileSystem::app_data_dir()) / "secure" / (std::to_string(std::hash<std::string>{}(key)) + ".dpapi");
+            std::filesystem::remove(path, ec);
+            return Status::Ok();
+        }
+    });
+
+    // 5. FilePicker (Win32 GetOpenFileNameW / GetSaveFileNameW)
+    native::FilePicker::set_backend({
+        .pick_files = [](const std::vector<native::FileFilter>&, bool) -> Result<std::vector<std::string>> {
+            wchar_t buf[MAX_PATH * 4]{};
+            OPENFILENAMEW ofn{};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.lpstrFile = buf;
+            ofn.nMaxFile = static_cast<DWORD>(std::size(buf));
+            ofn.lpstrFilter = L"All Files\0*.*\0";
+            ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+            if (!GetOpenFileNameW(&ofn)) return Err<std::vector<std::string>>(Status::Cancelled("Cancelled"));
+            return std::vector<std::string>{wide_to_utf8(std::wstring(buf))};
+        },
+        .save_file = [](const std::string& suggested, const std::vector<native::FileFilter>&) -> Result<std::string> {
+            wchar_t buf[MAX_PATH * 4]{};
+            std::wstring wsug = utf8_to_wide(suggested);
+            wcsncpy_s(buf, wsug.c_str(), std::size(buf) - 1);
+            OPENFILENAMEW ofn{};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.lpstrFile = buf;
+            ofn.nMaxFile = static_cast<DWORD>(std::size(buf));
+            ofn.lpstrFilter = L"All Files\0*.*\0";
+            ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+            if (!GetSaveFileNameW(&ofn)) return Err<std::string>(Status::Cancelled("Cancelled"));
+            return wide_to_utf8(std::wstring(buf));
+        }
+    });
+}
+
+static void init_win32_desktop_net_once() {
+    init_win32_desktop_audio_once();
+    init_win32_native_modules_once();
+    static bool done = false;
+    if (done) return;
+    done = true;
+    CacheManager::instance().set_image_decoder(win32_decode_image_rgba);
+    std::string cdir = CacheManager::instance().cache_dir();
+    if (cdir.empty()) {
+        cdir = native::FileSystem::app_cache_dir();
+    }
+    CacheManager::instance().configure(
+        cdir,
+        [](const std::string& url, const std::string& dst_path) -> bool {
+            auto r = win32_http_request(url, {"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}, nullptr, 15);
+            if (r.status < 200 || r.status >= 300 || r.body.empty()) return false;
+            std::ofstream ofs(dst_path, std::ios::binary | std::ios::trunc);
+            if (!ofs) return false;
+            ofs.write(r.body.data(), static_cast<std::streamsize>(r.body.size()));
+            return ofs.good();
+        },
+        [](const std::string& url) -> std::string {
+            auto r = win32_http_request(url, {"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}, nullptr, 15);
+            return (r.status >= 200 && r.status < 300) ? r.body : std::string{};
+        },
+        win32_http_request);
+}
+
+} // namespace
+
+void init_native_desktop_bridges() {
+    init_win32_desktop_net_once();
+}
+
+NativeWindow extract_native_window_handle(GLFWwindow* win) {
+    init_win32_desktop_net_once();
+    NativeWindow nw{};
+    if (!win) return nw;
+    nw.type = NativeWindowHandleType::Win32;
+    nw.native_window = static_cast<void*>(glfwGetWin32Window(win));
+    nw.native_display = static_cast<void*>(GetModuleHandleW(nullptr));
+    nw.backend_handle = static_cast<void*>(win);
+    return nw;
+}
+
+void apply_native_window_decorations(GLFWwindow* win, bool dark_titlebar) {
+    if (!win) return;
+    HWND hwnd = glfwGetWin32Window(win);
+    if (!hwnd) return;
+    // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Windows 10 20H1+ & Windows 11)
+    BOOL dark = dark_titlebar ? TRUE : FALSE;
+    constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
+    (void)DwmSetWindowAttribute(hwnd, kDwmwaUseImmersiveDarkMode, &dark, sizeof(dark));
+
+    // Apply embedded app.rc icon (IDI_ICON1) to both titlebar and taskbar regardless of working directory
+    HINSTANCE hinst = GetModuleHandleW(nullptr);
+    if (HICON hIcon = LoadIconW(hinst, L"IDI_ICON1")) {
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hIcon));
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hIcon));
+    }
+}
+
+Status start_native_window_drag(GLFWwindow* win) {
+    if (!win) return Status::InvalidArgument("Window is null");
+    HWND hwnd = glfwGetWin32Window(win);
+    if (!hwnd) return Status::Internal("HWND unavailable");
+    ReleaseCapture();
+    SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+    return Status::Ok();
+}
+
+WindowServerKind detect_native_window_server() {
+    return WindowServerKind::Win32;
+}
+
+} // namespace pixelzero::platform
+
+#endif // _WIN32 && PIXELZERO_HAS_GLFW

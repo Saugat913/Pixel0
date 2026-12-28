@@ -1,0 +1,1285 @@
+#pragma once
+
+#include "pixelzero/foundation/animation/curves.hpp"
+#include "pixelzero/foundation/handle.hpp"
+#include "pixelzero/foundation/render/frame_snapshot.hpp"
+#include "pixelzero/foundation/platform/platform_capabilities.hpp"
+#include "pixelzero/foundation/render/glass.hpp"
+#include "pixelzero/foundation/render/text_engine.hpp"
+#include "pixelzero/foundation/ui/gesture.hpp"
+#include "pixelzero/foundation/ui/icons.hpp"
+#include "pixelzero/foundation/ui/ime.hpp"
+#include "pixelzero/foundation/ui/layout.hpp"
+#include "pixelzero/foundation/ui/theme.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace pixelzero {
+
+enum class WidgetKind : uint8_t {
+    App = 0,
+    Scaffold,
+    SafeArea,
+    AppBar,
+    Text,
+    RichText,
+    Icon,
+    Image,
+    Container,
+    Padding,
+    Align,
+    Center,
+    Row,
+    Column,
+    Stack,
+    Positioned,
+    Expanded,
+    SizedBox,
+    Button,
+    IconButton,
+    FloatingActionButton,
+    Card,
+    TextField,
+    TextArea,
+    Checkbox,
+    Switch,
+    Slider,
+    ListView,
+    ScrollView,
+    TabBar,
+    Dialog,
+    BottomSheet,
+    Snackbar,
+    GestureDetector,
+    AnimatedContainer,
+    Semantics,
+    Divider,
+    CircularProgress
+};
+
+enum class FontWeight : uint8_t {
+    Regular = 0,
+    Medium,
+    SemiBold,
+    Bold
+};
+
+enum class TextOverflow : uint8_t {
+    Wrap = 0,     // Default: break lines at word boundaries to stay strictly within bounds!
+    Ellipsis,     // Truncate last line with "..." when exceeding max_lines / width
+    Clip          // Clip cleanly at bounds
+};
+
+struct Widget {
+    WidgetKind kind = WidgetKind::Container;
+    std::string key;                       // Explicit key for Element reconciliation
+    std::string text;                      // Text, Button label, AppBar title, Semantics label
+    std::optional<float> width;
+    std::optional<float> height;
+    EdgeInsets padding{};
+    float gap = 0.0f;
+    float flex = 0.0f;
+    float font_size = 0.0f;                // 0 => use ExpressiveTheme body size
+    FontWeight font_weight = FontWeight::Regular;
+    TextOverflow text_overflow = TextOverflow::Wrap;
+    uint32_t max_lines = 0;                // 0 => unlimited lines when wrapping
+    float corner_radius = 0.0f;
+    float border_width = 0.0f;
+    float opacity = 1.0f;
+    float translate_x = 0.0f;
+    float translate_y = 0.0f;
+    float scale = 1.0f;
+    float rotation_deg = 0.0f;             // 2D subtree rotation around widget center in degrees
+    std::string hero_tag{};                // Flutter-style Hero shared-element tag (300ms EaseInOut morph!)
+    float elevation = 0.0f;
+    float scroll_offset = 0.0f;
+    float auto_scroll_target = -1.0f;      // When >= 0, ScrollView smoothly glides to this offset
+    int32_t scroll_to_child_index = -1;    // When >= 0, ScrollView glides to EXACT laid-out position of child[index] (zero drift!)
+    float scroll_to_child_lead = 32.0f;    // Leading margin kept above the focused child in ScrollView
+    bool scroll_to_child_center = false;   // When true, centers child[index] vertically inside ScrollView viewport
+    bool animate_opacity = false;          // Smooth 400ms cubic-bezier opacity & scale transition on keyed widgets
+    float slider_value = 0.0f;
+    bool slider_wavy = false;              // Material 3 Expressive sine-wave progress bar
+    bool slider_wave_active = false;       // Animates sine-wave amplitude when playing
+    bool icon_spin = false;                // Smooth GPU-rotated VectorIcon (e.g. Lucide loader)
+    float sliding_indicator_pos = -1.0f;   // For spring-sliding tab/segment pill in [0, N-1]
+    uint32_t sliding_indicator_count = 0;
+    Color sliding_active_color = Color::from_rgb(0xFA2D48);
+    float karaoke_progress = -1.0f;        // [0..1] live karaoke sweep progress when >= 0
+    bool blocks_hit_test = false;          // Z-index modal barrier: stops events reaching lower Stack siblings!
+    bool draggable_sheet = false;          // Drag down to dismiss / up to expand sheet!
+    bool reorder_handle = false;           // Tap = normal action, 260ms long-press = drag reorder!
+    bool reorderable_list = false;         // DraggableList: enables live drag-and-drop reordering of DraggableListItems
+    bool draggable_list_item = false;      // DraggableListItem: marks a child eligible for drag reordering
+    bool scroll_horizontal = false;
+    bool scroll_is_refreshing = false;     // Pull-to-refresh active fetch state
+    std::function<void()> on_refresh{};    // Pull-to-refresh trigger callback
+    bool checked = false;
+    bool focused = false;
+    bool secure = false;
+    std::string placeholder{};
+    bool relayout_boundary = false;        // Isolates leaf relayouts from parent
+    bool jelly_press = false;              // Playful iOS 26/27 spring press scale + local glass bloom
+    Alignment alignment = Alignment::TopLeft;
+    MainAxisAlignment main_axis = MainAxisAlignment::Start;
+    CrossAxisAlignment cross_axis = CrossAxisAlignment::Start;
+    TextDirection direction = TextDirection::Ltr;
+    std::optional<float> pos_left;
+    std::optional<float> pos_top;
+    std::optional<float> pos_right;
+    std::optional<float> pos_bottom;
+    std::optional<Color> background_color;
+    std::optional<Color> gradient_end_color;
+    float gradient_angle_deg = 135.0f;
+    std::optional<Color> foreground_color;
+    std::optional<Color> border_color;
+    GlassStyle glass = GlassStyle::none();
+    IconData icon{};
+    IconData leading_icon{};
+    float icon_stroke_width = 2.0f;
+    TextureHandle image_texture{};
+    std::string image_path{};
+    std::string image_url{};               // Lazy network image URL: fetched ONLY when widget passes visibility culling!
+    GestureCallbacks gestures{};
+    std::function<void(size_t)> on_slide_select{};
+    std::function<void()> on_sheet_dismiss{};
+    std::function<void(size_t)> on_drag_start{};
+    std::function<void(size_t, size_t)> on_drag_end{};
+    std::function<void(size_t, size_t)> on_reorder{};
+    std::function<void()> on_reorder_start{};
+    std::function<void(float)> on_reorder_drag{};
+    std::function<void()> on_reorder_end{};
+    std::function<void(const std::string&)> on_text_changed{};
+    std::function<void(const std::string&)> on_text_submit{};
+    std::vector<Widget> children;
+};
+
+// --- Plain Designated-Initializer Props Structs (Zero Raw Pointers in App Code) ---
+
+struct TextProps {
+    std::string key{};
+    float font_size = 0.0f;
+    FontWeight weight = FontWeight::Regular;
+    std::optional<Color> color{};
+    TextOverflow overflow = TextOverflow::Wrap;
+    uint32_t max_lines = 0;
+    float karaoke_progress = -1.0f;
+};
+
+struct IconProps {
+    std::string key{};
+    float size = 24.0f;
+    float stroke_width = 2.0f;
+    std::optional<Color> color{};
+};
+
+struct ContainerProps {
+    std::string key{};
+    std::optional<float> width{};
+    std::optional<float> height{};
+    EdgeInsets padding{};
+    float corner_radius = 0.0f;
+    float border_width = 0.0f;
+    std::optional<Color> color{};
+    std::optional<Color> gradient_end{};
+    float gradient_angle_deg = 135.0f;
+    std::optional<Color> border_color{};
+    GlassStyle glass = GlassStyle::none();
+    bool relayout_boundary = false;
+    std::vector<Widget> children{};
+};
+
+struct FlexProps {
+    std::string key{};
+    float gap = 0.0f;
+    MainAxisAlignment main_axis = MainAxisAlignment::Start;
+    CrossAxisAlignment cross_axis = CrossAxisAlignment::Start;
+    TextDirection direction = TextDirection::Ltr;
+    std::vector<Widget> children{};
+};
+
+struct ButtonProps {
+    std::string key{};
+    std::string label{};
+    IconData icon{};
+    std::optional<float> width{};
+    std::optional<float> height{};
+    std::optional<float> corner_radius{};
+    float font_size = 0.0f;
+    FontWeight weight = FontWeight::Medium;
+    std::optional<Color> color{};
+    std::optional<Color> text_color{};
+    std::optional<Color> border_color{};
+    float border_width = 0.0f;
+    GlassStyle glass = GlassStyle::none();
+    std::function<void()> on_tap{};
+};
+
+struct BottomNavItem {
+    IconData icon{};
+    std::string label{};
+};
+
+struct BottomNavBarProps {
+    std::string key{};
+    std::vector<BottomNavItem> items{};
+    size_t active_index = 0;
+    Color active_color = Color::from_rgb(0xFF9F0A);
+    Color inactive_color = Color::from_rgb(0xC7C7CC);
+    GlassStyle glass = GlassStyle::regular(true);
+    std::function<void(size_t)> on_select{};
+};
+
+struct CircularProgressProps {
+    std::string key{};
+    float size = 220.0f;
+    float progress = 1.0f;
+    float stroke_width = 8.0f;
+    Color color = Color::from_rgb(0xFF9F0A);
+    Color track_color = Color::from_rgb(0x2C2C2E);
+    std::vector<Widget> children{};
+};
+
+struct ScaffoldProps {
+    std::string key{};
+    std::optional<Widget> app_bar{};
+    std::optional<Widget> body{};
+    std::optional<Widget> bottom_bar{};
+    std::optional<Widget> fab{};
+    std::optional<Widget> overlay{};
+    std::optional<Color> background_color{};
+    bool extend_body_behind_app_bar = false;
+};
+
+struct AppBarProps {
+    std::string key{};
+    std::string title{};
+    GlassStyle glass = GlassStyle::frosted(20.0f); // Liquid Glass floating chrome by default
+};
+
+struct SizedBoxProps {
+    std::string key{};
+    std::optional<float> width{};
+    std::optional<float> height{};
+    std::vector<Widget> children{};
+};
+
+struct PaddingProps {
+    std::string key{};
+    EdgeInsets padding{};
+    std::vector<Widget> children{};
+};
+
+struct AlignProps {
+    std::string key{};
+    Alignment alignment = Alignment::Center;
+    std::vector<Widget> children{};
+};
+
+struct PositionedProps {
+    std::string key{};
+    std::optional<float> left{};
+    std::optional<float> top{};
+    std::optional<float> right{};
+    std::optional<float> bottom{};
+    std::vector<Widget> children{};
+};
+
+struct ExpandedProps {
+    std::string key{};
+    float flex = 1.0f;
+    std::vector<Widget> children{};
+};
+
+struct ToggleProps {
+    std::string key{};
+    std::string label{};
+    bool value = false;
+    std::function<void()> on_tap{};
+};
+
+struct SliderProps {
+    std::string key{};
+    float value = 0.5f;
+    std::optional<float> width{};
+    std::optional<Color> active_color{};
+    bool wavy = false;
+    bool wave_active = false;
+    std::function<void(float)> on_changed{};
+};
+
+struct TextFieldProps {
+    std::string key{};
+    std::string text{};
+    std::string placeholder{};
+    IconData leading_icon{};
+    std::optional<float> width{};
+    bool multiline = false;
+    bool secure = false;
+    bool focused = false;
+    std::function<void()> on_tap{};
+    std::function<void(const std::string&)> on_changed{};
+    std::function<void(const std::string&)> on_submit{};
+};
+
+struct ScrollProps {
+    std::string key{};
+    float scroll_offset = 0.0f;
+    float auto_scroll_target = -1.0f;
+    int32_t scroll_to_child_index = -1;
+    float scroll_to_child_lead = 32.0f;
+    bool scroll_to_child_center = false;
+    float gap = 0.0f;
+    bool horizontal = false;
+    bool is_refreshing = false;
+    EdgeInsets padding{};
+    std::vector<Widget> children{};
+    std::function<void(float)> on_scroll{};
+    std::function<void()> on_refresh{};
+};
+
+struct OverlayProps {
+    std::string key{};
+    std::string title{};
+    GlassStyle glass = GlassStyle::frosted(24.0f);
+    std::vector<Widget> children{};
+};
+
+// --- Expressive Core v1 Widget Builders ---
+
+inline Widget Text(std::string content, TextProps p = {}) {
+    return Widget{
+        .kind = WidgetKind::Text,
+        .key = std::move(p.key),
+        .text = std::move(content),
+        .font_size = p.font_size,
+        .font_weight = p.weight,
+        .text_overflow = p.overflow,
+        .max_lines = p.max_lines,
+        .karaoke_progress = p.karaoke_progress,
+        .foreground_color = p.color
+    };
+}
+
+inline Widget RichText(std::string content, TextProps p = {}) {
+    Widget w = Text(std::move(content), std::move(p));
+    w.kind = WidgetKind::RichText;
+    return w;
+}
+
+inline Widget Icon(IconData icon, IconProps p = {}) {
+    return Widget{
+        .kind = WidgetKind::Icon,
+        .key = std::move(p.key),
+        .width = p.size,
+        .height = p.size,
+        .relayout_boundary = true,
+        .foreground_color = p.color,
+        .icon = icon,
+        .icon_stroke_width = p.stroke_width
+    };
+}
+
+inline Widget Icon(std::string glyph, TextProps p = {}) {
+    Widget w = Text(std::move(glyph), std::move(p));
+    w.kind = WidgetKind::Icon;
+    return w;
+}
+
+inline Widget Image(TextureHandle tex, float w, float h, std::string key = {}) {
+    return Widget{
+        .kind = WidgetKind::Image,
+        .key = std::move(key),
+        .width = w,
+        .height = h,
+        .image_texture = tex
+    };
+}
+
+inline Widget Container(ContainerProps p) {
+    return Widget{
+        .kind = WidgetKind::Container,
+        .key = std::move(p.key),
+        .width = p.width,
+        .height = p.height,
+        .padding = p.padding,
+        .corner_radius = p.corner_radius,
+        .border_width = p.border_width,
+        .relayout_boundary = p.relayout_boundary || (p.width.has_value() && p.height.has_value()),
+        .background_color = p.color,
+        .gradient_end_color = p.gradient_end,
+        .gradient_angle_deg = p.gradient_angle_deg,
+        .border_color = p.border_color,
+        .glass = p.glass,
+        .children = std::move(p.children)
+    };
+}
+
+inline Widget AnimatedContainer(ContainerProps p) {
+    Widget w = Container(std::move(p));
+    w.kind = WidgetKind::AnimatedContainer;
+    return w;
+}
+
+inline Widget Card(ContainerProps p) {
+    if (p.corner_radius == 0.0f) p.corner_radius = 14.0f;
+    Widget w = Container(std::move(p));
+    w.kind = WidgetKind::Card;
+    return w;
+}
+
+inline Widget Padding(PaddingProps p) {
+    return Widget{
+        .kind = WidgetKind::Padding,
+        .key = std::move(p.key),
+        .padding = p.padding,
+        .children = std::move(p.children)
+    };
+}
+
+inline Widget SafeArea(EdgeInsets insets, Widget child, std::string key = {}) {
+    return Widget{
+        .kind = WidgetKind::SafeArea,
+        .key = std::move(key),
+        .padding = insets,
+        .children = {std::move(child)}
+    };
+}
+
+struct SystemInsets {
+    float top = 44.0f;
+    float bottom = 20.0f;
+    float left = 0.0f;
+    float right = 0.0f;
+    float keyboard_height = 0.0f;
+};
+
+struct PlatformInsets {
+    static SystemInsets& get() noexcept {
+        static SystemInsets g_insets{};
+        return g_insets;
+    }
+    static void set(SystemInsets v) noexcept {
+        float kb = get().keyboard_height;
+        if (v.keyboard_height <= 0.0f && kb > 0.0f) v.keyboard_height = kb;
+        get() = v;
+    }
+    static void set_keyboard_height(float h) noexcept {
+        get().keyboard_height = std::max(0.0f, h);
+    }
+};
+
+enum class Orientation : uint8_t {
+    Portrait = 0,
+    Landscape
+};
+
+struct MediaQueryData {
+    float width = 390.0f;
+    float height = 844.0f;
+    float framebuffer_width = 1170.0f;
+    float framebuffer_height = 2532.0f;
+    float device_pixel_ratio = 3.0f;
+    Orientation orientation = Orientation::Portrait;
+    TargetPlatform platform = compile_time_platform();
+    DeviceFormFactor form_factor = is_desktop_platform(compile_time_platform())
+        ? DeviceFormFactor::Desktop
+        : DeviceFormFactor::Phone;
+
+    [[nodiscard]] bool is_landscape() const noexcept { return orientation == Orientation::Landscape; }
+    [[nodiscard]] bool is_portrait() const noexcept { return orientation == Orientation::Portrait; }
+    [[nodiscard]] bool is_desktop() const noexcept { return is_desktop_platform(platform) || form_factor == DeviceFormFactor::Desktop; }
+    [[nodiscard]] bool is_mobile() const noexcept { return is_mobile_platform(platform); }
+    [[nodiscard]] bool is_tablet() const noexcept {
+        return form_factor == DeviceFormFactor::Tablet ||
+               (!is_desktop_platform(platform) && std::min(width, height) >= 600.0f);
+    }
+    // Material/Flutter adaptive width breakpoints
+    [[nodiscard]] bool is_compact() const noexcept { return width < 600.0f; }
+    [[nodiscard]] bool is_medium() const noexcept { return width >= 600.0f && width < 1024.0f; }
+    [[nodiscard]] bool is_expanded() const noexcept { return width >= 1024.0f; }
+    [[nodiscard]] int responsive_columns(int phone_cols = 2, int tablet_cols = 3, int desktop_cols = 4) const noexcept {
+        if (width >= 1024.0f) return desktop_cols;
+        if (width >= 600.0f) return tablet_cols;
+        return phone_cols;
+    }
+    [[nodiscard]] SystemInsets insets() const noexcept { return PlatformInsets::get(); }
+    [[nodiscard]] float keyboard_height() const noexcept { return PlatformInsets::get().keyboard_height; }
+};
+
+struct MediaQuery {
+    static MediaQueryData& of() noexcept {
+        static MediaQueryData g_mq{};
+        return g_mq;
+    }
+    static void update(float logical_w, float logical_h, float dpr,
+                       TargetPlatform plat = compile_time_platform(),
+                       float fb_w = 0.0f, float fb_h = 0.0f) noexcept {
+        auto& m = of();
+        m.width = std::max(1.0f, logical_w);
+        m.height = std::max(1.0f, logical_h);
+        m.device_pixel_ratio = std::max(0.5f, dpr);
+        m.framebuffer_width = (fb_w > 0.0f) ? fb_w : (m.width * m.device_pixel_ratio);
+        m.framebuffer_height = (fb_h > 0.0f) ? fb_h : (m.height * m.device_pixel_ratio);
+        m.orientation = (m.width > m.height * 1.05f) ? Orientation::Landscape : Orientation::Portrait;
+        m.platform = plat;
+        if (is_desktop_platform(plat)) {
+            m.form_factor = DeviceFormFactor::Desktop;
+        } else if (std::min(m.width, m.height) >= 600.0f) {
+            m.form_factor = DeviceFormFactor::Tablet;
+        } else {
+            m.form_factor = DeviceFormFactor::Phone;
+        }
+    }
+    [[nodiscard]] static bool is_landscape() noexcept { return of().is_landscape(); }
+    [[nodiscard]] static bool is_portrait() noexcept { return of().is_portrait(); }
+    [[nodiscard]] static bool is_tablet() noexcept { return of().is_tablet(); }
+    [[nodiscard]] static bool is_desktop() noexcept { return of().is_desktop(); }
+    [[nodiscard]] static bool is_mobile() noexcept { return of().is_mobile(); }
+    [[nodiscard]] static bool is_compact() noexcept { return of().is_compact(); }
+    [[nodiscard]] static bool is_medium() noexcept { return of().is_medium(); }
+    [[nodiscard]] static bool is_expanded() noexcept { return of().is_expanded(); }
+    [[nodiscard]] static DeviceFormFactor form_factor() noexcept { return of().form_factor; }
+    [[nodiscard]] static TargetPlatform platform() noexcept { return of().platform; }
+    [[nodiscard]] static float width() noexcept { return of().width; }
+    [[nodiscard]] static float height() noexcept { return of().height; }
+    [[nodiscard]] static float device_pixel_ratio() noexcept { return of().device_pixel_ratio; }
+    [[nodiscard]] static int responsive_columns(int phone_cols = 2, int tablet_cols = 3, int desktop_cols = 4) noexcept {
+        return of().responsive_columns(phone_cols, tablet_cols, desktop_cols);
+    }
+};
+
+// Flutter-style SafeArea driven by real OS platform WindowInsets (status bar / cutout / nav bar!)
+inline Widget SafeArea(Widget child, bool top = true, bool bottom = true, std::string key = {}) {
+    if (MediaQuery::is_desktop()) {
+        return SafeArea(EdgeInsets{0.0f, 0.0f, 0.0f, 0.0f}, std::move(child), std::move(key));
+    }
+    const auto ins = PlatformInsets::get();
+    return SafeArea(EdgeInsets{
+        .left = ins.left,
+        .top = top ? ins.top : 0.0f,
+        .right = ins.right,
+        .bottom = bottom ? ins.bottom : 0.0f
+    }, std::move(child), std::move(key));
+}
+
+inline Widget Align(AlignProps p) {
+    return Widget{
+        .kind = WidgetKind::Align,
+        .key = std::move(p.key),
+        .alignment = p.alignment,
+        .children = std::move(p.children)
+    };
+}
+
+inline Widget Center(Widget child, std::string key = {}) {
+    return Widget{
+        .kind = WidgetKind::Center,
+        .key = std::move(key),
+        .alignment = Alignment::Center,
+        .children = {std::move(child)}
+    };
+}
+
+inline Widget Row(FlexProps p) {
+    return Widget{
+        .kind = WidgetKind::Row,
+        .key = std::move(p.key),
+        .gap = p.gap,
+        .main_axis = p.main_axis,
+        .cross_axis = p.cross_axis,
+        .direction = p.direction,
+        .children = std::move(p.children)
+    };
+}
+
+inline Widget Column(FlexProps p) {
+    return Widget{
+        .kind = WidgetKind::Column,
+        .key = std::move(p.key),
+        .gap = p.gap,
+        .main_axis = p.main_axis,
+        .cross_axis = p.cross_axis,
+        .direction = p.direction,
+        .children = std::move(p.children)
+    };
+}
+
+inline Widget Stack(std::vector<Widget> children, std::string key = {}) {
+    return Widget{
+        .kind = WidgetKind::Stack,
+        .key = std::move(key),
+        .children = std::move(children)
+    };
+}
+
+inline Widget Positioned(PositionedProps p) {
+    return Widget{
+        .kind = WidgetKind::Positioned,
+        .key = std::move(p.key),
+        .pos_left = p.left,
+        .pos_top = p.top,
+        .pos_right = p.right,
+        .pos_bottom = p.bottom,
+        .children = std::move(p.children)
+    };
+}
+
+inline Widget Expanded(ExpandedProps p) {
+    return Widget{
+        .kind = WidgetKind::Expanded,
+        .key = std::move(p.key),
+        .flex = p.flex,
+        .children = std::move(p.children)
+    };
+}
+
+inline Widget SizedBox(SizedBoxProps p) {
+    return Widget{
+        .kind = WidgetKind::SizedBox,
+        .key = std::move(p.key),
+        .width = p.width,
+        .height = p.height,
+        .relayout_boundary = p.width.has_value() && p.height.has_value(),
+        .children = std::move(p.children)
+    };
+}
+
+inline Widget Button(ButtonProps p) {
+    return Widget{
+        .kind = WidgetKind::Button,
+        .key = std::move(p.key),
+        .text = std::move(p.label),
+        .width = p.width,
+        .height = p.height,
+        .padding = EdgeInsets::symmetric(18.0f, 10.0f),
+        .font_size = p.font_size,
+        .font_weight = p.weight,
+        .corner_radius = p.corner_radius.value_or(14.0f),
+        .border_width = p.border_width,
+        .jelly_press = true,
+        .background_color = p.color,
+        .foreground_color = p.text_color,
+        .border_color = p.border_color,
+        .glass = p.glass,
+        .icon = p.icon,
+        .gestures = GestureCallbacks{.on_tap = std::move(p.on_tap)}
+    };
+}
+
+inline Widget Spacer(float flex = 1.0f) {
+    return Expanded({.flex = flex});
+}
+
+inline Widget Divider(Color color = Color::from_rgb(0x2C2C2E), float thickness = 1.0f) {
+    return Widget{
+        .kind = WidgetKind::Divider,
+        .height = thickness,
+        .background_color = color
+    };
+}
+
+inline Widget CircularProgress(CircularProgressProps p) {
+    return Widget{
+        .kind = WidgetKind::CircularProgress,
+        .key = std::move(p.key),
+        .width = p.size,
+        .height = p.size,
+        .border_width = p.stroke_width,
+        .slider_value = std::clamp(p.progress, 0.0f, 1.0f),
+        .relayout_boundary = true,
+        .background_color = p.track_color,
+        .foreground_color = p.color,
+        .children = std::move(p.children)
+    };
+}
+
+inline Widget GestureDetector(GestureCallbacks cbs, Widget child, std::string key = {});
+
+// iOS 26/27 Floating Liquid Glass Pill BottomNavigationBar
+inline Widget BottomNavigationBar(BottomNavBarProps p) {
+    std::vector<Widget> tabs;
+    tabs.reserve(p.items.size());
+    for (size_t i = 0; i < p.items.size(); ++i) {
+        const bool active = (i == p.active_index);
+        Color fg = active ? p.active_color : p.inactive_color;
+        auto on_select = p.on_select;
+        tabs.push_back(Expanded({
+            .flex = 1.0f,
+            .children = {
+                GestureDetector(
+                    GestureCallbacks{.on_tap = [on_select, i]() { if (on_select) on_select(i); }},
+                    Container({
+                        .key = "nav_tab_" + std::to_string(i),
+                        .height = 54.0f,
+                        .padding = EdgeInsets::symmetric(4.0f, 6.0f),
+                        .corner_radius = 27.0f,
+                        .children = {
+                            Center(Column({
+                                .gap = 3.0f,
+                                .main_axis = MainAxisAlignment::Center,
+                                .cross_axis = CrossAxisAlignment::Center,
+                                .children = {
+                                    Icon(p.items[i].icon, {.size = 21.0f, .stroke_width = active ? 2.2f : 1.8f, .color = fg}),
+                                    Text(p.items[i].label, {.font_size = 10.5f, .weight = active ? FontWeight::Bold : FontWeight::Regular, .color = fg})
+                                }
+                            }))
+                        }
+                    })
+                )
+            }
+        }));
+    }
+
+    float nav_bottom_pad = std::max(14.0f, PlatformInsets::get().bottom + 4.0f);
+    return Padding({
+        .padding = EdgeInsets{.left = 16.0f, .top = 6.0f, .right = 16.0f, .bottom = nav_bottom_pad},
+        .children = {
+            Widget{
+                .kind = WidgetKind::Container,
+                .key = p.key.empty() ? "bottom_nav_glass" : p.key,
+                .height = 66.0f,
+                .padding = EdgeInsets::symmetric(6.0f, 5.0f),
+                .corner_radius = 33.0f,
+                .border_width = 1.0f,
+                .sliding_indicator_pos = static_cast<float>(p.active_index),
+                .sliding_indicator_count = static_cast<uint32_t>(p.items.size()),
+                .sliding_active_color = p.active_color,
+                .border_color = Color{255, 255, 255, 68},
+                .glass = p.glass,
+                .on_slide_select = std::move(p.on_select),
+                .children = {
+                    Row({
+                        .gap = 2.0f,
+                        .main_axis = MainAxisAlignment::SpaceEvenly,
+                        .cross_axis = CrossAxisAlignment::Center,
+                        .children = std::move(tabs)
+                    })
+                }
+            }
+        }
+    });
+}
+
+inline Widget IconButton(ButtonProps p) {
+    Widget w = Button(std::move(p));
+    w.kind = WidgetKind::IconButton;
+    w.padding = EdgeInsets::all(10.0f);
+    w.corner_radius = 9999.0f;
+    return w;
+}
+
+inline Widget FloatingActionButton(ButtonProps p) {
+    if (p.glass.mode == GlassMode::None) {
+        p.glass = GlassStyle::tinted(Color::from_rgb(0x4F46E5), 0.35f, 18.0f);
+    }
+    Widget w = Button(std::move(p));
+    w.kind = WidgetKind::FloatingActionButton;
+    w.width = 56.0f;
+    w.height = 56.0f;
+    w.corner_radius = 18.0f;
+    return w;
+}
+
+inline Widget AppBar(AppBarProps p) {
+    return Widget{
+        .kind = WidgetKind::AppBar,
+        .key = std::move(p.key),
+        .text = std::move(p.title),
+        .height = 56.0f,
+        .padding = EdgeInsets::symmetric(16.0f, 12.0f),
+        .glass = p.glass
+    };
+}
+
+inline Widget Scaffold(ScaffoldProps p) {
+    // True iOS 26/27 Edge-to-Edge ZStack: floating bars & modal overlays sit optically OVER body content!
+    if (!p.extend_body_behind_app_bar && !p.bottom_bar && !p.fab && !p.overlay) {
+        std::vector<Widget> main_col;
+        if (p.app_bar) main_col.push_back(std::move(*p.app_bar));
+        if (p.body) main_col.push_back(Expanded({.flex = 1.0f, .children = {std::move(*p.body)}}));
+        return Widget{
+            .kind = WidgetKind::Scaffold,
+            .key = std::move(p.key),
+            .background_color = p.background_color,
+            .children = std::move(main_col)
+        };
+    }
+
+    std::vector<Widget> layers;
+    if (p.extend_body_behind_app_bar) {
+        if (p.body) layers.push_back(std::move(*p.body));
+        if (p.app_bar) {
+            layers.push_back(Align({
+                .alignment = Alignment::TopCenter,
+                .children = {std::move(*p.app_bar)}
+            }));
+        }
+    } else {
+        std::vector<Widget> main_col;
+        if (p.app_bar) main_col.push_back(std::move(*p.app_bar));
+        if (p.body) main_col.push_back(Expanded({.flex = 1.0f, .children = {std::move(*p.body)}}));
+        layers.push_back(Column({
+            .cross_axis = CrossAxisAlignment::Stretch,
+            .children = std::move(main_col)
+        }));
+    }
+    if (p.bottom_bar) {
+        layers.push_back(Align({
+            .alignment = Alignment::BottomCenter,
+            .children = {std::move(*p.bottom_bar)}
+        }));
+    }
+    if (p.fab) {
+        layers.push_back(Align({
+            .alignment = Alignment::BottomRight,
+            .children = {std::move(*p.fab)}
+        }));
+    }
+    if (p.overlay) {
+        layers.push_back(std::move(*p.overlay));
+    }
+    return Widget{
+        .kind = WidgetKind::Stack,
+        .key = std::move(p.key),
+        .background_color = p.background_color,
+        .children = std::move(layers)
+    };
+}
+
+inline Widget TextField(TextFieldProps p) {
+    bool is_focused = p.focused || SoftKeyboard::is_focused(p.key);
+    return Widget{
+        .kind = p.multiline ? WidgetKind::TextArea : WidgetKind::TextField,
+        .key = std::move(p.key),
+        .text = std::move(p.text),
+        .width = p.width,
+        .height = p.multiline ? 88.0f : 46.0f,
+        .padding = EdgeInsets::symmetric(18.0f, 12.0f),
+        .corner_radius = p.multiline ? 20.0f : 23.0f,
+        .border_width = is_focused ? 1.6f : 1.1f,
+        .focused = is_focused,
+        .secure = p.secure,
+        .placeholder = std::move(p.placeholder),
+        .relayout_boundary = true,
+        .leading_icon = p.leading_icon,
+        .gestures = GestureCallbacks{.on_tap = std::move(p.on_tap)},
+        .on_text_changed = std::move(p.on_changed),
+        .on_text_submit = std::move(p.on_submit)
+    };
+}
+
+inline Widget TextArea(TextFieldProps p) {
+    p.multiline = true;
+    return TextField(std::move(p));
+}
+
+inline Widget Checkbox(ToggleProps p) {
+    return Widget{
+        .kind = WidgetKind::Checkbox,
+        .key = std::move(p.key),
+        .text = std::move(p.label),
+        .width = 24.0f,
+        .height = 24.0f,
+        .corner_radius = 12.0f,
+        .checked = p.value,
+        .relayout_boundary = true,
+        .jelly_press = true,
+        .gestures = GestureCallbacks{.on_tap = std::move(p.on_tap)}
+    };
+}
+
+inline Widget Switch(ToggleProps p) {
+    return Widget{
+        .kind = WidgetKind::Switch,
+        .key = std::move(p.key),
+        .text = std::move(p.label),
+        .width = 58.0f,
+        .height = 30.0f,
+        .corner_radius = 15.0f,
+        .checked = p.value,
+        .relayout_boundary = true,
+        .glass = GlassStyle::frosted(12.0f),
+        .gestures = GestureCallbacks{.on_tap = std::move(p.on_tap)}
+    };
+}
+
+inline Widget Slider(SliderProps p) {
+    auto cb = std::move(p.on_changed);
+    return Widget{
+        .kind = WidgetKind::Slider,
+        .key = std::move(p.key),
+        .width = p.width,
+        .height = 34.0f,
+        .slider_value = std::clamp(p.value, 0.0f, 1.0f),
+        .slider_wavy = p.wavy,
+        .slider_wave_active = p.wave_active,
+        .relayout_boundary = true,
+        .foreground_color = p.active_color,
+        .glass = GlassStyle::clear(true),
+        .gestures = GestureCallbacks{
+            .on_horizontal_drag = cb ? std::function<void(float)>([cb](float norm_v) { cb(norm_v); }) : nullptr
+        }
+    };
+}
+
+inline Widget ScrollView(ScrollProps p) {
+    return Widget{
+        .kind = WidgetKind::ScrollView,
+        .key = p.key.empty() ? (p.horizontal ? "h_scroll_view" : "root_scroll_view") : std::move(p.key),
+        .padding = p.padding,
+        .gap = p.gap,
+        .scroll_offset = p.scroll_offset,
+        .auto_scroll_target = p.auto_scroll_target,
+        .scroll_to_child_index = p.scroll_to_child_index,
+        .scroll_to_child_lead = p.scroll_to_child_lead,
+        .scroll_to_child_center = p.scroll_to_child_center,
+        .scroll_horizontal = p.horizontal,
+        .scroll_is_refreshing = p.is_refreshing,
+        .on_refresh = std::move(p.on_refresh),
+        .cross_axis = p.horizontal ? CrossAxisAlignment::Start : CrossAxisAlignment::Stretch,
+        .gestures = GestureCallbacks{.on_scroll = std::move(p.on_scroll)},
+        .children = std::move(p.children)
+    };
+}
+
+inline Widget ListView(ScrollProps p) {
+    Widget w = ScrollView(std::move(p));
+    w.kind = WidgetKind::ListView;
+    return w;
+}
+
+// First-class Framework DraggableList & DraggableListItem with live spring neighbor shifting,
+// floating elevated dragged row, drop-slot indicator, and commit-on-release!
+struct DraggableListItemProps {
+    std::string key{};
+    bool can_drag = true;
+    Widget child{};
+};
+
+inline Widget DraggableListItem(DraggableListItemProps p) {
+    Widget w = std::move(p.child);
+    if (!p.key.empty()) w.key = std::move(p.key);
+    w.draggable_list_item = p.can_drag;
+    return w;
+}
+
+struct DraggableListProps {
+    std::string key{};
+    bool reorderable = true;
+    float gap = 0.0f;
+    EdgeInsets padding{};
+    std::vector<Widget> children{};
+    std::function<void(size_t index)> on_drag_start{};
+    std::function<void(size_t old_index, size_t new_index)> on_drag_end{};
+    std::function<void(size_t from_index, size_t to_index)> on_reorder{};
+    std::function<void(float)> on_scroll{};
+    std::function<void()> on_refresh{};
+    bool is_refreshing = false;
+};
+
+inline Widget DraggableList(DraggableListProps p) {
+    Widget w = ListView({
+        .key = std::move(p.key),
+        .gap = p.gap,
+        .is_refreshing = p.is_refreshing,
+        .padding = p.padding,
+        .children = std::move(p.children),
+        .on_scroll = std::move(p.on_scroll),
+        .on_refresh = std::move(p.on_refresh)
+    });
+    w.reorderable_list = p.reorderable;
+    w.on_drag_start = std::move(p.on_drag_start);
+    w.on_drag_end = std::move(p.on_drag_end);
+    w.on_reorder = std::move(p.on_reorder);
+    return w;
+}
+
+// Virtualized/lazy ListView::builder — materializes ONLY visible rows + overscan spacers!
+struct ListViewBuilderProps {
+    std::string key{};
+    size_t item_count = 0;
+    float item_extent = 64.0f;
+    float viewport_extent = 844.0f;
+    float scroll_offset = 0.0f;
+    float gap = 0.0f;
+    size_t overscan = 3;
+    bool horizontal = false;
+    bool is_refreshing = false;
+    EdgeInsets padding{};
+    std::function<Widget(size_t index)> item_builder{};
+    std::function<void(float)> on_scroll{};
+    std::function<void()> on_refresh{};
+};
+
+inline Widget ListViewBuilder(ListViewBuilderProps p) {
+    std::vector<Widget> materialized;
+    if (p.item_count > 0 && p.item_builder && p.item_extent > 1.0f) {
+        const float stride = p.item_extent + p.gap;
+        const float offset = std::max(0.0f, p.scroll_offset);
+        const size_t first_vis = static_cast<size_t>(offset / stride);
+        const size_t vis_count = static_cast<size_t>(std::ceil(p.viewport_extent / stride)) + 1;
+        const size_t start_i = (first_vis > p.overscan) ? (first_vis - p.overscan) : 0;
+        const size_t end_i = std::min(p.item_count, first_vis + vis_count + p.overscan);
+
+        materialized.reserve((end_i - start_i) + 2);
+        if (start_i > 0) {
+            float lead_sp = static_cast<float>(start_i) * stride - p.gap;
+            if (lead_sp > 0.0f) {
+                materialized.push_back(SizedBox({
+                    .key = p.key + "_lead_spacer",
+                    .width = p.horizontal ? std::optional<float>(lead_sp) : std::nullopt,
+                    .height = p.horizontal ? std::nullopt : std::optional<float>(lead_sp)
+                }));
+            }
+        }
+        for (size_t i = start_i; i < end_i; ++i) {
+            Widget item = p.item_builder(i);
+            if (item.key.empty() && !p.key.empty()) {
+                item.key = p.key + "_item_" + std::to_string(i);
+            }
+            materialized.push_back(std::move(item));
+        }
+        if (end_i < p.item_count) {
+            float trail_sp = static_cast<float>(p.item_count - end_i) * stride - p.gap;
+            if (trail_sp > 0.0f) {
+                materialized.push_back(SizedBox({
+                    .key = p.key + "_trail_spacer",
+                    .width = p.horizontal ? std::optional<float>(trail_sp) : std::nullopt,
+                    .height = p.horizontal ? std::nullopt : std::optional<float>(trail_sp)
+                }));
+            }
+        }
+    }
+    return ListView({
+        .key = std::move(p.key),
+        .scroll_offset = p.scroll_offset,
+        .gap = p.gap,
+        .horizontal = p.horizontal,
+        .is_refreshing = p.is_refreshing,
+        .padding = p.padding,
+        .children = std::move(materialized),
+        .on_scroll = std::move(p.on_scroll),
+        .on_refresh = std::move(p.on_refresh)
+    });
+}
+
+inline Widget TabBar(OverlayProps p) {
+    return Widget{
+        .kind = WidgetKind::TabBar,
+        .key = std::move(p.key),
+        .height = 56.0f,
+        .padding = EdgeInsets::symmetric(12.0f, 8.0f),
+        .glass = p.glass,
+        .children = std::move(p.children)
+    };
+}
+
+inline Widget Dialog(OverlayProps p) {
+    return Widget{
+        .kind = WidgetKind::Dialog,
+        .key = std::move(p.key),
+        .text = std::move(p.title),
+        .padding = EdgeInsets::all(20.0f),
+        .corner_radius = 20.0f,
+        .glass = p.glass,
+        .children = std::move(p.children)
+    };
+}
+
+inline Widget BottomSheet(OverlayProps p) {
+    Widget w = Dialog(std::move(p));
+    w.kind = WidgetKind::BottomSheet;
+    return w;
+}
+
+inline Widget Snackbar(std::string message, std::string key = {}) {
+    return Widget{
+        .kind = WidgetKind::Snackbar,
+        .key = std::move(key),
+        .text = std::move(message),
+        .padding = EdgeInsets::symmetric(16.0f, 12.0f),
+        .corner_radius = 12.0f,
+        .glass = GlassStyle::frosted(18.0f)
+    };
+}
+
+inline Widget GestureDetector(GestureCallbacks cbs, Widget child, std::string key) {
+    return Widget{
+        .kind = WidgetKind::GestureDetector,
+        .key = std::move(key),
+        .gestures = std::move(cbs),
+        .children = {std::move(child)}
+    };
+}
+
+inline Widget Semantics(std::string label, Widget child, std::string key = {}) {
+    return Widget{
+        .kind = WidgetKind::Semantics,
+        .key = std::move(key),
+        .text = std::move(label),
+        .children = {std::move(child)}
+    };
+}
+
+// Flutter-style Hero widget: tags a child so screen/modal transitions morph its exact rect & radius over 300ms EaseInOut!
+inline Widget Hero(std::string tag, Widget child) {
+    child.hero_tag = std::move(tag);
+    return child;
+}
+
+// --- Persistent Element + Layout/Render Node + Granular Invalidation Pipeline ---
+
+struct ElementNode {
+    ElementId id{};
+    ElementId parent{};
+    Widget widget{};
+    uint8_t dirty = DirtyAll;
+    BoxConstraints last_constraints{};
+    Rect layout_rect{};
+    uint64_t layout_count = 0;
+    uint64_t paint_count = 0;
+    std::vector<ElementId> children;
+
+    // Per-element playful iOS 26/27 spring physics & localized Liquid Glass touch state
+    SpringSimulation scale_spring{1.0f, 1.0f, 0.0f, 420.0f, 20.0f};
+    SpringSimulation glow_spring{0.0f, 0.0f, 0.0f, 340.0f, 22.0f};
+    SpringSimulation switch_spring{0.0f, 0.0f, 0.0f, 460.0f, 26.0f};
+    SpringSimulation slide_spring{0.0f, 0.0f, 0.0f, 360.0f, 24.0f};
+    SpringSimulation knob_spring{1.0f, 1.0f, 0.0f, 320.0f, 19.0f};
+    bool springs_initialized = false;
+    Vec2 local_touch_pos{};
+
+    // Persistent inertial ScrollView & DraggableSheet state (survives rebuilds!)
+    float live_scroll_offset = 0.0f;
+    float scroll_velocity = 0.0f;
+    float max_scroll_extent = 0.0f;
+    float wheel_target_scroll = 0.0f;
+    bool has_wheel_target = false;
+    bool scroll_dragging = false;
+    float user_scroll_hold_sec = 0.0f;
+    float last_auto_scroll_target = -1.0f;
+    float resolved_auto_scroll_target = -1.0f;
+    // Smooth 480ms cubic-bezier(0.22, 1, 0.36, 1) scroll & 400ms opacity/scale transition state
+    float auto_scroll_start = 0.0f;
+    float auto_scroll_elapsed = 1.0f;
+    float anim_opacity = -1.0f;
+    float anim_opacity_start = 1.0f;
+    float anim_opacity_target = 1.0f;
+    float anim_opacity_elapsed = 1.0f;
+    float anim_scale = -1.0f;
+    float anim_scale_start = 1.0f;
+    float anim_scale_target = 1.0f;
+    float anim_scale_elapsed = 1.0f;
+    SpringSimulation sheet_drag_spring{0.0f, 0.0f, 0.0f, 380.0f, 28.0f};
+    bool sheet_dragging = false;
+    float wave_phase = 0.0f;
+    float wave_amp = 0.0f;
+    float icon_spin_rad = 0.0f;
+    float ptr_spin_rad = 0.0f;
+    float ptr_fade = 0.0f;
+    bool ptr_armed = false;
+    bool ptr_was_refreshing = false;
+    uint64_t ptr_cooldown_until_ms = 0;
+    bool hero_ever_painted = false;
+    bool hero_flight_active = false;
+    // Live DraggableList per-item smooth Y displacement spring
+    SpringSimulation reorder_offset_spring{0.0f, 0.0f, 0.0f, 420.0f, 32.0f};
+};
+
+struct PipelineFrameMetrics {
+    uint32_t nodes_laid_out = 0;
+    uint32_t nodes_painted = 0;
+    uint32_t nodes_culled = 0;
+    uint32_t nodes_occluded = 0;
+    uint32_t total_elements = 0;
+    float layout_ms = 0.0f;
+    float paint_ms = 0.0f;
+};
+
+class UiPipeline {
+public:
+    explicit UiPipeline(ExpressiveTheme theme = ExpressiveTheme::light());
+
+    void set_theme(ExpressiveTheme theme);
+    [[nodiscard]] const ExpressiveTheme& theme() const noexcept { return theme_; }
+
+    // Mount or reconcile a new Widget tree against persistent Element slots
+    void mount_or_update(const Widget& root_widget);
+
+    // Granular leaf state update by key (sets only needed dirty bits, avoids parent relayout)
+    Status update_leaf_paint(std::string_view key, Color new_bg);
+    Status update_leaf_text(std::string_view key, std::string new_text);
+
+    // Executes Layout -> Paint -> Damage Compositing -> FrameSnapshot
+    FrameSnapshot build_frame(uint32_t viewport_w, uint32_t viewport_h);
+    // Reuses caller-owned FrameSnapshot storage across frames (eliminates per-frame heap churn)
+    void build_frame_into(uint32_t viewport_w, uint32_t viewport_h, FrameSnapshot& out_snap);
+
+    // Hit-test and dispatch pointer events through GestureArena + localized Liquid Glass spring press
+    void dispatch_pointer(const PointerEvent& ev);
+    void dispatch_scroll(float x, float y, float dx, float dy);
+
+    // Advances all active element springs; returns true if another frame is needed (Idle = 0 FPS when false!)
+    bool step_animations(float dt_sec);
+    [[nodiscard]] bool has_active_animations() const noexcept;
+
+    [[nodiscard]] Result<const ElementNode*> find_by_key(std::string_view key) const;
+    [[nodiscard]] const PipelineFrameMetrics& last_metrics() const noexcept { return last_metrics_; }
+    [[nodiscard]] ElementId root_id() const noexcept { return root_; }
+
+private:
+    ElementId reconcile(ElementId existing, ElementId parent, const Widget& w);
+    void shift_subtree(ElementId id, float dx, float dy);
+    void mark_needs_layout(ElementId id);
+    void update_reorder_drag_targets();
+    void register_animated_candidate(ElementId id);
+    Size layout_node(ElementId id, BoxConstraints constraints, Vec2 origin);
+    void paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_depth, std::optional<Rect> active_clip, float inherited_opacity = 1.0f);
+    void collect_hit_chain(ElementId id, float px, float py, std::vector<GestureArena::Competitor>& out);
+
+    ExpressiveTheme theme_;
+    TextEngine text_engine_;
+    FontHandle default_font_{};
+    SlotMap<ElementNode, ElementTag> elements_;
+    ElementId root_{};
+    uint64_t frame_counter_ = 0;
+    uint32_t last_cmd_count_ = 256;
+    std::vector<ElementId> animated_candidates_;
+    std::unordered_set<uint64_t> animated_candidate_keys_;
+    PipelineFrameMetrics last_metrics_{};
+    GestureArena gesture_arena_;
+    ElementId pressed_glass_id_{};
+    ElementId active_slider_id_{};
+    ElementId active_switch_id_{};
+    ElementId active_slide_id_{};
+    ElementId active_sheet_id_{};
+    ElementId active_scroll_id_{};
+    ElementId active_reorder_id_{};
+    ElementId active_reorder_list_id_{};
+    ElementId active_reorder_item_id_{};
+    size_t reorder_from_idx_ = 0;
+    size_t reorder_target_idx_ = 0;
+    float reorder_drag_dy_ = 0.0f;
+    float reorder_pointer_y_ = 0.0f;
+    float reorder_start_scroll_ = 0.0f;
+    float reorder_item_stride_ = 62.0f;
+    bool reorder_active_ = false;
+    float reorder_hold_sec_ = 0.0f;
+    int last_slide_idx_ = -1;
+    bool switch_dragged_ = false;
+    float pointer_down_x_ = 0.0f;
+    float pointer_down_y_ = 0.0f;
+    float last_pointer_x_ = 0.0f;
+    float last_pointer_y_ = 0.0f;
+    uint64_t last_pointer_ms_ = 0;
+    bool pointer_dragged_ = false;
+    std::unordered_map<std::string, float> persisted_scroll_offsets_{};
+};
+
+} // namespace pixelzero

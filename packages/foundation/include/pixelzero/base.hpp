@@ -1,0 +1,28 @@
+#pragma once
+// Single umbrella header for PixelZero application developers.
+// No platform-specific headers or raw pointers required in app code.
+
+#include "pixelzero/foundation/animation/curves.hpp"
+#include "pixelzero/foundation/app.hpp"
+#include "pixelzero/foundation/assets/cache_manager.hpp"
+#include "pixelzero/foundation/async/stream.hpp"
+#include "pixelzero/foundation/audio/audio_player.hpp"
+#include "pixelzero/foundation/debug/profiler.hpp"
+#include "pixelzero/foundation/hot_reload.hpp"
+#include "pixelzero/foundation/platform/desktop_platform.hpp"
+#include "pixelzero/foundation/platform/native_modules.hpp"
+#include "pixelzero/foundation/platform/platform_capabilities.hpp"
+#include "pixelzero/foundation/platform/system_chrome.hpp"
+#include "pixelzero/foundation/promise.hpp"
+#include "pixelzero/foundation/render/glass.hpp"
+#include "pixelzero/foundation/router.hpp"
+#include "pixelzero/foundation/runtime.hpp"
+#include "pixelzero/foundation/status.hpp"
+#include "pixelzero/foundation/ui/components.hpp"
+#include "pixelzero/foundation/ui/gesture.hpp"
+#include "pixelzero/foundation/ui/icons.hpp"
+#include "pixelzero/foundation/ui/ime.hpp"
+#include "pixelzero/foundation/ui/layout.hpp"
+#include "pixelzero/foundation/ui/navigator.hpp"
+#include "pixelzero/foundation/ui/theme.hpp"
+#include "pixelzero/foundation/ui/widgets.hpp"

@@ -1,0 +1,1509 @@
+#pragma once
+
+// PixelZero Component Library — Flutter-named APIs with Apple iOS 26/27 UIKit & SwiftUI Design Principles
+// (Apple HIG Dynamic Type Scale, Concentric Radii, 4pt Spacing Grid, Spring Physics, Localized Liquid Glass)
+
+#include "pixelzero/foundation/ui/icons.hpp"
+#include "pixelzero/foundation/ui/widgets.hpp"
+
+#include <algorithm>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace pixelzero {
+
+// Apple iOS 26/27 HIG Spacing Grid (4pt base)
+namespace Spacing {
+inline constexpr float xs  = 4.0f;
+inline constexpr float sm  = 8.0f;
+inline constexpr float md  = 12.0f;
+inline constexpr float lg  = 16.0f;
+inline constexpr float xl  = 20.0f;
+inline constexpr float xxl = 24.0f;
+} // namespace Spacing
+
+// Apple iOS 26/27 Concentric Geometry Helpers
+namespace Radius {
+inline constexpr float sm    = 10.0f;
+inline constexpr float md    = 16.0f;
+inline constexpr float card  = 22.0f;
+inline constexpr float sheet = 28.0f;
+inline constexpr float pill  = 999.0f;
+
+[[nodiscard]] constexpr float concentric(float outer_radius, float inset) noexcept {
+    return std::max(6.0f, outer_radius - inset);
+}
+} // namespace Radius
+
+// Apple iOS 26/27 Semantic UIKit Palette (Dark OLED & Light Grouped)
+struct UiKitPalette {
+    bool is_dark = true;
+    Color bg{};
+    Color surface{};
+    Color surface_secondary{};
+    Color label{};
+    Color label_secondary{};
+    Color label_tertiary{};
+    Color separator{};
+    Color border{};
+
+    // System semantic accents
+    Color blue{};
+    Color green{};
+    Color orange{};
+    Color red{};
+    Color purple{};
+    Color pink{};
+    Color teal{};
+    Color indigo{};
+
+    static constexpr UiKitPalette dark() noexcept {
+        return UiKitPalette{
+            .is_dark           = true,
+            .bg                = Color::from_rgb(0x000000),
+            .surface           = Color::from_rgb(0x1C1C1E),
+            .surface_secondary = Color::from_rgb(0x2C2C2E),
+            .label             = Color::from_rgb(0xFFFFFF),
+            .label_secondary   = Color::from_rgb(0xAEAEB2),
+            .label_tertiary    = Color::from_rgb(0x8E8E93),
+            .separator         = Color{255, 255, 255, 28},
+            .border            = Color{255, 255, 255, 24},
+            .blue              = Color::from_rgb(0x0A84FF),
+            .green             = Color::from_rgb(0x30D158),
+            .orange            = Color::from_rgb(0xFF9F0A),
+            .red               = Color::from_rgb(0xFF453A),
+            .purple            = Color::from_rgb(0xBF5AF2),
+            .pink              = Color::from_rgb(0xFF375F),
+            .teal              = Color::from_rgb(0x64D2FF),
+            .indigo            = Color::from_rgb(0x5E5CE6)
+        };
+    }
+
+    static constexpr UiKitPalette light() noexcept {
+        return UiKitPalette{
+            .is_dark           = false,
+            .bg                = Color::from_rgb(0xF2F2F7),
+            .surface           = Color::from_rgb(0xFFFFFF),
+            .surface_secondary = Color::from_rgb(0xE5E5EA),
+            .label             = Color::from_rgb(0x000000),
+            .label_secondary   = Color::from_rgb(0x6E6E73),
+            .label_tertiary    = Color::from_rgb(0x8E8E93),
+            .separator         = Color{0, 0, 0, 22},
+            .border            = Color{0, 0, 0, 16},
+            .blue              = Color::from_rgb(0x007AFF),
+            .green             = Color::from_rgb(0x34C759),
+            .orange            = Color::from_rgb(0xFF9500),
+            .red               = Color::from_rgb(0xFF3B30),
+            .purple            = Color::from_rgb(0xAF52DE),
+            .pink              = Color::from_rgb(0xFF2D55),
+            .teal              = Color::from_rgb(0x32ADE6),
+            .indigo            = Color::from_rgb(0x5856D6)
+        };
+    }
+
+    static constexpr UiKitPalette for_mode(bool dark_mode) noexcept {
+        return dark_mode ? dark() : light();
+    }
+};
+
+// Apple iOS 26/27 Dynamic Type Hierarchy (Google Sans Regular / Bold)
+namespace IosText {
+inline Widget large_title(std::string s, Color c = Color::from_rgb(0xFFFFFF)) {
+    return Text(std::move(s), {.font_size = 34.0f, .weight = FontWeight::Bold, .color = c});
+}
+inline Widget title1(std::string s, Color c = Color::from_rgb(0xFFFFFF)) {
+    return Text(std::move(s), {.font_size = 28.0f, .weight = FontWeight::Bold, .color = c});
+}
+inline Widget title2(std::string s, Color c = Color::from_rgb(0xFFFFFF)) {
+    return Text(std::move(s), {.font_size = 22.0f, .weight = FontWeight::Bold, .color = c});
+}
+inline Widget title3(std::string s, Color c = Color::from_rgb(0xFFFFFF)) {
+    return Text(std::move(s), {.font_size = 20.0f, .weight = FontWeight::SemiBold, .color = c});
+}
+inline Widget headline(std::string s, Color c = Color::from_rgb(0xFFFFFF)) {
+    return Text(std::move(s), {.font_size = 17.0f, .weight = FontWeight::SemiBold, .color = c});
+}
+inline Widget body(std::string s, Color c = Color::from_rgb(0xFFFFFF)) {
+    return Text(std::move(s), {.font_size = 17.0f, .weight = FontWeight::Regular, .color = c});
+}
+inline Widget callout(std::string s, Color c = Color::from_rgb(0xFFFFFF)) {
+    return Text(std::move(s), {.font_size = 16.0f, .weight = FontWeight::Regular, .color = c});
+}
+inline Widget subheadline(std::string s, Color c = Color::from_rgb(0xAEAEB2)) {
+    return Text(std::move(s), {.font_size = 15.0f, .weight = FontWeight::Regular, .color = c});
+}
+inline Widget footnote(std::string s, Color c = Color::from_rgb(0x8E8E93)) {
+    return Text(std::move(s), {.font_size = 13.0f, .weight = FontWeight::Regular, .color = c});
+}
+inline Widget caption(std::string s, Color c = Color::from_rgb(0x8E8E93)) {
+    return Text(std::move(s), {.font_size = 12.0f, .weight = FontWeight::Medium, .color = c});
+}
+} // namespace IosText
+
+// Default Optical Liquid Glass Presets (Apple UIKit UIGlassEffect)
+namespace LiquidGlassPresets {
+inline GlassStyle clear(bool is_dark = true) noexcept {
+    return GlassStyle::clear(is_dark);
+}
+inline GlassStyle regular(bool is_dark = true) noexcept {
+    return GlassStyle::regular(is_dark);
+}
+inline GlassStyle regular_dark() noexcept {
+    return GlassStyle::regular(true);
+}
+inline GlassStyle frosted(bool is_dark = true) noexcept {
+    return GlassStyle::frosted(6.0f, is_dark);
+}
+inline GlassStyle tinted_accent(Color accent, float opacity = 0.28f, bool is_dark = true) noexcept {
+    return GlassStyle::tinted(accent, opacity, 2.2f, is_dark);
+}
+} // namespace LiquidGlassPresets
+
+// ============================================================================
+// 1. BUTTONS (Apple UIKit Capsule Hierarchy + Localized Liquid Glass Pills)
+// ============================================================================
+
+struct ActionButtonProps {
+    std::string key{};
+    std::string label{};
+    IconData icon{};
+    std::optional<float> width{};
+    float height = 46.0f;
+    Color accent = Color::from_rgb(0x0A84FF);
+    bool is_dark = true;
+    std::function<void()> on_tap{};
+};
+
+inline Widget FilledButton(ActionButtonProps p) {
+    return Button({
+        .key = std::move(p.key),
+        .label = std::move(p.label),
+        .icon = p.icon,
+        .width = p.width,
+        .height = p.height,
+        .corner_radius = p.height * 0.5f,
+        .font_size = 16.0f,
+        .weight = FontWeight::SemiBold,
+        .color = p.accent,
+        .text_color = Color::from_rgb(0xFFFFFF),
+        .on_tap = std::move(p.on_tap)
+    });
+}
+
+inline Widget TintedButton(ActionButtonProps p) {
+    return Button({
+        .key = std::move(p.key),
+        .label = std::move(p.label),
+        .icon = p.icon,
+        .width = p.width,
+        .height = p.height,
+        .corner_radius = p.height * 0.5f,
+        .font_size = 16.0f,
+        .weight = FontWeight::SemiBold,
+        .color = p.accent.with_alpha(p.is_dark ? 48 : 34),
+        .text_color = p.accent,
+        .on_tap = std::move(p.on_tap)
+    });
+}
+
+inline Widget GrayButton(ActionButtonProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    return Button({
+        .key = std::move(p.key),
+        .label = std::move(p.label),
+        .icon = p.icon,
+        .width = p.width,
+        .height = p.height,
+        .corner_radius = p.height * 0.5f,
+        .font_size = 16.0f,
+        .weight = FontWeight::SemiBold,
+        .color = pal.surface_secondary,
+        .text_color = pal.label,
+        .on_tap = std::move(p.on_tap)
+    });
+}
+
+inline Widget OutlineButton(ActionButtonProps p) {
+    return Button({
+        .key = std::move(p.key),
+        .label = std::move(p.label),
+        .icon = p.icon,
+        .width = p.width,
+        .height = p.height,
+        .corner_radius = p.height * 0.5f,
+        .font_size = 16.0f,
+        .weight = FontWeight::SemiBold,
+        .color = Color{0, 0, 0, 0},
+        .text_color = p.accent,
+        .border_color = p.accent.with_alpha(190),
+        .border_width = 1.4f,
+        .on_tap = std::move(p.on_tap)
+    });
+}
+
+struct GlassPillButtonProps {
+    std::string key{};
+    std::string label{};
+    IconData icon{};
+    std::optional<float> width{};
+    float height = 44.0f;
+    std::optional<Color> tint{};
+    bool is_dark = true;
+    std::function<void()> on_tap{};
+};
+
+inline Widget GlassPillButton(GlassPillButtonProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    GlassStyle g = GlassStyle::clear(p.is_dark);
+    Color fg = p.tint.has_value() ? *p.tint : pal.label;
+    return Button({
+        .key = std::move(p.key),
+        .label = std::move(p.label),
+        .icon = p.icon,
+        .width = p.width,
+        .height = p.height,
+        .corner_radius = p.height * 0.5f,
+        .font_size = 15.0f,
+        .weight = FontWeight::SemiBold,
+        .text_color = fg,
+        .border_color = p.tint.has_value() ? p.tint->with_alpha(150) : (p.is_dark ? Color{255, 255, 255, 58} : Color{0, 0, 0, 26}),
+        .border_width = 0.95f,
+        .glass = g,
+        .on_tap = std::move(p.on_tap)
+    });
+}
+
+// ============================================================================
+// 2. LISTS & GROUPED SECTIONS (Apple UIKit .insetGrouped — No Glass-on-Glass)
+// ============================================================================
+
+struct ListTileProps {
+    std::string key{};
+    std::optional<IconData> leading_icon{};
+    Color icon_bg = Color::from_rgb(0x0A84FF);
+    std::string title{};
+    std::string subtitle{};
+    std::string trailing_text{};
+    bool show_chevron = false;
+    bool is_dark = true;
+    std::optional<Widget> trailing{};
+    std::function<void()> on_tap{};
+};
+
+inline Widget ListTile(ListTileProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    std::vector<Widget> row_kids;
+    if (p.leading_icon.has_value()) {
+        row_kids.push_back(Container({
+            .width = 30.0f,
+            .height = 30.0f,
+            .corner_radius = 8.0f,
+            .color = p.icon_bg,
+            .children = {Center(Icon(*p.leading_icon, {.size = 16.0f, .color = Color::from_rgb(0xFFFFFF)}))}
+        }));
+    }
+    if (p.subtitle.empty()) {
+        row_kids.push_back(IosText::body(std::move(p.title), pal.label));
+    } else {
+        row_kids.push_back(Column({
+            .gap = 2.0f,
+            .children = {
+                IosText::headline(std::move(p.title), pal.label),
+                IosText::footnote(std::move(p.subtitle), pal.label_secondary)
+            }
+        }));
+    }
+    row_kids.push_back(Spacer());
+    if (!p.trailing_text.empty()) {
+        row_kids.push_back(IosText::subheadline(std::move(p.trailing_text), pal.label_secondary));
+    }
+    if (p.trailing.has_value()) {
+        row_kids.push_back(std::move(*p.trailing));
+    } else if (p.show_chevron) {
+        row_kids.push_back(Icon(Icons.chevron_right, {.size = 16.0f, .color = pal.label_tertiary}));
+    }
+
+    Widget content = Padding({
+        .padding = EdgeInsets::symmetric(Spacing::lg, Spacing::md),
+        .children = {
+            Row({
+                .gap = Spacing::md,
+                .cross_axis = CrossAxisAlignment::Center,
+                .children = std::move(row_kids)
+            })
+        }
+    });
+    if (p.on_tap) {
+        Widget gd = GestureDetector(GestureCallbacks{.on_tap = std::move(p.on_tap)}, std::move(content), std::move(p.key));
+        gd.jelly_press = true;
+        return gd;
+    }
+    return content;
+}
+
+struct GroupedSectionProps {
+    std::string key{};
+    std::string header{};
+    std::string footer{};
+    bool is_dark = true;
+    float divider_inset = 16.0f;
+    std::optional<Color> background{};
+    std::vector<Widget> children{};
+};
+
+inline Widget GroupedSection(GroupedSectionProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    std::vector<Widget> interleaved;
+    for (size_t i = 0; i < p.children.size(); ++i) {
+        interleaved.push_back(std::move(p.children[i]));
+        if (i + 1 < p.children.size()) {
+            interleaved.push_back(Padding({
+                .padding = EdgeInsets{.left = p.divider_inset},
+                .children = {Divider(pal.separator, 0.75f)}
+            }));
+        }
+    }
+    std::vector<Widget> col;
+    if (!p.header.empty()) {
+        col.push_back(Padding({
+            .padding = EdgeInsets{.left = Spacing::lg, .bottom = 6.0f},
+            .children = {IosText::caption(std::move(p.header), pal.label_tertiary)}
+        }));
+    }
+    col.push_back(Container({
+        .key = std::move(p.key),
+        .corner_radius = Radius::card,
+        .border_width = 0.75f,
+        .color = p.background.value_or(pal.surface),
+        .border_color = pal.border,
+        .children = {
+            Column({
+                .cross_axis = CrossAxisAlignment::Stretch,
+                .children = std::move(interleaved)
+            })
+        }
+    }));
+    if (!p.footer.empty()) {
+        col.push_back(Padding({
+            .padding = EdgeInsets{.left = Spacing::lg, .top = 6.0f, .right = Spacing::lg},
+            .children = {IosText::footnote(std::move(p.footer), pal.label_tertiary)}
+        }));
+    }
+    return Column({
+        .cross_axis = CrossAxisAlignment::Stretch,
+        .children = std::move(col)
+    });
+}
+
+// ============================================================================
+// 3. CONTROLS & INPUTS (ToggleRow, CheckboxRow, RadioGroup, Stepper, Chips, SearchBar)
+// ============================================================================
+
+struct ToggleRowProps {
+    std::string key{};
+    std::string title{};
+    std::string subtitle{};
+    bool value = false;
+    bool is_dark = true;
+    std::function<void()> on_toggle{};
+};
+
+inline Widget ToggleRow(ToggleRowProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    Widget label_col = p.subtitle.empty()
+        ? IosText::body(std::move(p.title), pal.label)
+        : Column({
+            .gap = 2.0f,
+            .children = {
+                IosText::headline(std::move(p.title), pal.label),
+                IosText::footnote(std::move(p.subtitle), pal.label_secondary)
+            }
+        });
+    return Padding({
+        .padding = EdgeInsets::symmetric(Spacing::lg, 11.0f),
+        .children = {
+            Row({
+                .gap = Spacing::md,
+                .cross_axis = CrossAxisAlignment::Center,
+                .children = {
+                    std::move(label_col),
+                    Spacer(),
+                    Switch({.key = p.key, .value = p.value, .on_tap = std::move(p.on_toggle)})
+                }
+            })
+        }
+    });
+}
+
+struct CheckboxRowProps {
+    std::string key{};
+    std::string label{};
+    bool checked = false;
+    bool is_dark = true;
+    std::function<void()> on_toggle{};
+};
+
+inline Widget CheckboxRow(CheckboxRowProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    auto cb = p.on_toggle;
+    Widget row = Padding({
+        .padding = EdgeInsets::symmetric(Spacing::lg, 11.0f),
+        .children = {
+            Row({
+                .gap = Spacing::md,
+                .cross_axis = CrossAxisAlignment::Center,
+                .children = {
+                    Checkbox({.key = p.key, .value = p.checked, .on_tap = cb}),
+                    IosText::body(std::move(p.label), pal.label)
+                }
+            })
+        }
+    });
+    return GestureDetector(GestureCallbacks{.on_tap = std::move(p.on_toggle)}, std::move(row));
+}
+
+struct RadioGroupProps {
+    std::string key{};
+    std::vector<std::string> options{};
+    size_t selected_index = 0;
+    Color accent = Color::from_rgb(0x0A84FF);
+    bool is_dark = true;
+    std::function<void(size_t)> on_select{};
+};
+
+inline Widget RadioGroup(RadioGroupProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    std::vector<Widget> rows;
+    for (size_t i = 0; i < p.options.size(); ++i) {
+        const bool sel = (i == p.selected_index);
+        auto cb = p.on_select;
+        std::vector<Widget> ring_kids;
+        if (sel) {
+            ring_kids.push_back(Center(Container({
+                .width = 10.0f,
+                .height = 10.0f,
+                .corner_radius = 5.0f,
+                .color = p.accent
+            })));
+        }
+        Widget row = Padding({
+            .padding = EdgeInsets::symmetric(Spacing::lg, 11.0f),
+            .children = {
+                Row({
+                    .gap = Spacing::md,
+                    .cross_axis = CrossAxisAlignment::Center,
+                    .children = {
+                        Container({
+                            .width = 22.0f,
+                            .height = 22.0f,
+                            .corner_radius = 11.0f,
+                            .border_width = sel ? 2.0f : 1.5f,
+                            .color = Color{0, 0, 0, 0},
+                            .border_color = sel ? p.accent : pal.label_tertiary,
+                            .children = std::move(ring_kids)
+                        }),
+                        IosText::body(p.options[i], pal.label)
+                    }
+                })
+            }
+        });
+        rows.push_back(GestureDetector(
+            GestureCallbacks{.on_tap = [cb, i]() { if (cb) cb(i); }},
+            std::move(row)
+        ));
+        if (i + 1 < p.options.size()) {
+            rows.push_back(Padding({
+                .padding = EdgeInsets{.left = 50.0f},
+                .children = {Divider(pal.separator, 0.75f)}
+            }));
+        }
+    }
+    return Column({
+        .key = std::move(p.key),
+        .cross_axis = CrossAxisAlignment::Stretch,
+        .children = std::move(rows)
+    });
+}
+
+struct StepperProps {
+    std::string key{};
+    std::string label{};
+    int value = 0;
+    std::string unit{};
+    bool is_dark = true;
+    std::function<void()> on_decrement{};
+    std::function<void()> on_increment{};
+};
+
+inline Widget Stepper(StepperProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    std::string readout = std::to_string(p.value) + (p.unit.empty() ? "" : (" " + p.unit));
+    return Padding({
+        .padding = EdgeInsets::symmetric(Spacing::lg, 10.0f),
+        .children = {
+            Row({
+                .gap = Spacing::md,
+                .cross_axis = CrossAxisAlignment::Center,
+                .children = {
+                    Column({
+                        .gap = 1.0f,
+                        .children = {
+                            IosText::body(std::move(p.label), pal.label),
+                            IosText::footnote(std::move(readout), pal.blue)
+                        }
+                    }),
+                    Spacer(),
+                    Container({
+                        .height = 34.0f,
+                        .corner_radius = 17.0f,
+                        .color = pal.surface_secondary,
+                        .children = {
+                            Row({
+                                .cross_axis = CrossAxisAlignment::Center,
+                                .children = {
+                                    IconButton({
+                                        .key = p.key + "_dec",
+                                        .icon = Icons.minus,
+                                        .width = 44.0f,
+                                        .height = 34.0f,
+                                        .color = Color{0, 0, 0, 0},
+                                        .text_color = pal.label,
+                                        .on_tap = std::move(p.on_decrement)
+                                    }),
+                                    Container({.width = 1.0f, .height = 18.0f, .color = pal.separator}),
+                                    IconButton({
+                                        .key = p.key + "_inc",
+                                        .icon = Icons.plus,
+                                        .width = 44.0f,
+                                        .height = 34.0f,
+                                        .color = Color{0, 0, 0, 0},
+                                        .text_color = pal.label,
+                                        .on_tap = std::move(p.on_increment)
+                                    })
+                                }
+                            })
+                        }
+                    })
+                }
+            })
+        }
+    });
+}
+
+struct ChipProps {
+    std::string key{};
+    std::string label{};
+    IconData icon{};
+    bool selected = false;
+    Color accent = Color::from_rgb(0x0A84FF);
+    bool is_dark = true;
+    std::function<void()> on_tap{};
+};
+
+inline Widget Chip(ChipProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    GlassStyle g = GlassStyle::clear(p.is_dark);
+    return Button({
+        .key = std::move(p.key),
+        .label = std::move(p.label),
+        .icon = p.icon,
+        .height = 38.0f,
+        .corner_radius = 19.0f,
+        .font_size = 14.0f,
+        .weight = p.selected ? FontWeight::Bold : FontWeight::Medium,
+        .text_color = p.selected ? p.accent : pal.label_secondary,
+        .border_color = p.selected ? p.accent : (p.is_dark ? Color{255, 255, 255, 44} : Color{0, 0, 0, 24}),
+        .border_width = p.selected ? 1.4f : 0.9f,
+        .glass = g,
+        .on_tap = std::move(p.on_tap)
+    });
+}
+
+inline Widget FilterChip(ChipProps p) {
+    return Chip(std::move(p));
+}
+
+struct SegmentedControlProps {
+    std::string key{};
+    std::vector<std::string> segments{};
+    size_t selected_index = 0;
+    bool is_dark = true;
+    std::function<void(size_t)> on_select{};
+};
+
+inline Widget SegmentedControl(SegmentedControlProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    std::vector<Widget> cells;
+    for (size_t i = 0; i < p.segments.size(); ++i) {
+        bool active = (i == p.selected_index);
+        auto cb = p.on_select;
+        cells.push_back(Expanded({
+            .flex = 1.0f,
+            .children = {
+                GestureDetector(
+                    GestureCallbacks{.on_tap = [cb, i]() { if (cb) cb(i); }},
+                    Container({
+                        .height = 34.0f,
+                        .children = {
+                            Center(Text(p.segments[i], {
+                                .font_size = 13.5f,
+                                .weight = active ? FontWeight::Bold : FontWeight::Medium,
+                                .color = active ? pal.label : pal.label_secondary
+                            }))
+                        }
+                    })
+                )
+            }
+        }));
+    }
+    return Widget{
+        .kind = WidgetKind::Container,
+        .key = p.key.empty() ? "segmented_control" : std::move(p.key),
+        .height = 42.0f,
+        .padding = EdgeInsets::all(4.0f),
+        .corner_radius = 21.0f,
+        .border_width = 0.9f,
+        .sliding_indicator_pos = static_cast<float>(p.selected_index),
+        .sliding_indicator_count = static_cast<uint32_t>(p.segments.size()),
+        .border_color = p.is_dark ? Color{255, 255, 255, 48} : Color{0, 0, 0, 24},
+        .glass = GlassStyle::regular(p.is_dark),
+        .on_slide_select = std::move(p.on_select),
+        .children = {
+            Row({
+                .main_axis = MainAxisAlignment::SpaceEvenly,
+                .cross_axis = CrossAxisAlignment::Center,
+                .children = std::move(cells)
+            })
+        }
+    };
+}
+
+struct SearchBarProps {
+    std::string key{};
+    std::string query{};
+    std::string placeholder = "Search";
+    bool is_dark = true;
+    std::function<void()> on_tap{};
+    std::function<void()> on_clear{};
+};
+
+inline Widget SearchBar(SearchBarProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    std::vector<Widget> kids;
+    kids.push_back(Icon(Icons.search, {.size = 18.0f, .color = pal.label_secondary}));
+    kids.push_back(Text(
+        p.query.empty() ? p.placeholder : p.query,
+        {.font_size = 15.5f, .weight = FontWeight::Regular, .color = p.query.empty() ? pal.label_tertiary : pal.label}
+    ));
+    kids.push_back(Spacer());
+    if (!p.query.empty() && p.on_clear) {
+        kids.push_back(IconButton({
+            .icon = Icons.x,
+            .width = 28.0f,
+            .height = 28.0f,
+            .color = pal.surface_secondary,
+            .text_color = pal.label_secondary,
+            .on_tap = std::move(p.on_clear)
+        }));
+    }
+    Widget bar = Container({
+        .key = std::move(p.key),
+        .height = 46.0f,
+        .padding = EdgeInsets::symmetric(14.0f, 0.0f),
+        .corner_radius = 23.0f,
+        .border_width = 0.85f,
+        .border_color = p.is_dark ? Color{255, 255, 255, 44} : Color{0, 0, 0, 22},
+        .glass = GlassStyle::regular(p.is_dark),
+        .children = {
+            Row({
+                .gap = 10.0f,
+                .cross_axis = CrossAxisAlignment::Center,
+                .children = std::move(kids)
+            })
+        }
+    });
+    if (p.on_tap) {
+        return GestureDetector(GestureCallbacks{.on_tap = std::move(p.on_tap)}, std::move(bar));
+    }
+    return bar;
+}
+
+// ============================================================================
+// 4. DISPLAY & FEEDBACK (ProgressView, ActivityIndicator, PageControl, Badge, Avatar, Banner)
+// ============================================================================
+
+struct ProgressViewProps {
+    std::string label{};
+    float progress = 0.5f;
+    Color accent = Color::from_rgb(0x0A84FF);
+    std::optional<Color> gradient_end{};
+    bool is_dark = true;
+};
+
+inline Widget ProgressView(ProgressViewProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    float norm = std::clamp(p.progress, 0.0f, 1.0f);
+    int pct = static_cast<int>(norm * 100.0f + 0.5f);
+    std::vector<Widget> col;
+    if (!p.label.empty()) {
+        col.push_back(Row({
+            .cross_axis = CrossAxisAlignment::Center,
+            .children = {
+                IosText::subheadline(std::move(p.label), pal.label),
+                Spacer(),
+                IosText::footnote(std::to_string(pct) + "%", pal.label_secondary)
+            }
+        }));
+    }
+    // Use flex row for proportional progress fill without hardcoding pixel width
+    std::vector<Widget> bar_kids;
+    if (norm > 0.01f) {
+        bar_kids.push_back(Expanded({
+            .flex = norm,
+            .children = {
+                Container({
+                    .height = 8.0f,
+                    .corner_radius = 4.0f,
+                    .color = p.accent,
+                    .gradient_end = p.gradient_end.value_or(p.accent),
+                    .gradient_angle_deg = 90.0f
+                })
+            }
+        }));
+    }
+    if (norm < 0.99f) {
+        bar_kids.push_back(Expanded({.flex = 1.0f - norm}));
+    }
+    col.push_back(Container({
+        .height = 8.0f,
+        .corner_radius = 4.0f,
+        .color = pal.surface_secondary,
+        .children = {Row({.children = std::move(bar_kids)})}
+    }));
+    return Column({
+        .gap = 8.0f,
+        .cross_axis = CrossAxisAlignment::Stretch,
+        .children = std::move(col)
+    });
+}
+
+struct ActivityIndicatorProps {
+    float size = 28.0f;
+    Color color = Color::from_rgb(0x0A84FF);
+    std::string label{};
+    bool is_dark = true;
+};
+
+inline Widget ActivityIndicator(ActivityIndicatorProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    Widget spinner = CircularProgress({
+        .size = p.size,
+        .progress = 0.72f,
+        .stroke_width = 3.2f,
+        .color = p.color,
+        .track_color = pal.surface_secondary
+    });
+    if (p.label.empty()) return spinner;
+    return Row({
+        .gap = 10.0f,
+        .cross_axis = CrossAxisAlignment::Center,
+        .children = {
+            std::move(spinner),
+            IosText::subheadline(std::move(p.label), pal.label_secondary)
+        }
+    });
+}
+
+struct PageControlProps {
+    size_t count = 4;
+    size_t current = 0;
+    Color active_color = Color::from_rgb(0x0A84FF);
+    bool is_dark = true;
+    std::function<void(size_t)> on_select{};
+};
+
+inline Widget PageControl(PageControlProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    std::vector<Widget> dots;
+    for (size_t i = 0; i < p.count; ++i) {
+        bool active = (i == p.current);
+        auto cb = p.on_select;
+        Widget dot = Container({
+            .width = active ? 20.0f : 8.0f,
+            .height = 8.0f,
+            .corner_radius = 4.0f,
+            .color = active ? p.active_color : pal.surface_secondary
+        });
+        if (cb) {
+            dots.push_back(GestureDetector(
+                GestureCallbacks{.on_tap = [cb, i]() { cb(i); }},
+                std::move(dot)
+            ));
+        } else {
+            dots.push_back(std::move(dot));
+        }
+    }
+    return Row({
+        .gap = 6.0f,
+        .main_axis = MainAxisAlignment::Center,
+        .cross_axis = CrossAxisAlignment::Center,
+        .children = std::move(dots)
+    });
+}
+
+struct BadgeProps {
+    std::string label{};
+    Color color = Color::from_rgb(0x0A84FF);
+    Color text_color = Color::from_rgb(0xFFFFFF);
+};
+
+inline Widget Badge(BadgeProps p) {
+    return Container({
+        .padding = EdgeInsets::symmetric(10.0f, 4.0f),
+        .corner_radius = Radius::pill,
+        .color = p.color,
+        .children = {
+            Text(std::move(p.label), {.font_size = 11.5f, .weight = FontWeight::Bold, .color = p.text_color})
+        }
+    });
+}
+
+struct AvatarProps {
+    std::string initials = "PZ";
+    float size = 44.0f;
+    Color color = Color::from_rgb(0x0A84FF);
+    std::optional<Color> gradient_end{};
+};
+
+inline Widget Avatar(AvatarProps p) {
+    return Container({
+        .width = p.size,
+        .height = p.size,
+        .corner_radius = p.size * 0.5f,
+        .border_width = 1.0f,
+        .color = p.color,
+        .gradient_end = p.gradient_end.value_or(p.color),
+        .gradient_angle_deg = 135.0f,
+        .border_color = Color{255, 255, 255, 64},
+        .children = {
+            Center(Text(std::move(p.initials), {
+                .font_size = p.size * 0.36f,
+                .weight = FontWeight::Bold,
+                .color = Color::from_rgb(0xFFFFFF)
+            }))
+        }
+    });
+}
+
+struct BannerProps {
+    IconData icon = Icons.sparkles;
+    Color accent = Color::from_rgb(0x0A84FF);
+    std::string title{};
+    std::string message{};
+    bool is_dark = true;
+    std::optional<std::string> action_label{};
+    std::function<void()> on_action{};
+};
+
+inline Widget Banner(BannerProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    std::vector<Widget> kids;
+    kids.push_back(Container({
+        .width = 38.0f,
+        .height = 38.0f,
+        .corner_radius = 11.0f,
+        .color = p.accent,
+        .children = {Center(Icon(p.icon, {.size = 19.0f, .color = Color::from_rgb(0xFFFFFF)}))}
+    }));
+    kids.push_back(Expanded({
+        .flex = 1.0f,
+        .children = {
+            Column({
+                .gap = 2.0f,
+                .children = {
+                    IosText::headline(std::move(p.title), pal.label),
+                    IosText::footnote(std::move(p.message), pal.label_secondary)
+                }
+            })
+        }
+    }));
+    if (p.action_label.has_value()) {
+        kids.push_back(TintedButton({
+            .label = *p.action_label,
+            .height = 34.0f,
+            .accent = p.accent,
+            .is_dark = p.is_dark,
+            .on_tap = std::move(p.on_action)
+        }));
+    }
+    return Container({
+        .padding = EdgeInsets::all(14.0f),
+        .corner_radius = Radius::card,
+        .border_width = 0.85f,
+        .border_color = p.is_dark ? Color{255, 255, 255, 48} : Color{0, 0, 0, 22},
+        .glass = GlassStyle::frosted(5.0f, p.is_dark),
+        .children = {
+            Row({
+                .gap = 12.0f,
+                .cross_axis = CrossAxisAlignment::Center,
+                .children = std::move(kids)
+            })
+        }
+    });
+}
+
+// ============================================================================
+// 5. FLOATING NAVIGATION BAR & MODAL OVERLAYS (Apple UIKit Liquid Glass)
+// ============================================================================
+
+struct NavigationBarProps {
+    std::string key{};
+    std::string title{};
+    std::string subtitle{};
+    bool is_dark = true;
+    std::optional<Widget> leading{};
+    std::optional<Widget> trailing{};
+};
+
+inline Widget NavigationBar(NavigationBarProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    std::vector<Widget> row_kids;
+    if (p.leading.has_value()) {
+        row_kids.push_back(std::move(*p.leading));
+    }
+    if (p.subtitle.empty()) {
+        row_kids.push_back(IosText::title2(std::move(p.title), pal.label));
+    } else {
+        row_kids.push_back(Column({
+            .gap = 1.0f,
+            .children = {
+                IosText::title3(std::move(p.title), pal.label),
+                IosText::caption(std::move(p.subtitle), pal.label_secondary)
+            }
+        }));
+    }
+    row_kids.push_back(Spacer());
+    if (p.trailing.has_value()) {
+        row_kids.push_back(std::move(*p.trailing));
+    }
+    return Padding({
+        .padding = EdgeInsets{.left = 14.0f, .top = 46.0f, .right = 14.0f, .bottom = 6.0f},
+        .children = {
+            Container({
+                .key = p.key.empty() ? "floating_nav_bar" : std::move(p.key),
+                .height = 56.0f,
+                .padding = EdgeInsets::symmetric(16.0f, 0.0f),
+                .corner_radius = 28.0f,
+                .border_width = 0.9f,
+                .border_color = p.is_dark ? Color{255, 255, 255, 56} : Color{0, 0, 0, 22},
+                .glass = GlassStyle::regular(p.is_dark),
+                .children = {
+                    Row({
+                        .gap = 10.0f,
+                        .cross_axis = CrossAxisAlignment::Center,
+                        .children = std::move(row_kids)
+                    })
+                }
+            })
+        }
+    });
+}
+
+struct AlertDialogProps {
+    std::string title{};
+    std::string message{};
+    std::string cancel_label = "Cancel";
+    std::string confirm_label = "Confirm";
+    Color confirm_color = Color::from_rgb(0x0A84FF);
+    bool is_dark = true;
+    std::function<void()> on_cancel{};
+    std::function<void()> on_confirm{};
+};
+
+inline Widget AlertDialog(AlertDialogProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    auto dismiss = p.on_cancel;
+    Widget card = GestureDetector(
+        GestureCallbacks{.on_tap = []() {}}, // Tap-isolation: tapping card doesn't hit scrim
+        Container({
+            .width = 316.0f,
+            .padding = EdgeInsets::all(22.0f),
+            .corner_radius = Radius::sheet,
+            .border_width = 0.95f,
+            .border_color = p.is_dark ? Color{255, 255, 255, 64} : Color{0, 0, 0, 22},
+            .glass = GlassStyle::frosted(6.0f, p.is_dark),
+            .children = {
+                Column({
+                    .gap = 12.0f,
+                    .cross_axis = CrossAxisAlignment::Stretch,
+                    .children = {
+                        Center(IosText::title3(std::move(p.title), pal.label)),
+                        Center(IosText::subheadline(std::move(p.message), pal.label_secondary)),
+                        SizedBox({.height = 4.0f}),
+                        Divider(pal.separator, 0.75f),
+                        Row({
+                            .gap = 10.0f,
+                            .children = {
+                                Expanded({
+                                    .flex = 1.0f,
+                                    .children = {GrayButton({
+                                        .label = std::move(p.cancel_label),
+                                        .height = 44.0f,
+                                        .is_dark = p.is_dark,
+                                        .on_tap = std::move(p.on_cancel)
+                                    })}
+                                }),
+                                Expanded({
+                                    .flex = 1.0f,
+                                    .children = {FilledButton({
+                                        .label = std::move(p.confirm_label),
+                                        .height = 44.0f,
+                                        .accent = p.confirm_color,
+                                        .is_dark = p.is_dark,
+                                        .on_tap = std::move(p.on_confirm)
+                                    })}
+                                })
+                            }
+                        })
+                    }
+                })
+            }
+        })
+    );
+
+    Widget scrim = GestureDetector(
+        GestureCallbacks{.on_tap = std::move(dismiss)},
+        Container({.width = 9999.0f, .height = 9999.0f, .color = Color{0, 0, 0, 118}})
+    );
+    scrim.blocks_hit_test = true;
+    return Stack({std::move(scrim), Center(std::move(card))}, "alert_dialog_overlay");
+}
+
+struct BottomSheetOverlayProps {
+    std::string title{};
+    bool is_dark = true;
+    std::function<void()> on_dismiss{};
+    std::vector<Widget> children{};
+};
+
+inline Widget BottomSheetOverlay(BottomSheetOverlayProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    auto dismiss = p.on_dismiss;
+    std::vector<Widget> col_kids;
+    // UIKit Grabber Pill
+    col_kids.push_back(Center(Container({
+        .width = 38.0f,
+        .height = 5.0f,
+        .corner_radius = 2.5f,
+        .color = p.is_dark ? Color{255, 255, 255, 84} : Color{0, 0, 0, 56}
+    })));
+    col_kids.push_back(Row({
+        .cross_axis = CrossAxisAlignment::Center,
+        .children = {
+            IosText::title3(std::move(p.title), pal.label),
+            Spacer(),
+            TintedButton({
+                .label = "Done",
+                .height = 34.0f,
+                .accent = pal.blue,
+                .is_dark = p.is_dark,
+                .on_tap = std::move(p.on_dismiss)
+            })
+        }
+    }));
+    col_kids.push_back(Divider(pal.separator, 0.75f));
+    for (auto& c : p.children) col_kids.push_back(std::move(c));
+
+    Widget sheet = Padding({
+        .padding = EdgeInsets{.left = 10.0f, .right = 10.0f, .bottom = 18.0f},
+        .children = {
+            GestureDetector(
+                GestureCallbacks{.on_tap = []() {}}, // Tap-isolation
+                Container({
+                    .padding = EdgeInsets::all(20.0f),
+                    .corner_radius = 30.0f,
+                    .border_width = 0.95f,
+                    .border_color = p.is_dark ? Color{255, 255, 255, 64} : Color{0, 0, 0, 22},
+                    .glass = GlassStyle::frosted(6.0f, p.is_dark),
+                    .children = {
+                        Column({
+                            .gap = 14.0f,
+                            .cross_axis = CrossAxisAlignment::Stretch,
+                            .children = std::move(col_kids)
+                        })
+                    }
+                })
+            )
+        }
+    });
+
+    Widget scrim = GestureDetector(
+        GestureCallbacks{.on_tap = std::move(dismiss)},
+        Container({.width = 9999.0f, .height = 9999.0f, .color = Color{0, 0, 0, 112}})
+    );
+    scrim.blocks_hit_test = true;
+    return Stack({
+        std::move(scrim),
+        Align({
+            .alignment = Alignment::BottomCenter,
+            .children = {std::move(sheet)}
+        })
+    }, "bottom_sheet_overlay");
+}
+
+struct ActionSheetItem {
+    std::string label{};
+    IconData icon{};
+    bool destructive = false;
+    std::function<void()> on_tap{};
+};
+
+struct ActionSheetProps {
+    std::string title{};
+    std::string message{};
+    bool is_dark = true;
+    std::vector<ActionSheetItem> actions{};
+    std::function<void()> on_cancel{};
+};
+
+inline Widget ActionSheet(ActionSheetProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    auto dismiss = p.on_cancel;
+    std::vector<Widget> items;
+    if (!p.title.empty() || !p.message.empty()) {
+        std::vector<Widget> hdr;
+        if (!p.title.empty()) hdr.push_back(Center(IosText::footnote(std::move(p.title), pal.label_secondary)));
+        if (!p.message.empty()) hdr.push_back(Center(IosText::caption(std::move(p.message), pal.label_tertiary)));
+        items.push_back(Padding({
+            .padding = EdgeInsets::symmetric(16.0f, 12.0f),
+            .children = {Column({.gap = 3.0f, .children = std::move(hdr)})}
+        }));
+        items.push_back(Divider(pal.separator, 0.75f));
+    }
+    for (size_t i = 0; i < p.actions.size(); ++i) {
+        auto& act = p.actions[i];
+        items.push_back(Button({
+            .label = std::move(act.label),
+            .icon = act.icon,
+            .height = 52.0f,
+            .corner_radius = 0.0f,
+            .font_size = 17.0f,
+            .weight = FontWeight::Medium,
+            .color = Color{0, 0, 0, 0},
+            .text_color = act.destructive ? pal.red : pal.blue,
+            .on_tap = std::move(act.on_tap)
+        }));
+        if (i + 1 < p.actions.size()) {
+            items.push_back(Divider(pal.separator, 0.75f));
+        }
+    }
+
+    Widget group = Padding({
+        .padding = EdgeInsets{.left = 12.0f, .right = 12.0f, .bottom = 20.0f},
+        .children = {
+            GestureDetector(
+                GestureCallbacks{.on_tap = []() {}},
+                Column({
+                    .gap = 10.0f,
+                    .cross_axis = CrossAxisAlignment::Stretch,
+                    .children = {
+                        Container({
+                            .corner_radius = 24.0f,
+                            .border_width = 0.9f,
+                            .border_color = p.is_dark ? Color{255, 255, 255, 58} : Color{0, 0, 0, 20},
+                            .glass = GlassStyle::frosted(6.0f, p.is_dark),
+                            .children = {
+                                Column({
+                                    .cross_axis = CrossAxisAlignment::Stretch,
+                                    .children = std::move(items)
+                                })
+                            }
+                        }),
+                        Button({
+                            .label = "Cancel",
+                            .height = 52.0f,
+                            .corner_radius = 26.0f,
+                            .font_size = 17.0f,
+                            .weight = FontWeight::Bold,
+                            .text_color = pal.blue,
+                            .border_color = p.is_dark ? Color{255, 255, 255, 58} : Color{0, 0, 0, 20},
+                            .border_width = 0.9f,
+                            .glass = GlassStyle::frosted(6.0f, p.is_dark),
+                            .on_tap = std::move(p.on_cancel)
+                        })
+                    }
+                })
+            )
+        }
+    });
+
+    Widget scrim = GestureDetector(
+        GestureCallbacks{.on_tap = std::move(dismiss)},
+        Container({.width = 9999.0f, .height = 9999.0f, .color = Color{0, 0, 0, 112}})
+    );
+    scrim.blocks_hit_test = true;
+    return Stack({
+        std::move(scrim),
+        Align({
+            .alignment = Alignment::BottomCenter,
+            .children = {std::move(group)}
+        })
+    }, "action_sheet_overlay");
+}
+
+struct ToastOverlayProps {
+    std::string message{};
+    IconData icon = Icons.check_circle;
+    Color accent = Color::from_rgb(0x30D158);
+    bool is_dark = true;
+    float anim_t = 1.0f;
+    std::function<void()> on_tap{};
+};
+
+inline Widget ToastOverlay(ToastOverlayProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    float t = std::clamp(p.anim_t, 0.0f, 1.25f);
+    float bottom_pad = 152.0f + (t - 1.0f) * 26.0f;
+    Widget box = Container({
+        .padding = EdgeInsets::symmetric(16.0f, 10.0f),
+        .corner_radius = Radius::pill,
+        .border_width = 0.9f,
+        .border_color = p.is_dark ? Color{255, 255, 255, 62} : Color{0, 0, 0, 22},
+        .glass = GlassStyle::frosted(5.0f, p.is_dark),
+        .children = {
+            Row({
+                .gap = 8.0f,
+                .cross_axis = CrossAxisAlignment::Center,
+                .children = {
+                    Icon(p.icon, {.size = 16.0f, .color = p.accent}),
+                    Text(std::move(p.message), {.font_size = 13.5f, .weight = FontWeight::SemiBold, .color = pal.label, .overflow = TextOverflow::Ellipsis, .max_lines = 1})
+                }
+            })
+        }
+    });
+    box.opacity = std::clamp(t, 0.0f, 1.0f);
+    Widget pill = GestureDetector(GestureCallbacks{.on_tap = std::move(p.on_tap)}, std::move(box));
+    return Align({
+        .alignment = Alignment::BottomCenter,
+        .children = {
+            Padding({
+                .padding = EdgeInsets{.left = 20.0f, .right = 20.0f, .bottom = std::max(60.0f, bottom_pad)},
+                .children = {std::move(pill)}
+            })
+        }
+    });
+}
+
+// ============================================================================
+// 6. FLUTTER-STYLE APPBAR (leading, center_title, elevation, backdrop, actions)
+//    + DRAGGABLE SCROLLABLE SHEET + PROFILER HUD WIDGET
+// ============================================================================
+
+enum class AppBarBackdrop : uint8_t {
+    ClearGlass = 0,
+    Blur,
+    Solid
+};
+
+struct ExpressiveAppBarProps {
+    std::string key{};
+    std::optional<Widget> leading{};
+    std::string title{};
+    std::optional<Widget> title_widget{};
+    bool center_title = false;
+    float elevation = 0.0f;
+    AppBarBackdrop backdrop = AppBarBackdrop::ClearGlass;
+    bool is_dark = true;
+    std::vector<Widget> actions{};
+};
+
+inline Widget ExpressiveAppBar(ExpressiveAppBarProps p) {
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    GlassStyle g = GlassStyle::none();
+    std::optional<Color> bg{};
+    if (p.backdrop == AppBarBackdrop::ClearGlass) {
+        g = GlassStyle::clear(p.is_dark);
+    } else if (p.backdrop == AppBarBackdrop::Blur) {
+        g = GlassStyle::frosted(5.0f, p.is_dark);
+    } else {
+        bg = pal.surface;
+    }
+
+    Widget title_node = p.title_widget.has_value()
+        ? std::move(*p.title_widget)
+        : IosText::title3(std::move(p.title), pal.label);
+
+    std::vector<Widget> row_kids;
+    if (p.leading.has_value()) {
+        row_kids.push_back(std::move(*p.leading));
+    }
+    if (p.center_title) {
+        row_kids.push_back(Spacer());
+        row_kids.push_back(std::move(title_node));
+        row_kids.push_back(Spacer());
+    } else {
+        row_kids.push_back(std::move(title_node));
+        row_kids.push_back(Spacer());
+    }
+    for (auto& act : p.actions) {
+        row_kids.push_back(std::move(act));
+    }
+
+    return Padding({
+        .padding = EdgeInsets{.left = 14.0f, .top = 46.0f, .right = 14.0f, .bottom = 6.0f},
+        .children = {
+            Container({
+                .key = p.key.empty() ? "expressive_app_bar" : std::move(p.key),
+                .height = 56.0f,
+                .padding = EdgeInsets::symmetric(14.0f, 0.0f),
+                .corner_radius = 28.0f,
+                .border_width = p.backdrop == AppBarBackdrop::Solid ? (p.elevation > 0.0f ? 0.8f : 0.0f) : 0.9f,
+                .color = bg,
+                .border_color = p.is_dark ? Color{255, 255, 255, 52} : Color{0, 0, 0, 22},
+                .glass = g,
+                .children = {
+                    Row({
+                        .gap = 8.0f,
+                        .cross_axis = CrossAxisAlignment::Center,
+                        .children = std::move(row_kids)
+                    })
+                }
+            })
+        }
+    });
+}
+
+struct DraggableScrollableSheetProps {
+    std::string key{};
+    std::string title{};
+    float height_fraction = 0.88f; // 0.45..0.95 (toggles/expands smoothly)
+    bool is_dark = true;
+    bool full_width_on_desktop = false; // false = Flutter-style centered ~38% desktop sheet; true = full width
+    std::optional<Color> ambient_start{};
+    std::optional<Color> ambient_end{};
+    std::function<void()> on_toggle_expand{};
+    std::function<void()> on_dismiss{};
+    std::vector<Widget> children{};
+};
+
+inline Widget DraggableScrollableSheet(DraggableScrollableSheetProps p) {
+    // Extend sheet 36dp below viewport bottom so rounded bottom corners sit off-screen -> 100% flush bottom edge!
+    constexpr float kBottomBleed = 36.0f;
+    float vh = std::max(360.0f, MediaQuery::height());
+    float sheet_h = std::clamp(p.height_fraction, 0.42f, 0.96f) * vh + kBottomBleed;
+    auto dismiss = p.on_dismiss;
+
+    Widget handle = GestureDetector(
+        GestureCallbacks{.on_tap = p.on_toggle_expand ? std::move(p.on_toggle_expand) : dismiss},
+        Padding({
+            .padding = EdgeInsets::symmetric(0.0f, 8.0f),
+            .children = {
+                Center(Container({
+                    .width = 42.0f,
+                    .height = 5.0f,
+                    .corner_radius = 2.5f,
+                    .color = Color{255, 255, 255, 110}
+                }))
+            }
+        })
+    );
+
+    std::vector<Widget> body_kids;
+    body_kids.push_back(std::move(handle));
+    if (!p.title.empty() || dismiss) {
+        std::vector<Widget> hdr;
+        if (!p.title.empty()) {
+            hdr.push_back(Expanded({
+                .flex = 1.0f,
+                .children = {
+                    Text(std::move(p.title), {
+                        .font_size = 20.5f,
+                        .weight = FontWeight::Bold,
+                        .color = Color::from_rgb(0xFFFFFF),
+                        .overflow = TextOverflow::Ellipsis,
+                        .max_lines = 1
+                    })
+                }
+            }));
+        } else {
+            hdr.push_back(Spacer());
+        }
+        if (dismiss) {
+            hdr.push_back(IconButton({
+                .icon = Icons.x,
+                .width = 36.0f,
+                .height = 36.0f,
+                .color = Color{255, 255, 255, 26},
+                .text_color = Color::from_rgb(0xFFFFFF),
+                .on_tap = dismiss
+            }));
+        }
+        const auto safe_ins = PlatformInsets::get();
+        body_kids.push_back(Padding({
+            .padding = EdgeInsets{.left = 20.0f + safe_ins.left, .top = 2.0f, .right = 20.0f + safe_ins.right, .bottom = 4.0f},
+            .children = {Row({.gap = 12.0f, .cross_axis = CrossAxisAlignment::Center, .children = std::move(hdr)})}
+        }));
+    }
+    const auto safe_ins_body = PlatformInsets::get();
+    body_kids.push_back(Expanded({
+        .flex = 1.0f,
+        .children = {
+            ScrollView({
+                .key = p.key.empty() ? "draggable_sheet_scroll" : (p.key + "_scroll"),
+                .gap = 16.0f,
+                .padding = EdgeInsets{.left = 20.0f + safe_ins_body.left, .top = 8.0f, .right = 20.0f + safe_ins_body.right, .bottom = 36.0f + kBottomBleed},
+                .children = std::move(p.children)
+            })
+        }
+    }));
+
+    bool has_ambient = p.ambient_start.has_value();
+    std::string sheet_key = p.key.empty() ? "draggable_sheet" : p.key;
+    std::string overlay_key = p.key.empty() ? "draggable_scrollable_sheet_overlay" : (p.key + "_overlay");
+    float kb_lift = PlatformInsets::get().keyboard_height;
+    std::optional<float> desktop_sheet_w{};
+    if (MediaQuery::is_desktop() && !p.full_width_on_desktop && MediaQuery::width() >= 760.0f) {
+        desktop_sheet_w = std::clamp(MediaQuery::width() * 0.38f, 440.0f, 580.0f);
+    }
+    Widget sheet_card = GestureDetector(
+        GestureCallbacks{.on_tap = []() {}},
+        Container({
+            .key = std::move(sheet_key),
+            .width = desktop_sheet_w,
+            .height = sheet_h,
+            .corner_radius = 32.0f,
+            .border_width = 0.9f,
+            .color = has_ambient ? p.ambient_start : std::optional<Color>{},
+            .gradient_end = has_ambient ? p.ambient_end.value_or(*p.ambient_start) : std::optional<Color>{},
+            .gradient_angle_deg = 160.0f,
+            .border_color = Color{255, 255, 255, 58},
+            .glass = has_ambient ? GlassStyle::none() : GlassStyle::frosted(5.0f, p.is_dark),
+            .children = {
+                Column({
+                    .cross_axis = CrossAxisAlignment::Stretch,
+                    .children = std::move(body_kids)
+                })
+            }
+        })
+    );
+    sheet_card.draggable_sheet = true;
+    sheet_card.translate_y = kBottomBleed - std::min(kb_lift, 380.0f);
+    sheet_card.on_sheet_dismiss = dismiss;
+
+    Widget scrim = GestureDetector(
+        GestureCallbacks{.on_tap = std::move(dismiss)},
+        Container({.width = 9999.0f, .height = 9999.0f, .color = Color{0, 0, 0, 140}})
+    );
+    scrim.blocks_hit_test = true;
+    return Stack({
+        std::move(scrim),
+        Align({
+            .alignment = Alignment::BottomCenter,
+            .children = {std::move(sheet_card)}
+        })
+    }, std::move(overlay_key));
+}
+
+} // namespace pixelzero

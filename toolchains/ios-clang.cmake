@@ -1,0 +1,65 @@
+# PixelZero iOS Clang Toolchain (In-Folder iOS SDK / Xcode Metal Hook)
+
+if(NOT CMAKE_HOST_APPLE)
+  message(WARNING "iOS cross-compilation requires macOS with Xcode/xcrun installed.")
+endif()
+
+set(CMAKE_SYSTEM_NAME iOS)
+set(CMAKE_OSX_DEPLOYMENT_TARGET "16.0" CACHE STRING "Minimum iOS deployment target")
+
+if(NOT DEFINED PIXELZERO_IOS_SIMULATOR)
+  set(PIXELZERO_IOS_SIMULATOR OFF CACHE BOOL "Build for iOS Simulator")
+endif()
+
+get_filename_component(_PIXELZERO_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+
+if(PIXELZERO_IOS_SIMULATOR)
+  set(_SDK_NAME "iphonesimulator")
+  set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "" FORCE)
+else()
+  set(_SDK_NAME "iphoneos")
+  set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "" FORCE)
+endif()
+
+if(EXISTS "${_PIXELZERO_ROOT}/vendor/ios-sdk/${_SDK_NAME}.sdk")
+  set(CMAKE_OSX_SYSROOT "${_PIXELZERO_ROOT}/vendor/ios-sdk/${_SDK_NAME}.sdk" CACHE PATH "" FORCE)
+elseif(CMAKE_HOST_APPLE)
+  execute_process(
+    COMMAND xcrun --sdk ${_SDK_NAME} --show-sdk-path
+    OUTPUT_VARIABLE _XCRUN_SYSROOT
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+  )
+  if(_XCRUN_SYSROOT)
+    set(CMAKE_OSX_SYSROOT "${_XCRUN_SYSROOT}" CACHE PATH "" FORCE)
+  endif()
+endif()
+
+if(CMAKE_HOST_APPLE)
+  execute_process(
+    COMMAND xcrun --sdk ${_SDK_NAME} --find clang
+    OUTPUT_VARIABLE _IOS_CLANG
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+  )
+  execute_process(
+    COMMAND xcrun --sdk ${_SDK_NAME} --find clang++
+    OUTPUT_VARIABLE _IOS_CLANGXX
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+  )
+  if(_IOS_CLANG)
+    set(CMAKE_C_COMPILER "${_IOS_CLANG}" CACHE FILEPATH "" FORCE)
+  endif()
+  if(_IOS_CLANGXX)
+    set(CMAKE_CXX_COMPILER "${_IOS_CLANGXX}" CACHE FILEPATH "" FORCE)
+  endif()
+endif()
+
+set(CMAKE_XCODE_ATTRIBUTE_CLANG_ENABLE_OBJC_ARC YES)
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+
+add_compile_definitions(PIXELZERO_PLATFORM_IOS=1 PIXELZERO_BACKEND_METAL=1)
