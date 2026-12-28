@@ -1,4 +1,5 @@
 #include "pixelzero/foundation/platform/desktop_platform.hpp"
+#include "pixelzero/foundation/platform/native_modules.hpp"
 #include "pixelzero/foundation/assets/cache_manager.hpp"
 
 #if defined(PIXELZERO_HAS_GLFW)
@@ -485,7 +486,24 @@ private:
 
         glfwSetKeyCallback(win_, [](GLFWwindow* w, int key, int scancode, int action, int mods) {
             auto* self = static_cast<GLFWDesktopWindow*>(glfwGetWindowUserPointer(w));
-            if (self && self->events_.on_key) {
+            if (!self) return;
+            // Ensure Cmd+Q (macOS) and Alt+F4 (Windows/Linux) always close cleanly even with custom titlebars
+            if (action == GLFW_PRESS) {
+#if defined(__APPLE__)
+                if (key == GLFW_KEY_Q && (mods & GLFW_MOD_SUPER)) {
+                    glfwSetWindowShouldClose(w, GLFW_TRUE);
+                    if (self->events_.on_close_requested) self->events_.on_close_requested();
+                    return;
+                }
+#else
+                if (key == GLFW_KEY_F4 && (mods & GLFW_MOD_ALT)) {
+                    glfwSetWindowShouldClose(w, GLFW_TRUE);
+                    if (self->events_.on_close_requested) self->events_.on_close_requested();
+                    return;
+                }
+#endif
+            }
+            if (self->events_.on_key) {
                 self->events_.on_key(DesktopKeyEvent{key, scancode, action, mods});
             }
         });
@@ -494,6 +512,18 @@ private:
             auto* self = static_cast<GLFWDesktopWindow*>(glfwGetWindowUserPointer(w));
             if (self && self->events_.on_char) {
                 self->events_.on_char(static_cast<uint32_t>(codepoint));
+            }
+        });
+
+        glfwSetDropCallback(win_, [](GLFWwindow*, int count, const char** paths) {
+            if (count <= 0 || !paths) return;
+            std::vector<std::string> files;
+            files.reserve(static_cast<size_t>(count));
+            for (int i = 0; i < count; ++i) {
+                if (paths[i] && *paths[i]) files.emplace_back(paths[i]);
+            }
+            if (!files.empty()) {
+                native::Share::dispatch_incoming_files(files);
             }
         });
     }

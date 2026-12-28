@@ -8,6 +8,7 @@
 #import <MediaPlayer/MediaPlayer.h>
 #import <Metal/Metal.h>
 #import <MetalKit/MetalKit.h>
+#import <PhotosUI/PhotosUI.h>
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <WebKit/WebKit.h>
@@ -639,7 +640,7 @@ static constexpr uint32_t kAtlasSize = 2048;
 @interface PixelZeroMetalViewController : UIViewController <MTKViewDelegate, AVAudioPlayerDelegate, UITextFieldDelegate, UIDocumentPickerDelegate>
 @end
 
-@interface PixelZeroIosFilePickerDelegate : NSObject <UIDocumentPickerDelegate>
+@interface PixelZeroIosFilePickerDelegate : NSObject <UIDocumentPickerDelegate, PHPickerViewControllerDelegate>
 @property (nonatomic, assign) BOOL done;
 @property (nonatomic, assign) BOOL pickDir;
 @property (nonatomic, strong) NSMutableArray<NSString*>* pickedPaths;
@@ -683,6 +684,47 @@ static constexpr uint32_t kAtlasSize = 2048;
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController*)controller {
     (void)controller;
     _done = YES;
+}
+- (void)picker:(PHPickerViewController*)picker didFinishPicking:(NSArray<PHPickerResult*>*)results {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    if (results.count == 0) {
+        _done = YES;
+        return;
+    }
+    NSFileManager* fm = [NSFileManager defaultManager];
+    NSString* pickDirRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:@"pixelzero_picked"];
+    [fm createDirectoryAtPath:pickDirRoot withIntermediateDirectories:YES attributes:nil error:nil];
+
+    dispatch_group_t grp = dispatch_group_create();
+    NSLock* arrLock = [[NSLock alloc] init];
+    NSUInteger idx = 0;
+    for (PHPickerResult* res in results) {
+        NSItemProvider* prov = res.itemProvider;
+        NSString* typeId = prov.registeredTypeIdentifiers.firstObject ?: UTTypeItem.identifier;
+        NSString* suggested = prov.suggestedName;
+        NSUInteger curIdx = ++idx;
+        dispatch_group_enter(grp);
+        [prov loadFileRepresentationForTypeIdentifier:typeId completionHandler:^(NSURL* _Nullable url, NSError* _Nullable error) {
+            (void)error;
+            if (url && url.path) {
+                NSString* ext = url.pathExtension.length > 0 ? url.pathExtension : @"bin";
+                NSString* base = (suggested && suggested.length > 0)
+                    ? [NSString stringWithFormat:@"%@.%@", suggested, ext]
+                    : (url.lastPathComponent ?: [NSString stringWithFormat:@"media_%lu.%@", (unsigned long)curIdx, ext]);
+                NSString* dst = [pickDirRoot stringByAppendingPathComponent:base];
+                [fm removeItemAtPath:dst error:nil];
+                if ([fm copyItemAtURL:url toURL:[NSURL fileURLWithPath:dst] error:nil]) {
+                    [arrLock lock];
+                    [self->_pickedPaths addObject:dst];
+                    [arrLock unlock];
+                }
+            }
+            dispatch_group_leave(grp);
+        }];
+    }
+    dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
+        self->_done = YES;
+    });
 }
 @end
 
@@ -888,12 +930,35 @@ static constexpr uint32_t kAtlasSize = 2048;
             void (^presentPicker)(void) = ^{
                 PixelZeroMetalViewController* strongSelf = weakSelf;
                 if (!strongSelf) { del.done = YES; return; }
-                NSArray<UTType*>* types = @[UTTypeItem];
-                UIDocumentPickerViewController* picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
-                picker.delegate = del;
-                picker.allowsMultipleSelection = allow_multiple ? YES : NO;
-                picker.modalPresentationStyle = UIModalPresentationFormSheet;
-                [strongSelf presentViewController:picker animated:YES completion:nil];
+                UIAlertController* sheet = [UIAlertController alertControllerWithTitle:@"Select Files"
+                                                                               message:@"Choose a source for sharing"
+                                                                        preferredStyle:UIAlertControllerStyleActionSheet];
+                [sheet addAction:[UIAlertAction actionWithTitle:@"Photos & Videos" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
+                    PHPickerConfiguration* cfg = [[PHPickerConfiguration alloc] init];
+                    cfg.selectionLimit = allow_multiple ? 0 : 1;
+                    cfg.filter = nil; // Allow both Photos & Videos
+                    PHPickerViewController* php = [[PHPickerViewController alloc] initWithConfiguration:cfg];
+                    php.delegate = del;
+                    php.modalPresentationStyle = UIModalPresentationFormSheet;
+                    [strongSelf presentViewController:php animated:YES completion:nil];
+                }]];
+                [sheet addAction:[UIAlertAction actionWithTitle:@"Browse Files" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
+                    NSArray<UTType*>* types = @[UTTypeItem];
+                    UIDocumentPickerViewController* picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
+                    picker.delegate = del;
+                    picker.allowsMultipleSelection = allow_multiple ? YES : NO;
+                    picker.modalPresentationStyle = UIModalPresentationFormSheet;
+                    [strongSelf presentViewController:picker animated:YES completion:nil];
+                }]];
+                [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction*) {
+                    del.done = YES;
+                }]];
+                if (sheet.popoverPresentationController) {
+                    sheet.popoverPresentationController.sourceView = strongSelf.view;
+                    sheet.popoverPresentationController.sourceRect = CGRectMake(strongSelf.view.bounds.size.width * 0.5,
+                                                                                strongSelf.view.bounds.size.height - 80.0, 1, 1);
+                }
+                [strongSelf presentViewController:sheet animated:YES completion:nil];
             };
             if ([NSThread isMainThread]) {
                 presentPicker();
@@ -1266,8 +1331,14 @@ static constexpr uint32_t kAtlasSize = 2048;
     _ui = std::make_unique<UiPipeline>(_app.app_theme());
     _lastFrameTime = std::chrono::steady_clock::now();
 
-    // Native iOS IME bridge (UITextField + keyboard frame observer for smooth sheet/input lift!)
-    _imeField = [[UITextField alloc] initWithFrame:CGRectMake(0, -100, 1, 1)];
+    // Native iOS IME bridge: keep UITextField inside visible view bounds (alpha 0.02) so UIKit
+    // never rejects becomeFirstResponder on modern iOS!
+    _imeField = [[UITextField alloc] initWithFrame:CGRectMake(0, 0, 2, 2)];
+    _imeField.alpha = 0.02;
+    _imeField.backgroundColor = [UIColor clearColor];
+    _imeField.textColor = [UIColor clearColor];
+    _imeField.tintColor = [UIColor clearColor];
+    _imeField.userInteractionEnabled = NO;
     _imeField.autocorrectionType = UITextAutocorrectionTypeNo;
     _imeField.autocapitalizationType = UITextAutocapitalizationTypeSentences;
     _imeField.returnKeyType = UIReturnKeyDone;
@@ -1293,7 +1364,7 @@ static constexpr uint32_t kAtlasSize = 2048;
             std::string curStd = SoftKeyboard::current_text();
             NSString* cur = std_to_ns(curStd);
             size_t curU16 = SoftKeyboard::utf8_to_utf16_index(curStd, curStd.size());
-            dispatch_async(dispatch_get_main_queue(), ^{
+            void (^doOpen)(void) = ^{
                 PixelZeroMetalViewController* s = weakImeSelf;
                 if (!s || !s->_imeField) return;
                 s->_imeSuppress = YES;
@@ -1301,14 +1372,19 @@ static constexpr uint32_t kAtlasSize = 2048;
                 applyIosCursor(s->_imeField, curU16);
                 s->_imeSuppress = NO;
                 [s->_imeField becomeFirstResponder];
-            });
+                [s->_imeField reloadInputViews];
+            };
+            if ([NSThread isMainThread]) doOpen();
+            else dispatch_async(dispatch_get_main_queue(), doOpen);
         },
         [weakImeSelf]() {
-            dispatch_async(dispatch_get_main_queue(), ^{
+            void (^doClose)(void) = ^{
                 PixelZeroMetalViewController* s = weakImeSelf;
                 if (!s || !s->_imeField) return;
                 [s->_imeField resignFirstResponder];
-            });
+            };
+            if ([NSThread isMainThread]) doClose();
+            else dispatch_async(dispatch_get_main_queue(), doClose);
         },
         [weakImeSelf, applyIosCursor](size_t u16_pos) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -1870,13 +1946,46 @@ static constexpr uint32_t kAtlasSize = 2048;
 @end
 
 @implementation PixelZeroSceneDelegate
+- (void)handleIncomingURLContexts:(NSSet<UIOpenURLContext*>*)contexts {
+    if (contexts.count == 0) return;
+    NSFileManager* fm = [NSFileManager defaultManager];
+    NSString* dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"pixelzero_shared"];
+    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    std::vector<std::string> paths;
+    for (UIOpenURLContext* ctx in contexts) {
+        NSURL* u = ctx.URL;
+        if (!u || !u.isFileURL || !u.path) continue;
+        BOOL scoped = [u startAccessingSecurityScopedResource];
+        NSString* base = u.lastPathComponent ?: @"shared.bin";
+        NSString* dst = [dir stringByAppendingPathComponent:base];
+        [fm removeItemAtPath:dst error:nil];
+        if ([fm copyItemAtURL:u toURL:[NSURL fileURLWithPath:dst] error:nil]) {
+            paths.push_back(ns_to_std(dst));
+        } else {
+            paths.push_back(ns_to_std(u.path));
+        }
+        if (scoped) [u stopAccessingSecurityScopedResource];
+    }
+    if (!paths.empty()) {
+        native::Share::dispatch_incoming_files(paths);
+    }
+}
+
 - (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)connectionOptions {
-    (void)session; (void)connectionOptions;
+    (void)session;
     if (![scene isKindOfClass:[UIWindowScene class]]) return;
     UIWindowScene* ws = (UIWindowScene*)scene;
     self.window = [[UIWindow alloc] initWithWindowScene:ws];
     self.window.rootViewController = [[PixelZeroMetalViewController alloc] init];
     [self.window makeKeyAndVisible];
+    if (connectionOptions.URLContexts.count > 0) {
+        [self handleIncomingURLContexts:connectionOptions.URLContexts];
+    }
+}
+
+- (void)scene:(UIScene*)scene openURLContexts:(NSSet<UIOpenURLContext*>*)URLContexts {
+    (void)scene;
+    [self handleIncomingURLContexts:URLContexts];
 }
 @end
 

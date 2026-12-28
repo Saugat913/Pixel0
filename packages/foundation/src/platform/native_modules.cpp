@@ -26,9 +26,12 @@
 #  endif
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
+#  include <iphlpapi.h>
 #  include <shellapi.h>
 #else
 #  include <arpa/inet.h>
+#  include <ifaddrs.h>
+#  include <net/if.h>
 #  include <netinet/in.h>
 #  include <sys/socket.h>
 #  include <unistd.h>
@@ -106,6 +109,8 @@ std::unordered_map<uint64_t, AppLifecycle::Callback> g_lifecycle_listeners;
 std::unordered_map<uint64_t, NetworkConnectivity::Listener> g_conn_listeners;
 std::unordered_map<uint64_t, DeepLinks::Callback> g_deeplink_listeners;
 std::optional<std::string> g_initial_deeplink;
+std::unordered_map<uint64_t, Share::IncomingFilesCallback> g_incoming_files_listeners;
+std::vector<std::string> g_initial_incoming_files;
 std::unordered_map<uint64_t, SystemTheme::Listener> g_theme_listeners;
 AppInfoData g_app_info{"Pixel0App", "com.pixelzero.app", "1.0.0", 1};
 std::string g_fs_app_name = "Pixel0App";
@@ -669,6 +674,34 @@ Status Share::share_file(const std::string& file_path, const std::string& mime_t
     { std::lock_guard<std::mutex> lk(g_native_mu); fn = g_share.share_file; }
     return fn ? fn(file_path, mime_type) : Status::Unsupported("Share file backend not registered");
 }
+uint64_t Share::on_incoming_files(IncomingFilesCallback cb) {
+    std::lock_guard<std::mutex> lk(g_native_mu);
+    uint64_t tok = g_next_token.fetch_add(1);
+    g_incoming_files_listeners[tok] = std::move(cb);
+    return tok;
+}
+void Share::remove_incoming_files_listener(uint64_t tok) {
+    std::lock_guard<std::mutex> lk(g_native_mu);
+    g_incoming_files_listeners.erase(tok);
+}
+void Share::dispatch_incoming_files(const std::vector<std::string>& paths) {
+    if (paths.empty()) return;
+    std::vector<IncomingFilesCallback> cbs;
+    {
+        std::lock_guard<std::mutex> lk(g_native_mu);
+        if (g_incoming_files_listeners.empty()) {
+            g_initial_incoming_files = paths;
+        }
+        for (const auto& [_, cb] : g_incoming_files_listeners) cbs.push_back(cb);
+    }
+    for (const auto& cb : cbs) if (cb) cb(paths);
+}
+std::vector<std::string> Share::take_initial_incoming_files() {
+    std::lock_guard<std::mutex> lk(g_native_mu);
+    auto out = std::move(g_initial_incoming_files);
+    g_initial_incoming_files.clear();
+    return out;
+}
 
 uint64_t DeepLinks::on_link(Callback cb) {
     std::lock_guard<std::mutex> lk(g_native_mu);
@@ -1042,7 +1075,70 @@ private:
         return !out.name.empty();
     }
 
-    void send_raw_udp(const std::string& payload) {
+    struct Ipv4InterfaceInfo {
+        in_addr addr{};
+        in_addr bcast{};
+    };
+
+    static std::vector<Ipv4InterfaceInfo> enumerate_ipv4_interfaces() {
+        std::vector<Ipv4InterfaceInfo> out;
+#if defined(_WIN32)
+        ULONG bufLen = 16384;
+        std::vector<uint8_t> buf(bufLen);
+        auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+        ULONG ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                         nullptr, addrs, &bufLen);
+        if (ret == ERROR_BUFFER_OVERFLOW) {
+            buf.resize(bufLen);
+            addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+            ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                       nullptr, addrs, &bufLen);
+        }
+        if (ret == NO_ERROR) {
+            for (auto* a = addrs; a != nullptr; a = a->Next) {
+                if (a->OperStatus != IfOperStatusUp) continue;
+                if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+                for (auto* ua = a->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
+                    if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
+                    auto* sin = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
+                    uint32_t ip_h = ntohl(sin->sin_addr.s_addr);
+                    if ((ip_h >> 24) == 127 || (ip_h >> 16) == 0xA9FE) continue; // skip loopback & link-local
+                    uint32_t prefix = std::min<uint32_t>(32, ua->OnLinkPrefixLength);
+                    uint32_t mask_h = (prefix == 0) ? 0u : (~0u << (32u - prefix));
+                    uint32_t bcast_h = (ip_h & mask_h) | ~mask_h;
+                    Ipv4InterfaceInfo info{};
+                    info.addr = sin->sin_addr;
+                    info.bcast.s_addr = htonl(bcast_h);
+                    out.push_back(info);
+                }
+            }
+        }
+#else
+        ifaddrs* ifas = nullptr;
+        if (getifaddrs(&ifas) == 0 && ifas) {
+            for (auto* ifa = ifas; ifa != nullptr; ifa = ifa->ifa_next) {
+                if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+                if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
+                auto* sin = reinterpret_cast<sockaddr_in*>(ifa->ifa_addr);
+                uint32_t ip_h = ntohl(sin->sin_addr.s_addr);
+                if ((ip_h >> 24) == 127 || (ip_h >> 16) == 0xA9FE) continue;
+                uint32_t mask_h = 0xFFFFFF00u;
+                if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET) {
+                    mask_h = ntohl(reinterpret_cast<sockaddr_in*>(ifa->ifa_netmask)->sin_addr.s_addr);
+                }
+                uint32_t bcast_h = (ip_h & mask_h) | ~mask_h;
+                Ipv4InterfaceInfo info{};
+                info.addr = sin->sin_addr;
+                info.bcast.s_addr = htonl(bcast_h);
+                out.push_back(info);
+            }
+            freeifaddrs(ifas);
+        }
+#endif
+        return out;
+    }
+
+    void send_raw_udp(const std::string& payload, const in_addr* unicast_target = nullptr) {
 #if defined(_WIN32)
         SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (s == INVALID_SOCKET) return;
@@ -1055,13 +1151,38 @@ private:
         unsigned char ttl = 2;
         ::setsockopt(s, IPPROTO_IP, IP_MULTICAST_TTL, reinterpret_cast<const char*>(&ttl), sizeof(ttl));
 
+        if (unicast_target) {
+            sockaddr_in dst{};
+            dst.sin_family = AF_INET;
+            dst.sin_port = htons(kMdnsPort);
+            dst.sin_addr = *unicast_target;
+            ::sendto(s, payload.data(), static_cast<int>(payload.size()), 0,
+                     reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+        }
+
         sockaddr_in mc{};
         mc.sin_family = AF_INET;
         mc.sin_port = htons(kMdnsPort);
         inet_pton(AF_INET, kMulticastGroup, &mc.sin_addr);
-        ::sendto(s, payload.data(), static_cast<int>(payload.size()), 0,
-                 reinterpret_cast<sockaddr*>(&mc), sizeof(mc));
 
+        auto ifaces = enumerate_ipv4_interfaces();
+        for (const auto& ifc : ifaces) {
+            // Send multicast explicitly out of EACH active LAN interface (fixes Windows multi-NIC & iOS en0!)
+            ::setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF,
+                         reinterpret_cast<const char*>(&ifc.addr), sizeof(ifc.addr));
+            ::sendto(s, payload.data(), static_cast<int>(payload.size()), 0,
+                     reinterpret_cast<sockaddr*>(&mc), sizeof(mc));
+
+            // Send directed subnet broadcast (e.g. 192.168.1.255) for routers that filter 224.0.0.251 or 255.255.255.255
+            sockaddr_in sbc{};
+            sbc.sin_family = AF_INET;
+            sbc.sin_port = htons(kMdnsPort);
+            sbc.sin_addr = ifc.bcast;
+            ::sendto(s, payload.data(), static_cast<int>(payload.size()), 0,
+                     reinterpret_cast<sockaddr*>(&sbc), sizeof(sbc));
+        }
+
+        // Global fallback broadcast
         sockaddr_in bc{};
         bc.sin_family = AF_INET;
         bc.sin_port = htons(kMdnsPort);
@@ -1076,8 +1197,8 @@ private:
 #endif
     }
 
-    void send_packet_locked(const std::string& kind, const MdnsService& s) {
-        send_raw_udp(serialize_packet(kind, s));
+    void send_packet_locked(const std::string& kind, const MdnsService& s, const in_addr* unicast_target = nullptr) {
+        send_raw_udp(serialize_packet(kind, s), unicast_target);
     }
 
     void send_query_locked(const std::string& service_type) {
@@ -1120,6 +1241,13 @@ private:
             inet_pton(AF_INET, kMulticastGroup, &mreq.imr_multiaddr);
             mreq.imr_interface.s_addr = INADDR_ANY;
             ::setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq));
+            // Also join multicast group explicitly on EVERY active IPv4 adapter (fixes Windows multi-NIC!)
+            for (const auto& ifc : enumerate_ipv4_interfaces()) {
+                ip_mreq if_mreq{};
+                inet_pton(AF_INET, kMulticastGroup, &if_mreq.imr_multiaddr);
+                if_mreq.imr_interface = ifc.addr;
+                ::setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&if_mreq), sizeof(if_mreq));
+            }
         }
 
         char buf[2048];
@@ -1148,7 +1276,8 @@ private:
                         if (kind == "QUERY") {
                             for (const auto& [_, ps] : published_) {
                                 if (svc.service_type.empty() || ps.service_type == svc.service_type) {
-                                    send_packet_locked("ANNOUNCE", ps);
+                                    // Reply both via direct unicast to the querying peer AND multicast/broadcast!
+                                    send_packet_locked("ANNOUNCE", ps, &from.sin_addr);
                                 }
                             }
                         } else if (browse_cb_ && (browse_type_.empty() || svc.service_type == browse_type_)) {

@@ -316,6 +316,7 @@ public:
 
 class Share {
 public:
+    using IncomingFilesCallback = std::function<void(const std::vector<std::string>& paths)>;
     struct Backend {
         std::function<Status(const std::string& text, const std::string& subject)> share_text;
         std::function<Status(const std::string& file_path, const std::string& mime_type)> share_file;
@@ -323,6 +324,12 @@ public:
     static void set_backend(Backend b);
     static Status share_text(const std::string& text, const std::string& subject = {});
     static Status share_file(const std::string& file_path, const std::string& mime_type = "*/*");
+
+    // Inbound OS Share Sheet / Drag-and-Drop / Open-With files
+    static uint64_t on_incoming_files(IncomingFilesCallback cb);
+    static void remove_incoming_files_listener(uint64_t token);
+    static void dispatch_incoming_files(const std::vector<std::string>& paths);
+    [[nodiscard]] static std::vector<std::string> take_initial_incoming_files();
 };
 
 class DeepLinks {

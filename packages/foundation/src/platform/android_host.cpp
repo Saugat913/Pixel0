@@ -1274,6 +1274,26 @@ void pz_native_on_dir_picked(JNIEnv* env, jclass, jstring jdir) {
     g_picker_cv.notify_all();
 }
 
+void pz_native_on_shared_files(JNIEnv* env, jclass, jobjectArray jpaths) {
+    std::vector<std::string> out;
+    if (jpaths) {
+        jsize n = env->GetArrayLength(jpaths);
+        out.reserve(static_cast<size_t>(std::max<jsize>(0, n)));
+        for (jsize i = 0; i < n; ++i) {
+            auto js = static_cast<jstring>(env->GetObjectArrayElement(jpaths, i));
+            if (js) {
+                const char* s = env->GetStringUTFChars(js, nullptr);
+                if (s && *s) out.emplace_back(s);
+                if (s) env->ReleaseStringUTFChars(js, s);
+                env->DeleteLocalRef(js);
+            }
+        }
+    }
+    if (!out.empty()) {
+        native::Share::dispatch_incoming_files(out);
+    }
+}
+
 bool launch_android_picker_activity(ANativeActivity* act, const char* method_name, bool allow_multiple) {
     if (!act || !act->vm || !act->clazz) return false;
     ScopedJniEnv jni(act->vm);
@@ -1873,9 +1893,10 @@ struct AndroidHost {
                         if (pick_cls) {
                             static const JNINativeMethod kPickMethods[] = {
                                 {"nativeOnFilesPicked", "([Ljava/lang/String;)V", reinterpret_cast<void*>(&pz_native_on_files_picked)},
-                                {"nativeOnDirPicked",   "(Ljava/lang/String;)V",  reinterpret_cast<void*>(&pz_native_on_dir_picked)}
+                                {"nativeOnDirPicked",   "(Ljava/lang/String;)V",  reinterpret_cast<void*>(&pz_native_on_dir_picked)},
+                                {"nativeOnSharedFiles", "([Ljava/lang/String;)V", reinterpret_cast<void*>(&pz_native_on_shared_files)}
                             };
-                            env->RegisterNatives(pick_cls, kPickMethods, 2);
+                            env->RegisterNatives(pick_cls, kPickMethods, 3);
                             if (env->ExceptionCheck()) env->ExceptionClear();
                             env->DeleteLocalRef(pick_cls);
                         }
