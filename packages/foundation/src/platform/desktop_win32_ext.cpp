@@ -1062,18 +1062,61 @@ static void init_win32_native_modules_once() {
         }
     });
 
-    // 5. FilePicker (Win32 GetOpenFileNameW / GetSaveFileNameW)
+    // 5. FilePicker (Win32 GetOpenFileNameW / GetSaveFileNameW with multi-select support)
     native::FilePicker::set_backend({
-        .pick_files = [](const std::vector<native::FileFilter>&, bool) -> Result<std::vector<std::string>> {
-            wchar_t buf[MAX_PATH * 4]{};
+        .pick_files = [](const std::vector<native::FileFilter>& filters, bool allow_multiple) -> Result<std::vector<std::string>> {
+            std::vector<wchar_t> buf(allow_multiple ? 65536u : (MAX_PATH * 4u), L'\0');
+            std::wstring wfilter;
+            if (filters.empty()) {
+                wfilter.append(L"All Files");
+                wfilter.push_back(L'\0');
+                wfilter.append(L"*.*");
+                wfilter.push_back(L'\0');
+            } else {
+                for (const auto& f : filters) {
+                    wfilter.append(utf8_to_wide(f.label.empty() ? "Files" : f.label));
+                    wfilter.push_back(L'\0');
+                    std::string pat;
+                    for (size_t i = 0; i < f.extensions.size(); ++i) {
+                        if (i > 0) pat += ";";
+                        pat += "*." + f.extensions[i];
+                    }
+                    if (pat.empty()) pat = "*.*";
+                    wfilter.append(utf8_to_wide(pat));
+                    wfilter.push_back(L'\0');
+                }
+                wfilter.append(L"All Files");
+                wfilter.push_back(L'\0');
+                wfilter.append(L"*.*");
+                wfilter.push_back(L'\0');
+            }
+            wfilter.push_back(L'\0');
+
             OPENFILENAMEW ofn{};
             ofn.lStructSize = sizeof(ofn);
-            ofn.lpstrFile = buf;
-            ofn.nMaxFile = static_cast<DWORD>(std::size(buf));
-            ofn.lpstrFilter = L"All Files\0*.*\0";
-            ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+            ofn.lpstrFile = buf.data();
+            ofn.nMaxFile = static_cast<DWORD>(buf.size());
+            ofn.lpstrFilter = wfilter.c_str();
+            ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+            if (allow_multiple) ofn.Flags |= OFN_ALLOWMULTISELECT;
             if (!GetOpenFileNameW(&ofn)) return Err<std::vector<std::string>>(Status::Cancelled("Cancelled"));
-            return std::vector<std::string>{wide_to_utf8(std::wstring(buf))};
+
+            std::vector<std::string> out;
+            const wchar_t* p = buf.data();
+            std::wstring first(p);
+            p += first.size() + 1;
+            if (!allow_multiple || *p == L'\0') {
+                if (!first.empty()) out.push_back(wide_to_utf8(first));
+            } else {
+                std::filesystem::path dir(first);
+                while (*p != L'\0') {
+                    std::wstring fname(p);
+                    out.push_back(wide_to_utf8((dir / fname).wstring()));
+                    p += fname.size() + 1;
+                }
+            }
+            if (out.empty()) return Err<std::vector<std::string>>(Status::Cancelled("Cancelled"));
+            return out;
         },
         .save_file = [](const std::string& suggested, const std::vector<native::FileFilter>&) -> Result<std::string> {
             wchar_t buf[MAX_PATH * 4]{};

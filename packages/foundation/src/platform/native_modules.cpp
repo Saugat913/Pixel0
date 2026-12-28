@@ -3,12 +3,31 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
+
+#if defined(_WIN32)
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#else
+#  include <arpa/inet.h>
+#  include <netinet/in.h>
+#  include <sys/socket.h>
+#  include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -259,6 +278,37 @@ std::string FileSystem::app_documents_dir() {
     auto p = fs::path(app_data_dir()) / "documents";
     fs::create_directories(p, ec);
     return p.generic_string();
+}
+std::string FileSystem::downloads_dir() {
+    std::error_code ec;
+#if defined(_WIN32)
+    if (const char* user_prof = std::getenv("USERPROFILE"); user_prof && *user_prof) {
+        auto p = fs::path(user_prof) / "Downloads";
+        fs::create_directories(p, ec);
+        return p.generic_string();
+    }
+#elif defined(__ANDROID__)
+    {
+        auto p = fs::path("/storage/emulated/0/Download");
+        if (fs::exists(p, ec) || fs::create_directories(p, ec)) {
+            return p.generic_string();
+        }
+    }
+#elif defined(__APPLE__) && (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+    return app_documents_dir();
+#elif defined(__APPLE__) || defined(__linux__)
+    if (const char* xdg_dl = std::getenv("XDG_DOWNLOAD_DIR"); xdg_dl && *xdg_dl) {
+        auto p = fs::path(xdg_dl);
+        fs::create_directories(p, ec);
+        return p.generic_string();
+    }
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        auto p = fs::path(home) / "Downloads";
+        fs::create_directories(p, ec);
+        return p.generic_string();
+    }
+#endif
+    return app_documents_dir();
 }
 std::string FileSystem::app_cache_dir() {
     std::string c = CacheManager::instance().cache_dir();
@@ -793,26 +843,355 @@ Status Bluetooth::write_characteristic(const std::string& address,
               : Status::Unsupported("Bluetooth GATT write not registered on this platform");
 }
 
+namespace {
+
+// Built-in zero-dependency cross-platform LAN mDNS/Multicast Discovery fallback
+// Works identically on Windows (Winsock2), macOS, Linux, Android, and iOS via
+// UDP multicast (224.0.0.251:53318) + subnet broadcast (255.255.255.255:53318).
+class BuiltinLanMdns {
+public:
+    static BuiltinLanMdns& instance() {
+        static BuiltinLanMdns inst{};
+        return inst;
+    }
+
+    static std::string detect_local_ipv4() {
+        ensure_wsa();
+#if defined(_WIN32)
+        SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s == INVALID_SOCKET) return "127.0.0.1";
+#else
+        int s = ::socket(AF_INET, SOCK_DGRAM, 0);
+        if (s < 0) return "127.0.0.1";
+#endif
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(53);
+        inet_pton(AF_INET, "8.8.8.8", &dst.sin_addr);
+        std::string ip = "127.0.0.1";
+        if (::connect(s, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) == 0) {
+            sockaddr_in local{};
+#if defined(_WIN32)
+            int len = sizeof(local);
+#else
+            socklen_t len = sizeof(local);
+#endif
+            if (::getsockname(s, reinterpret_cast<sockaddr*>(&local), &len) == 0) {
+                char buf[INET_ADDRSTRLEN]{};
+                if (inet_ntop(AF_INET, &local.sin_addr, buf, sizeof(buf))) {
+                    ip = buf;
+                }
+            }
+        }
+#if defined(_WIN32)
+        ::closesocket(s);
+#else
+        ::close(s);
+#endif
+        return ip;
+    }
+
+    Status publish(const MdnsService& svc) {
+        ensure_wsa();
+        std::lock_guard<std::mutex> lk(mu_);
+        MdnsService copy = svc;
+        if (copy.host.empty()) copy.host = detect_local_ipv4();
+        published_[copy.name] = copy;
+        start_threads_locked();
+        send_packet_locked("ANNOUNCE", copy);
+        return Status::Ok();
+    }
+
+    Status unpublish(const std::string& name) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = published_.find(name);
+        if (it != published_.end()) {
+            send_packet_locked("GOODBYE", it->second);
+            published_.erase(it);
+        }
+        return Status::Ok();
+    }
+
+    Status browse(const std::string& service_type, Mdns::ServiceCallback cb) {
+        ensure_wsa();
+        std::lock_guard<std::mutex> lk(mu_);
+        browse_type_ = service_type;
+        browse_cb_ = std::move(cb);
+        seen_.clear();
+        start_threads_locked();
+        // Send an immediate query so peers reply right away
+        send_query_locked(service_type);
+        return Status::Ok();
+    }
+
+    void stop_browse() {
+        std::lock_guard<std::mutex> lk(mu_);
+        browse_cb_ = nullptr;
+        browse_type_.clear();
+        seen_.clear();
+    }
+
+    ~BuiltinLanMdns() {
+        running_.store(false);
+        if (rx_thread_.joinable()) rx_thread_.join();
+        if (tx_thread_.joinable()) tx_thread_.join();
+    }
+
+private:
+    static constexpr uint16_t kMdnsPort = 53318;
+    static constexpr const char* kMulticastGroup = "224.0.0.251";
+
+    struct SeenPeer {
+        MdnsService svc;
+        std::chrono::steady_clock::time_point last_seen;
+    };
+
+    static void ensure_wsa() {
+#if defined(_WIN32)
+        static std::once_flag once;
+        std::call_once(once, []() {
+            WSADATA wd{};
+            (void)WSAStartup(MAKEWORD(2, 2), &wd);
+        });
+#endif
+    }
+
+    static std::string serialize_packet(const std::string& kind, const MdnsService& s) {
+        std::ostringstream os;
+        os << "PZMDNS1\n" << kind << "\n" << s.service_type << "\n" << s.name << "\n" << s.host << "\n" << s.port << "\n";
+        for (const auto& [k, v] : s.txt_records) {
+            os << k << "=" << v << "\n";
+        }
+        return os.str();
+    }
+
+    static bool parse_packet(const std::string& raw, std::string& kind, MdnsService& out) {
+        std::istringstream is(raw);
+        std::string magic, port_s;
+        if (!std::getline(is, magic) || magic != "PZMDNS1") return false;
+        if (!std::getline(is, kind)) return false;
+        if (!std::getline(is, out.service_type)) return false;
+        if (kind == "QUERY") return true;
+        if (!std::getline(is, out.name)) return false;
+        if (!std::getline(is, out.host)) return false;
+        if (!std::getline(is, port_s)) return false;
+        try { out.port = static_cast<uint16_t>(std::stoi(port_s)); } catch (...) { out.port = 0; }
+        std::string line;
+        while (std::getline(is, line)) {
+            auto eq = line.find('=');
+            if (eq != std::string::npos) {
+                out.txt_records[line.substr(0, eq)] = line.substr(eq + 1);
+            }
+        }
+        return !out.name.empty();
+    }
+
+    void send_raw_udp(const std::string& payload) {
+#if defined(_WIN32)
+        SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s == INVALID_SOCKET) return;
+#else
+        int s = ::socket(AF_INET, SOCK_DGRAM, 0);
+        if (s < 0) return;
+#endif
+        int one = 1;
+        ::setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&one), sizeof(one));
+        unsigned char ttl = 2;
+        ::setsockopt(s, IPPROTO_IP, IP_MULTICAST_TTL, reinterpret_cast<const char*>(&ttl), sizeof(ttl));
+
+        sockaddr_in mc{};
+        mc.sin_family = AF_INET;
+        mc.sin_port = htons(kMdnsPort);
+        inet_pton(AF_INET, kMulticastGroup, &mc.sin_addr);
+        ::sendto(s, payload.data(), static_cast<int>(payload.size()), 0,
+                 reinterpret_cast<sockaddr*>(&mc), sizeof(mc));
+
+        sockaddr_in bc{};
+        bc.sin_family = AF_INET;
+        bc.sin_port = htons(kMdnsPort);
+        bc.sin_addr.s_addr = INADDR_BROADCAST;
+        ::sendto(s, payload.data(), static_cast<int>(payload.size()), 0,
+                 reinterpret_cast<sockaddr*>(&bc), sizeof(bc));
+
+#if defined(_WIN32)
+        ::closesocket(s);
+#else
+        ::close(s);
+#endif
+    }
+
+    void send_packet_locked(const std::string& kind, const MdnsService& s) {
+        send_raw_udp(serialize_packet(kind, s));
+    }
+
+    void send_query_locked(const std::string& service_type) {
+        std::string q = "PZMDNS1\nQUERY\n" + service_type + "\n";
+        send_raw_udp(q);
+    }
+
+    void start_threads_locked() {
+        if (running_.exchange(true)) return;
+        rx_thread_ = std::thread([this]() { rx_loop(); });
+        tx_thread_ = std::thread([this]() { tx_loop(); });
+    }
+
+    void rx_loop() {
+#if defined(_WIN32)
+        SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s == INVALID_SOCKET) return;
+#else
+        int s = ::socket(AF_INET, SOCK_DGRAM, 0);
+        if (s < 0) return;
+#endif
+        int reuse = 1;
+        ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#if defined(SO_REUSEPORT) && !defined(_WIN32)
+        ::setsockopt(s, SOL_SOCKET, SO_REUSEPORT, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#endif
+#if defined(_WIN32)
+        DWORD tv = 500;
+        ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+        timeval tv{0, 500000};
+        ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+        sockaddr_in bind_addr{};
+        bind_addr.sin_family = AF_INET;
+        bind_addr.sin_port = htons(kMdnsPort);
+        bind_addr.sin_addr.s_addr = INADDR_ANY;
+        if (::bind(s, reinterpret_cast<sockaddr*>(&bind_addr), sizeof(bind_addr)) == 0) {
+            ip_mreq mreq{};
+            inet_pton(AF_INET, kMulticastGroup, &mreq.imr_multiaddr);
+            mreq.imr_interface.s_addr = INADDR_ANY;
+            ::setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq));
+        }
+
+        char buf[2048];
+        while (running_.load()) {
+            sockaddr_in from{};
+#if defined(_WIN32)
+            int flen = sizeof(from);
+#else
+            socklen_t flen = sizeof(from);
+#endif
+            int n = ::recvfrom(s, buf, sizeof(buf) - 1, 0, reinterpret_cast<sockaddr*>(&from), &flen);
+            if (n > 0) {
+                buf[n] = '\0';
+                std::string kind;
+                MdnsService svc{};
+                if (parse_packet(std::string(buf, static_cast<size_t>(n)), kind, svc)) {
+                    if (svc.host.empty() || svc.host == "127.0.0.1") {
+                        char ipb[INET_ADDRSTRLEN]{};
+                        if (inet_ntop(AF_INET, &from.sin_addr, ipb, sizeof(ipb))) svc.host = ipb;
+                    }
+                    Mdns::ServiceCallback cb;
+                    bool fire_added = false;
+                    bool should_fire = false;
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        if (kind == "QUERY") {
+                            for (const auto& [_, ps] : published_) {
+                                if (svc.service_type.empty() || ps.service_type == svc.service_type) {
+                                    send_packet_locked("ANNOUNCE", ps);
+                                }
+                            }
+                        } else if (browse_cb_ && (browse_type_.empty() || svc.service_type == browse_type_)) {
+                            // Ignore self-published exact matches
+                            if (published_.find(svc.name) == published_.end()) {
+                                cb = browse_cb_;
+                                if (kind == "GOODBYE") {
+                                    if (seen_.erase(svc.name) > 0) {
+                                        should_fire = true;
+                                        fire_added = false;
+                                    }
+                                } else {
+                                    seen_[svc.name] = SeenPeer{svc, std::chrono::steady_clock::now()};
+                                    should_fire = true;
+                                    fire_added = true;
+                                }
+                            }
+                        }
+                    }
+                    if (should_fire && cb) cb(svc, fire_added);
+                }
+            }
+
+            // Expire stale peers after 12 seconds of silence
+            std::vector<MdnsService> expired;
+            Mdns::ServiceCallback cb;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                cb = browse_cb_;
+                auto now = std::chrono::steady_clock::now();
+                for (auto it = seen_.begin(); it != seen_.end(); ) {
+                    if (std::chrono::duration_cast<std::chrono::seconds>(now - it->second.last_seen).count() >= 12) {
+                        expired.push_back(it->second.svc);
+                        it = seen_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            if (cb) {
+                for (const auto& ex : expired) cb(ex, false);
+            }
+        }
+#if defined(_WIN32)
+        ::closesocket(s);
+#else
+        ::close(s);
+#endif
+    }
+
+    void tx_loop() {
+        while (running_.load()) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                for (const auto& [_, svc] : published_) {
+                    send_packet_locked("ANNOUNCE", svc);
+                }
+            }
+            for (int i = 0; i < 20 && running_.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+    }
+
+    std::mutex mu_;
+    std::atomic<bool> running_{false};
+    std::unordered_map<std::string, MdnsService> published_;
+    std::string browse_type_;
+    Mdns::ServiceCallback browse_cb_;
+    std::unordered_map<std::string, SeenPeer> seen_;
+    std::thread rx_thread_;
+    std::thread tx_thread_;
+};
+
+} // namespace
+
 void Mdns::set_backend(Backend b) { std::lock_guard<std::mutex> lk(g_native_mu); g_mdns = std::move(b); }
 Status Mdns::browse(const std::string& service_type, ServiceCallback cb) {
     std::function<Status(const std::string&, ServiceCallback)> fn;
     { std::lock_guard<std::mutex> lk(g_native_mu); fn = g_mdns.browse; }
-    return fn ? fn(service_type, std::move(cb)) : Status::Unsupported("mDNS browse not registered on this platform");
+    return fn ? fn(service_type, std::move(cb)) : BuiltinLanMdns::instance().browse(service_type, std::move(cb));
 }
 void Mdns::stop_browse() {
     std::function<void()> fn;
     { std::lock_guard<std::mutex> lk(g_native_mu); fn = g_mdns.stop_browse; }
-    if (fn) fn();
+    if (fn) fn(); else BuiltinLanMdns::instance().stop_browse();
 }
 Status Mdns::publish(const MdnsService& service) {
     std::function<Status(const MdnsService&)> fn;
     { std::lock_guard<std::mutex> lk(g_native_mu); fn = g_mdns.publish; }
-    return fn ? fn(service) : Status::Unsupported("mDNS publish not registered on this platform");
+    return fn ? fn(service) : BuiltinLanMdns::instance().publish(service);
 }
 Status Mdns::unpublish(const std::string& name) {
     std::function<Status(const std::string&)> fn;
     { std::lock_guard<std::mutex> lk(g_native_mu); fn = g_mdns.unpublish; }
-    return fn ? fn(name) : Status::Unsupported("mDNS unpublish not registered on this platform");
+    return fn ? fn(name) : BuiltinLanMdns::instance().unpublish(name);
+}
+std::string Mdns::local_ipv4() {
+    return BuiltinLanMdns::detect_local_ipv4();
 }
 
 } // namespace pixelzero::native

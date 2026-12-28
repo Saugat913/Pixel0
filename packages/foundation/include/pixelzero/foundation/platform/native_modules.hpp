@@ -153,6 +153,7 @@ public:
     static std::string app_name();
     static std::string app_data_dir();
     static std::string app_documents_dir();
+    static std::string downloads_dir();
     static std::string app_cache_dir();
     static std::string temp_dir();
     static bool exists(const std::string& path);
@@ -541,6 +542,7 @@ public:
     static void stop_browse();
     static Status publish(const MdnsService& service);
     static Status unpublish(const std::string& name);
+    [[nodiscard]] static std::string local_ipv4();
 };
 
 } // namespace pixelzero::native

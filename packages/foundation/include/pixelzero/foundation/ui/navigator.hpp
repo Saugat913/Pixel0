@@ -223,8 +223,21 @@ public:
         n.on_first_root_back_ = std::move(on_first_root_back);
     }
 
+    // Optional back-gesture / OS back-key interceptor (e.g., to protect active transfers).
+    // Return true from the callback to consume the back event and prevent automatic pop.
+    static void set_back_intercept(std::function<bool()> interceptor) {
+        instance().back_intercept_ = std::move(interceptor);
+    }
+
+    static void clear_back_intercept() {
+        instance().back_intercept_ = nullptr;
+    }
+
     [[nodiscard]] static bool handle_system_back() {
         auto& n = instance();
+        if (n.back_intercept_ && n.back_intercept_()) {
+            return true;
+        }
         if (can_pop()) {
             pop();
             return true;
@@ -508,6 +521,7 @@ private:
     bool has_root_back_tap_ = false;
     std::chrono::steady_clock::time_point last_root_back_time_{};
     std::function<void()> on_first_root_back_{};
+    std::function<bool()> back_intercept_{};
     std::function<void()> rebuild_cb_{};
 };
 

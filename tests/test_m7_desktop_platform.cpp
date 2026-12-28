@@ -595,8 +595,12 @@ void test_essential_native_modules() {
     assert(WiFi::scan_networks().error().domain == ErrorDomain::Unsupported);
     assert(!Bluetooth::is_available() && Bluetooth::paired_devices().empty());
     assert(Bluetooth::start_scan([](const BluetoothDeviceInfo&) {}).domain == ErrorDomain::Unsupported);
-    assert(Mdns::browse("_pixel0._tcp.local.", [](const MdnsService&, bool) {}).domain == ErrorDomain::Unsupported);
-    assert(Mdns::publish(MdnsService{.name = "MusicNode", .service_type = "_pixel0._tcp.local.", .port = 8080}).domain == ErrorDomain::Unsupported);
+    assert(!FileSystem::downloads_dir().empty());
+    assert(!Mdns::local_ipv4().empty());
+    assert(Mdns::browse("_pixel0._tcp.local.", [](const MdnsService&, bool) {}).ok());
+    assert(Mdns::publish(MdnsService{.name = "MusicNode", .service_type = "_pixel0._tcp.local.", .port = 8080}).ok());
+    assert(Mdns::unpublish("MusicNode").ok());
+    Mdns::stop_browse();
 }
 
 // ---------------------------------------------------------------------------
