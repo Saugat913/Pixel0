@@ -865,6 +865,9 @@ void DesktopApplication::shutdown() {
     if (!initialized_) return;
     initialized_ = false;
 
+    // Notify app listeners (network engines, sockets, timers) to close cleanly BEFORE tearing down UI/GPU
+    native::AppLifecycle::dispatch(native::LifecycleEvent::Terminate);
+
     // Strict teardown order: tray -> renderer surface -> window -> platform runtime
     SystemTray::hide();
     if (renderer_) {
