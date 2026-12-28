@@ -5,8 +5,8 @@
 <h1 align="center">Pixel0</h1>
 
 <p align="center">
-  <strong>An experimental native C++23 cross-platform UI framework powered by Vulkan and Metal.</strong><br/>
-  Declarative Flutter-style widgets, spring physics, custom desktop chrome, and native OS modules compiled directly to native machine code for Android, iOS, Windows, macOS, and Linux.
+  <strong>An experimental native C/C++ cross-platform UI framework powered by Vulkan and Metal.</strong><br/>
+  Declarative UI, full-stack C/C++ architecture, and adaptive platform support from a single codebase, built for native performance and a minimal footprint across Android, iOS, Windows, macOS, and Linux.
 </p>
 
 <p align="center">
@@ -39,7 +39,7 @@ One shared C++23 application codebase compiles natively across all five targets:
 
 ## Why Pixel0?
 
-- **Zero VM or Bridge Overhead**: No garbage collector, no JS/Dart runtime, and no serialization bridge. State, layout, and GPU draw commands run directly in native C++23 with a minimal memory and binary footprint.
+- **Full-Stack C/C++ with Zero Runtime Overhead**: No garbage collector, no scripting VM, and no language-bridge serialization. Application logic, declarative UI, layout, and GPU draw commands compile directly to native machine code with a minimal memory and binary footprint.
 - **VSync-Locked Adaptive Pacing**: Uses `AChoreographer` on Android, `CADisplayLink` on iOS, and VSync + idle-frame dirty gating on desktop (0% GPU burn when static, smooth 60 to 120+ Hz animation ramp on interaction).
 - **Retained-Mode Layout & Smooth Input**:
   - O(N) keyed reconciliation and origin-only `shift_subtree()` scroll translation without full-list relayout.
