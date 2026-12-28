@@ -1925,9 +1925,15 @@ int on_input_event(int /*fd*/, int /*events*/, void* data) {
                         handled = 1;
                     }
                 }
-            } else if (action == AKEY_EVENT_ACTION_DOWN && SoftKeyboard::is_active()) {
+            } else if ((action == AKEY_EVENT_ACTION_DOWN || action == AKEY_EVENT_ACTION_MULTIPLE) && SoftKeyboard::is_active()) {
                 if (kc == AKEYCODE_DEL) {
-                    SoftKeyboard::backspace();
+                    int reps = (action == AKEY_EVENT_ACTION_MULTIPLE) ? std::max(1, AKeyEvent_getRepeatCount(ev)) : 1;
+                    for (int r = 0; r < reps; ++r) SoftKeyboard::backspace();
+                    host->widget_tree_dirty.store(true, std::memory_order_release);
+                    needs_render = true;
+                    handled = 1;
+                } else if (kc == AKEYCODE_FORWARD_DEL) {
+                    SoftKeyboard::delete_forward();
                     host->widget_tree_dirty.store(true, std::memory_order_release);
                     needs_render = true;
                     handled = 1;
@@ -1944,7 +1950,7 @@ int on_input_event(int /*fd*/, int /*events*/, void* data) {
                     host->widget_tree_dirty.store(true, std::memory_order_release);
                     needs_render = true;
                     handled = 1;
-                } else {
+                } else if (action == AKEY_EVENT_ACTION_DOWN) {
                     char ch = decode_android_keycode(kc, AKeyEvent_getMetaState(ev));
                     if (ch != 0) {
                         char s[2] = {ch, '\0'};

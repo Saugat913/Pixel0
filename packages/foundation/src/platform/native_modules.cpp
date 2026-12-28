@@ -479,6 +479,11 @@ Result<std::string> FilePicker::save_file(const std::string& name, const std::ve
     { std::lock_guard<std::mutex> lk(g_native_mu); fn = g_file_picker.save_file; }
     return fn ? fn(name, filters) : Err<std::string>(Status::Unsupported("SaveFile picker not registered"));
 }
+Result<std::string> FilePicker::pick_directory() {
+    std::function<Result<std::string>()> fn;
+    { std::lock_guard<std::mutex> lk(g_native_mu); fn = g_file_picker.pick_directory; }
+    return fn ? fn() : Err<std::string>(Status::Unsupported("Directory picker not registered"));
+}
 
 Result<std::vector<std::string>> MediaPicker::pick_images(bool allow_multiple) {
     return FilePicker::pick_files({FileFilter{"Images", {"png", "jpg", "jpeg", "webp", "gif"}}}, allow_multiple);

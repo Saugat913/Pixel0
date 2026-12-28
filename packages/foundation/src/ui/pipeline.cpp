@@ -1053,14 +1053,46 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
         Color txt_c = live_text.empty() ? Color::from_rgb(0x8E8E93) : (dark_ui ? Color::from_rgb(0xFFFFFF) : Color::from_rgb(0x1C1C1E));
         float text_adv = 0.0f;
         float line_h = 18.0f;
+        float ty = (w.kind == WidgetKind::TextField)
+            ? (draw_rect.y + (draw_rect.h - line_h) * 0.5f)
+            : (draw_rect.y + w.padding.top);
+
+        auto measure_prefix = [&](size_t byte_pos) -> float {
+            if (byte_pos == 0 || live_text.empty() || !default_font_.is_valid()) return 0.0f;
+            size_t clamped = std::min(byte_pos, live_text.size());
+            if (clamped == live_text.size()) return text_adv;
+            std::string prefix = w.secure ? std::string(clamped, '*') : live_text.substr(0, clamped);
+            auto psh = text_engine_.shape_and_rasterize_cached(default_font_, prefix, 15);
+            return psh.has_value() ? psh.value()->total_width : 0.0f;
+        };
+
         if (!shown.empty() && default_font_.is_valid()) {
             auto shaped = text_engine_.shape_and_rasterize_cached(default_font_, shown, 15);
             if (shaped.has_value()) {
                 text_adv = shaped.value()->total_width;
                 line_h = shaped.value()->line_height;
-                float ty = (w.kind == WidgetKind::TextField)
+                ty = (w.kind == WidgetKind::TextField)
                     ? (draw_rect.y + (draw_rect.h - line_h) * 0.5f)
                     : (draw_rect.y + w.padding.top);
+
+                // Draw native text selection highlight behind glyphs when a range is selected
+                if (is_focused && !live_text.empty() && SoftKeyboard::has_selection()) {
+                    float sx0 = text_left + measure_prefix(SoftKeyboard::selection_start());
+                    float sx1 = text_left + measure_prefix(SoftKeyboard::selection_end());
+                    float max_r = draw_rect.right() - w.padding.right;
+                    sx0 = std::min(sx0, max_r);
+                    sx1 = std::min(sx1, max_r);
+                    if (sx1 > sx0) {
+                        snap.commands.push_back(DrawCommand{
+                            .type = DrawCommandType::RoundedRect,
+                            .bounds = Rect{sx0, ty, sx1 - sx0, line_h},
+                            .radii = CornerRadii::all(4.0f),
+                            .fill_color = Color::from_rgb(0x1ED760).with_alpha(85),
+                            .opacity = w.opacity
+                        });
+                    }
+                }
+
                 snap.commands.push_back(DrawCommand{
                     .type = DrawCommandType::GlyphRun,
                     .bounds = Rect{text_left, ty,
@@ -1074,24 +1106,15 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
             }
         }
         if (is_focused) {
-            float caret_offset = 0.0f;
-            if (!live_text.empty()) {
-                size_t cpos = std::min(SoftKeyboard::cursor_pos(), live_text.size());
-                if (cpos == live_text.size()) {
-                    caret_offset = text_adv;
-                } else if (cpos > 0 && default_font_.is_valid()) {
-                    std::string prefix = w.secure ? std::string(cpos, '*') : live_text.substr(0, cpos);
-                    auto psh = text_engine_.shape_and_rasterize_cached(default_font_, prefix, 15);
-                    if (psh.has_value()) caret_offset = psh.value()->total_width;
-                }
-            }
+            float caret_offset = measure_prefix(SoftKeyboard::cursor_pos());
             float cx = std::min(draw_rect.right() - w.padding.right, text_left + caret_offset + 1.0f);
+            float ch = std::max(16.0f, line_h - 2.0f);
             float cy = (w.kind == WidgetKind::TextField)
-                ? (draw_rect.y + (draw_rect.h - 20.0f) * 0.5f)
-                : (draw_rect.y + w.padding.top);
+                ? (ty + (line_h - ch) * 0.5f)
+                : (draw_rect.y + w.padding.top + 1.0f);
             snap.commands.push_back(DrawCommand{
                 .type = DrawCommandType::RoundedRect,
-                .bounds = Rect{cx, cy, 2.0f, 20.0f},
+                .bounds = Rect{cx, cy, 2.0f, ch},
                 .radii = CornerRadii::all(1.0f),
                 .fill_color = Color::from_rgb(0x1ED760),
                 .opacity = w.opacity

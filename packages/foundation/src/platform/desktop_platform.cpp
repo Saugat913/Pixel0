@@ -355,27 +355,58 @@ void DesktopApplication::wire_window_events() {
     };
 
     ev.on_key = [this](const DesktopKeyEvent& ke) {
-        if (ke.action == 0) return; // press or repeat only
-        // GLFW key codes: Escape=256, Enter=257, Backspace=259, Right=262, Left=263
-        if (ke.key == 256) { // Escape -> unfocus keyboard or pop route
+        if (ke.action == 0) return; // press (1) or repeat (2)
+        const bool shift = (ke.mods & 1) != 0;
+        const bool ctrl  = (ke.mods & 2) != 0 || (ke.mods & 8) != 0; // Ctrl or macOS Cmd
+        // GLFW key codes: Escape=256, Enter=257, Backspace=259, Delete=261, Right=262, Left=263, Home=268, End=269
+        if (ke.key == 256) { // Escape -> unfocus keyboard or system back (respects Transfer Screen intercept!)
             if (SoftKeyboard::is_active()) {
                 SoftKeyboard::unfocus();
-            } else if (Navigator::can_pop()) {
-                Navigator::pop();
+            } else {
+                (void)Navigator::handle_system_back();
             }
             widget_tree_dirty_ = true;
         } else if (SoftKeyboard::is_active()) {
-            if (ke.key == 259) {
-                SoftKeyboard::backspace();
+            if (ctrl && ke.key == 65) { // Ctrl+A: Select All
+                SoftKeyboard::select_all();
                 widget_tree_dirty_ = true;
-            } else if (ke.key == 257 || ke.key == 335) {
+            } else if (ctrl && ke.key == 67) { // Ctrl+C: Copy selection
+                std::string sel = SoftKeyboard::selected_text();
+                if (!sel.empty()) (void)native::Clipboard::copy(sel);
+            } else if (ctrl && ke.key == 88) { // Ctrl+X: Cut selection
+                std::string sel = SoftKeyboard::selected_text();
+                if (!sel.empty()) {
+                    (void)native::Clipboard::copy(sel);
+                    SoftKeyboard::backspace();
+                    widget_tree_dirty_ = true;
+                }
+            } else if (ctrl && ke.key == 86) { // Ctrl+V: Paste
+                auto clip = native::Clipboard::paste();
+                if (clip.has_value() && !clip->empty()) {
+                    SoftKeyboard::commit_text(*clip);
+                    widget_tree_dirty_ = true;
+                }
+            } else if (ke.key == 259) { // Backspace (Ctrl+Backspace = delete word)
+                if (ctrl) SoftKeyboard::delete_word_backward();
+                else SoftKeyboard::backspace();
+                widget_tree_dirty_ = true;
+            } else if (ke.key == 261) { // Delete forward
+                SoftKeyboard::delete_forward();
+                widget_tree_dirty_ = true;
+            } else if (ke.key == 257 || ke.key == 335) { // Enter
                 SoftKeyboard::submit();
                 widget_tree_dirty_ = true;
-            } else if (ke.key == 263) {
-                SoftKeyboard::move_cursor_left();
+            } else if (ke.key == 263) { // Left
+                SoftKeyboard::move_cursor_left(shift);
                 widget_tree_dirty_ = true;
-            } else if (ke.key == 262) {
-                SoftKeyboard::move_cursor_right();
+            } else if (ke.key == 262) { // Right
+                SoftKeyboard::move_cursor_right(shift);
+                widget_tree_dirty_ = true;
+            } else if (ke.key == 268) { // Home
+                SoftKeyboard::move_cursor_home(shift);
+                widget_tree_dirty_ = true;
+            } else if (ke.key == 269) { // End
+                SoftKeyboard::move_cursor_end(shift);
                 widget_tree_dirty_ = true;
             }
         }

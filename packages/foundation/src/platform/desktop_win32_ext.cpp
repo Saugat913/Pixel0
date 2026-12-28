@@ -21,6 +21,7 @@
 #include <objbase.h>
 #include <propvarutil.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <wincodec.h>
 #include <windows.h>
 #include <winhttp.h>
@@ -1130,6 +1131,34 @@ static void init_win32_native_modules_once() {
             ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
             if (!GetSaveFileNameW(&ofn)) return Err<std::string>(Status::Cancelled("Cancelled"));
             return wide_to_utf8(std::wstring(buf));
+        },
+        .pick_directory = []() -> Result<std::string> {
+            (void)CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            IFileOpenDialog* dlg = nullptr;
+            HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dlg));
+            if (FAILED(hr) || !dlg) return Err<std::string>(Status::Internal("Folder dialog unavailable"));
+            DWORD opts = 0;
+            if (SUCCEEDED(dlg->GetOptions(&opts))) {
+                dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
+            }
+            hr = dlg->Show(nullptr);
+            if (FAILED(hr)) {
+                dlg->Release();
+                return Err<std::string>(Status::Cancelled("Cancelled"));
+            }
+            IShellItem* item = nullptr;
+            std::string chosen;
+            if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                    chosen = wide_to_utf8(std::wstring(path));
+                    CoTaskMemFree(path);
+                }
+                item->Release();
+            }
+            dlg->Release();
+            if (chosen.empty()) return Err<std::string>(Status::Cancelled("Cancelled"));
+            return chosen;
         }
     });
 }

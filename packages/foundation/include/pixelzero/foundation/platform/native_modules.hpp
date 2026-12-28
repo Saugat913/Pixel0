@@ -204,10 +204,12 @@ public:
     struct Backend {
         std::function<Result<std::vector<std::string>>(const std::vector<FileFilter>&, bool allow_multiple)> pick_files;
         std::function<Result<std::string>(const std::string& suggested_name, const std::vector<FileFilter>&)> save_file;
+        std::function<Result<std::string>()> pick_directory;
     };
     static void set_backend(Backend b);
     static Result<std::vector<std::string>> pick_files(const std::vector<FileFilter>& filters = {}, bool allow_multiple = false);
     static Result<std::string> save_file(const std::string& suggested_name, const std::vector<FileFilter>& filters = {});
+    static Result<std::string> pick_directory();
 };
 
 class MediaPicker {

@@ -159,6 +159,7 @@ public:
             }
             s.text = std::move(initial_text);
             s.cursor_pos = s.text.size();
+            s.selection_anchor = s.cursor_pos;
             s.active = true;
             show_fn_copy = s.show_fn;
         }
@@ -174,6 +175,7 @@ public:
             s.active = false;
             s.focused_key.clear();
             s.cursor_pos = 0;
+            s.selection_anchor = 0;
             s.on_changed = nullptr;
             s.on_submit = nullptr;
             hide_fn_copy = s.hide_fn;
@@ -203,8 +205,43 @@ public:
         return std::min(s.cursor_pos, s.text.size());
     }
 
-    // Move cursor from UI tap or arrow keys (UTF-8 byte offset) and sync native EditText selection!
-    static void set_cursor(size_t byte_pos, bool notify_platform = true) {
+    static size_t selection_start() noexcept {
+        std::lock_guard<std::mutex> lk(mu());
+        const auto& s = state();
+        return std::min(std::min(s.cursor_pos, s.selection_anchor), s.text.size());
+    }
+
+    static size_t selection_end() noexcept {
+        std::lock_guard<std::mutex> lk(mu());
+        const auto& s = state();
+        return std::min(std::max(s.cursor_pos, s.selection_anchor), s.text.size());
+    }
+
+    static bool has_selection() noexcept {
+        std::lock_guard<std::mutex> lk(mu());
+        const auto& s = state();
+        size_t a = std::min(s.cursor_pos, s.text.size());
+        size_t b = std::min(s.selection_anchor, s.text.size());
+        return s.active && a != b;
+    }
+
+    static std::string selected_text() {
+        std::lock_guard<std::mutex> lk(mu());
+        const auto& s = state();
+        size_t a = std::min(std::min(s.cursor_pos, s.selection_anchor), s.text.size());
+        size_t b = std::min(std::max(s.cursor_pos, s.selection_anchor), s.text.size());
+        return (b > a) ? s.text.substr(a, b - a) : std::string{};
+    }
+
+    static void select_all() {
+        std::lock_guard<std::mutex> lk(mu());
+        auto& s = state();
+        if (!s.active) return;
+        s.selection_anchor = 0;
+        s.cursor_pos = s.text.size();
+    }
+
+    static void set_cursor(size_t byte_pos, bool notify_platform = true, bool extend_selection = false) {
         std::function<void(size_t)> cfn;
         size_t u16_pos = 0;
         {
@@ -212,11 +249,11 @@ public:
             auto& s = state();
             if (!s.active) return;
             size_t clamped = std::min(byte_pos, s.text.size());
-            // Snap to UTF-8 codepoint boundary
             while (clamped < s.text.size() && (static_cast<unsigned char>(s.text[clamped]) & 0xC0) == 0x80) {
                 ++clamped;
             }
             s.cursor_pos = clamped;
+            if (!extend_selection) s.selection_anchor = clamped;
             if (notify_platform && s.cursor_fn) {
                 cfn = s.cursor_fn;
                 u16_pos = utf8_to_utf16_index(s.text, clamped);
@@ -225,30 +262,59 @@ public:
         if (cfn) cfn(u16_pos);
     }
 
-    static void move_cursor_left() {
+    static void move_cursor_left(bool extend_selection = false) {
         size_t target = 0;
         {
             std::lock_guard<std::mutex> lk(mu());
             auto& s = state();
-            if (!s.active || s.cursor_pos == 0) return;
-            size_t p = std::min(s.cursor_pos, s.text.size()) - 1;
-            while (p > 0 && (static_cast<unsigned char>(s.text[p]) & 0xC0) == 0x80) --p;
-            target = p;
+            if (!s.active) return;
+            size_t cur = std::min(s.cursor_pos, s.text.size());
+            size_t anc = std::min(s.selection_anchor, s.text.size());
+            if (!extend_selection && cur != anc) {
+                target = std::min(cur, anc);
+            } else if (cur == 0) {
+                return;
+            } else {
+                size_t p = cur - 1;
+                while (p > 0 && (static_cast<unsigned char>(s.text[p]) & 0xC0) == 0x80) --p;
+                target = p;
+            }
         }
-        set_cursor(target, true);
+        set_cursor(target, true, extend_selection);
     }
 
-    static void move_cursor_right() {
+    static void move_cursor_right(bool extend_selection = false) {
         size_t target = 0;
         {
             std::lock_guard<std::mutex> lk(mu());
             auto& s = state();
-            if (!s.active || s.cursor_pos >= s.text.size()) return;
-            size_t p = s.cursor_pos + 1;
-            while (p < s.text.size() && (static_cast<unsigned char>(s.text[p]) & 0xC0) == 0x80) ++p;
-            target = p;
+            if (!s.active) return;
+            size_t cur = std::min(s.cursor_pos, s.text.size());
+            size_t anc = std::min(s.selection_anchor, s.text.size());
+            if (!extend_selection && cur != anc) {
+                target = std::max(cur, anc);
+            } else if (cur >= s.text.size()) {
+                return;
+            } else {
+                size_t p = cur + 1;
+                while (p < s.text.size() && (static_cast<unsigned char>(s.text[p]) & 0xC0) == 0x80) ++p;
+                target = p;
+            }
         }
-        set_cursor(target, true);
+        set_cursor(target, true, extend_selection);
+    }
+
+    static void move_cursor_home(bool extend_selection = false) {
+        set_cursor(0, true, extend_selection);
+    }
+
+    static void move_cursor_end(bool extend_selection = false) {
+        size_t end_pos = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu());
+            end_pos = state().text.size();
+        }
+        set_cursor(end_pos, true, extend_selection);
     }
 
     // Atomic full-string + UTF-16 cursor sync from native Android EditText / iOS UITextField IME
@@ -267,6 +333,7 @@ public:
             } else {
                 s.cursor_pos = s.text.size();
             }
+            s.selection_anchor = s.cursor_pos;
             if (text_changed) {
                 txt = s.text;
                 cb = s.on_changed;
@@ -285,6 +352,7 @@ public:
         auto& s = state();
         if (!s.active || utf16_cursor < 0) return;
         s.cursor_pos = utf16_to_utf8_index(s.text, static_cast<size_t>(utf16_cursor));
+        s.selection_anchor = s.cursor_pos;
     }
 
     static void commit_text(std::string_view utf8) {
@@ -309,9 +377,11 @@ public:
                 }
             }
             if (filtered.empty()) return;
-            size_t pos = std::min(s.cursor_pos, s.text.size());
-            s.text.insert(pos, filtered);
-            s.cursor_pos = pos + filtered.size();
+            size_t sel_a = std::min(std::min(s.cursor_pos, s.selection_anchor), s.text.size());
+            size_t sel_b = std::min(std::max(s.cursor_pos, s.selection_anchor), s.text.size());
+            s.text.replace(sel_a, sel_b - sel_a, filtered);
+            s.cursor_pos = sel_a + filtered.size();
+            s.selection_anchor = s.cursor_pos;
             txt = s.text;
             u16_pos = utf8_to_utf16_index(s.text, s.cursor_pos);
             cb = s.on_changed;
@@ -330,14 +400,84 @@ public:
             std::lock_guard<std::mutex> lk(mu());
             auto& s = state();
             if (!s.active || s.text.empty()) return;
+            size_t sel_a = std::min(std::min(s.cursor_pos, s.selection_anchor), s.text.size());
+            size_t sel_b = std::min(std::max(s.cursor_pos, s.selection_anchor), s.text.size());
+            if (sel_b > sel_a) {
+                s.text.erase(sel_a, sel_b - sel_a);
+                s.cursor_pos = sel_a;
+                s.selection_anchor = sel_a;
+            } else {
+                if (sel_a == 0) return;
+                size_t start = sel_a - 1;
+                while (start > 0 && (static_cast<unsigned char>(s.text[start]) & 0xC0) == 0x80) {
+                    --start;
+                }
+                s.text.erase(start, sel_a - start);
+                s.cursor_pos = start;
+                s.selection_anchor = start;
+            }
+            txt = s.text;
+            u16_pos = utf8_to_utf16_index(s.text, s.cursor_pos);
+            cb = s.on_changed;
+            sync_fn = s.sync_text_fn;
+        }
+        if (sync_fn) sync_fn(txt, u16_pos);
+        if (cb) cb(txt);
+    }
+
+    static void delete_forward() {
+        TextCallback cb;
+        std::function<void(const std::string&, size_t)> sync_fn;
+        std::string txt;
+        size_t u16_pos = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu());
+            auto& s = state();
+            if (!s.active || s.text.empty()) return;
+            size_t sel_a = std::min(std::min(s.cursor_pos, s.selection_anchor), s.text.size());
+            size_t sel_b = std::min(std::max(s.cursor_pos, s.selection_anchor), s.text.size());
+            if (sel_b > sel_a) {
+                s.text.erase(sel_a, sel_b - sel_a);
+                s.cursor_pos = sel_a;
+                s.selection_anchor = sel_a;
+            } else {
+                if (sel_a >= s.text.size()) return;
+                size_t end = sel_a + 1;
+                while (end < s.text.size() && (static_cast<unsigned char>(s.text[end]) & 0xC0) == 0x80) {
+                    ++end;
+                }
+                s.text.erase(sel_a, end - sel_a);
+            }
+            txt = s.text;
+            u16_pos = utf8_to_utf16_index(s.text, s.cursor_pos);
+            cb = s.on_changed;
+            sync_fn = s.sync_text_fn;
+        }
+        if (sync_fn) sync_fn(txt, u16_pos);
+        if (cb) cb(txt);
+    }
+
+    static void delete_word_backward() {
+        if (has_selection()) {
+            backspace();
+            return;
+        }
+        TextCallback cb;
+        std::function<void(const std::string&, size_t)> sync_fn;
+        std::string txt;
+        size_t u16_pos = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu());
+            auto& s = state();
+            if (!s.active || s.text.empty()) return;
             size_t pos = std::min(s.cursor_pos, s.text.size());
             if (pos == 0) return;
-            size_t start = pos - 1;
-            while (start > 0 && (static_cast<unsigned char>(s.text[start]) & 0xC0) == 0x80) {
-                --start;
-            }
+            size_t start = pos;
+            while (start > 0 && s.text[start - 1] == ' ') --start;
+            while (start > 0 && s.text[start - 1] != ' ') --start;
             s.text.erase(start, pos - start);
             s.cursor_pos = start;
+            s.selection_anchor = start;
             txt = s.text;
             u16_pos = utf8_to_utf16_index(s.text, s.cursor_pos);
             cb = s.on_changed;
@@ -355,6 +495,7 @@ public:
             auto& s = state();
             s.text.clear();
             s.cursor_pos = 0;
+            s.selection_anchor = 0;
             sync_fn = s.sync_text_fn;
         }
         if (sync_fn) sync_fn("", 0);
@@ -384,6 +525,7 @@ private:
         std::string focused_key{};
         std::string text{};
         size_t cursor_pos = 0;
+        size_t selection_anchor = 0;
         TextCallback on_changed{};
         TextCallback on_submit{};
         std::function<void()> show_fn{};
