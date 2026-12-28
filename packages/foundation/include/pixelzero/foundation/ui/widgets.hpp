@@ -254,6 +254,7 @@ struct ScaffoldProps {
     std::optional<Widget> overlay{};
     std::optional<Color> background_color{};
     bool extend_body_behind_app_bar = false;
+    bool resize_to_avoid_bottom_inset = true;
 };
 
 struct AppBarProps {
@@ -798,6 +799,16 @@ inline Widget AppBar(AppBarProps p) {
 }
 
 inline Widget Scaffold(ScaffoldProps p) {
+    // Automatically lift body above the active software keyboard (iOS / Android IME)
+    if (p.resize_to_avoid_bottom_inset && p.body) {
+        const float kb_h = PlatformInsets::get().keyboard_height;
+        if (kb_h > 1.0f) {
+            p.body = Padding({
+                .padding = EdgeInsets{.bottom = kb_h},
+                .children = {std::move(*p.body)}
+            });
+        }
+    }
     // True iOS 26/27 Edge-to-Edge ZStack: floating bars & modal overlays sit optically OVER body content!
     if (!p.extend_body_behind_app_bar && !p.bottom_bar && !p.fab && !p.overlay) {
         std::vector<Widget> main_col;

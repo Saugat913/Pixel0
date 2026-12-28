@@ -1432,11 +1432,13 @@ static constexpr uint32_t kAtlasSize = 2048;
     CGRect localKb = [self.view convertRect:kb fromView:nil];
     float h = static_cast<float>(std::max(0.0, self.view.bounds.size.height - localKb.origin.y));
     PlatformInsets::set_keyboard_height(h);
+    Navigator::request_rebuild();
 }
 
 - (void)onKeyboardWillHide:(NSNotification*)note {
     (void)note;
     PlatformInsets::set_keyboard_height(0.0f);
+    Navigator::request_rebuild();
 }
 
 - (void)viewSafeAreaInsetsDidChange {
