@@ -1331,20 +1331,23 @@ static constexpr uint32_t kAtlasSize = 2048;
     _ui = std::make_unique<UiPipeline>(_app.app_theme());
     _lastFrameTime = std::chrono::steady_clock::now();
 
-    // Native iOS IME bridge: keep UITextField inside visible view bounds (alpha 0.02) so UIKit
-    // never rejects becomeFirstResponder on modern iOS!
-    _imeField = [[UITextField alloc] initWithFrame:CGRectMake(0, 0, 2, 2)];
-    _imeField.alpha = 0.02;
+    // Native iOS IME bridge: UITextField MUST have userInteractionEnabled = YES and be inside
+    // the visible window bounds for UIKit to allow becomeFirstResponder on iOS 16+.
+    // Inserting at index 0 places it behind _mtkView so it never intercepts touches!
+    _imeField = [[UITextField alloc] initWithFrame:CGRectMake(0, 0, 10, 10)];
+    _imeField.alpha = 0.05;
     _imeField.backgroundColor = [UIColor clearColor];
     _imeField.textColor = [UIColor clearColor];
     _imeField.tintColor = [UIColor clearColor];
-    _imeField.userInteractionEnabled = NO;
+    _imeField.userInteractionEnabled = YES;
+    _imeField.enabled = YES;
+    _imeField.hidden = NO;
     _imeField.autocorrectionType = UITextAutocorrectionTypeNo;
     _imeField.autocapitalizationType = UITextAutocapitalizationTypeSentences;
     _imeField.returnKeyType = UIReturnKeyDone;
     _imeField.delegate = self;
     [_imeField addTarget:self action:@selector(onImeTextChanged:) forControlEvents:UIControlEventEditingChanged];
-    [self.view addSubview:_imeField];
+    [self.view insertSubview:_imeField atIndex:0];
 
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onKeyboardFrameChanged:) name:UIKeyboardWillChangeFrameNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onKeyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];

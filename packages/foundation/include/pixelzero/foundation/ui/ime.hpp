@@ -155,13 +155,14 @@ public:
             s.on_changed = std::move(on_changed);
             s.on_submit = std::move(on_submit);
             if (same_field) {
-                return;
+                show_fn_copy = s.show_fn;
+            } else {
+                s.text = std::move(initial_text);
+                s.cursor_pos = s.text.size();
+                s.selection_anchor = s.cursor_pos;
+                s.active = true;
+                show_fn_copy = s.show_fn;
             }
-            s.text = std::move(initial_text);
-            s.cursor_pos = s.text.size();
-            s.selection_anchor = s.cursor_pos;
-            s.active = true;
-            show_fn_copy = s.show_fn;
         }
         if (show_fn_copy) show_fn_copy();
     }
