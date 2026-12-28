@@ -22,6 +22,7 @@
 #  endif
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
+#  include <shellapi.h>
 #else
 #  include <arpa/inet.h>
 #  include <netinet/in.h>
@@ -401,6 +402,47 @@ Result<std::vector<std::string>> FileSystem::list_dir(const std::string& path) {
         out.push_back(e.path().generic_string());
     }
     return out;
+}
+Status FileSystem::open_file(const std::string& path) {
+    if (path.empty()) return Status::InvalidArgument("Path is empty");
+#if defined(_WIN32)
+    int n = MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), nullptr, 0);
+    std::wstring wpath(static_cast<size_t>(std::max(0, n)), L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), wpath.data(), n);
+    auto r = reinterpret_cast<intptr_t>(ShellExecuteW(nullptr, L"open", wpath.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+    return (r > 32) ? Status::Ok() : Status::Internal("ShellExecuteW failed");
+#elif defined(__APPLE__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+    std::string cmd = "open \"" + path + "\" &";
+    return (std::system(cmd.c_str()) == 0) ? Status::Ok() : Status::Internal("open failed");
+#elif defined(__linux__) && !defined(__ANDROID__)
+    std::string cmd = "xdg-open \"" + path + "\" >/dev/null 2>&1 &";
+    return (std::system(cmd.c_str()) == 0) ? Status::Ok() : Status::Internal("xdg-open failed");
+#else
+    auto st = Share::share_file(path, "*/*");
+    return st.ok() ? st : UrlLauncher::open("file://" + path);
+#endif
+}
+Status FileSystem::reveal_in_explorer(const std::string& path) {
+    if (path.empty()) return Status::InvalidArgument("Path is empty");
+#if defined(_WIN32)
+    fs::path p(path);
+    std::wstring wp = p.make_preferred().wstring();
+    std::error_code ec;
+    std::wstring args = fs::is_directory(p, ec) ? (L"\"" + wp + L"\"") : (L"/select,\"" + wp + L"\"");
+    auto r = reinterpret_cast<intptr_t>(ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL));
+    return (r > 32) ? Status::Ok() : Status::Internal("explorer.exe failed");
+#elif defined(__APPLE__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+    std::string cmd = "open -R \"" + path + "\" &";
+    return (std::system(cmd.c_str()) == 0) ? Status::Ok() : Status::Internal("open -R failed");
+#elif defined(__linux__) && !defined(__ANDROID__)
+    fs::path p(path);
+    std::error_code ec;
+    std::string dir = fs::is_directory(p, ec) ? p.string() : p.parent_path().string();
+    std::string cmd = "xdg-open \"" + dir + "\" >/dev/null 2>&1 &";
+    return (std::system(cmd.c_str()) == 0) ? Status::Ok() : Status::Internal("xdg-open failed");
+#else
+    return open_file(path);
+#endif
 }
 
 void SecureStorage::set_backend(Backend b) { std::lock_guard<std::mutex> lk(g_native_mu); g_secure = std::move(b); }

@@ -78,7 +78,7 @@ target_link_libraries(pixelzero_foundation PUBLIC
   pixelzero::vendor::lucide
 )
 if(WIN32)
-  target_link_libraries(pixelzero_foundation PUBLIC ws2_32)
+  target_link_libraries(pixelzero_foundation PUBLIC ws2_32 shell32)
 endif()
 
 add_library(pixelzero::foundation ALIAS pixelzero_foundation)

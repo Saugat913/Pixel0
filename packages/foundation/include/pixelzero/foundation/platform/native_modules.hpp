@@ -164,6 +164,8 @@ public:
     static Result<std::vector<uint8_t>> read_bytes(const std::string& path);
     static Status write_bytes(const std::string& path, const std::vector<uint8_t>& data);
     static Result<std::vector<std::string>> list_dir(const std::string& path);
+    static Status open_file(const std::string& path);
+    static Status reveal_in_explorer(const std::string& path);
 };
 
 class SecureStorage {
