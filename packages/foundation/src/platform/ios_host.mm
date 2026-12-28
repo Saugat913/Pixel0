@@ -20,6 +20,7 @@
 #include "pixelzero/foundation/assets/cache_manager.hpp"
 #include "pixelzero/foundation/audio/audio_player.hpp"
 #include "pixelzero/foundation/debug/profiler.hpp"
+#include "pixelzero/foundation/platform/native_modules.hpp"
 #include "pixelzero/foundation/render/glass.hpp"
 #include "pixelzero/foundation/ui/ime.hpp"
 #include "pixelzero/foundation/ui/navigator.hpp"
@@ -638,6 +639,53 @@ static constexpr uint32_t kAtlasSize = 2048;
 @interface PixelZeroMetalViewController : UIViewController <MTKViewDelegate, AVAudioPlayerDelegate, UITextFieldDelegate, UIDocumentPickerDelegate>
 @end
 
+@interface PixelZeroIosFilePickerDelegate : NSObject <UIDocumentPickerDelegate>
+@property (nonatomic, assign) BOOL done;
+@property (nonatomic, assign) BOOL pickDir;
+@property (nonatomic, strong) NSMutableArray<NSString*>* pickedPaths;
+@end
+
+@implementation PixelZeroIosFilePickerDelegate
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _done = NO;
+        _pickDir = NO;
+        _pickedPaths = [NSMutableArray array];
+    }
+    return self;
+}
+- (void)documentPicker:(UIDocumentPickerViewController*)controller didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls {
+    (void)controller;
+    NSFileManager* fm = [NSFileManager defaultManager];
+    NSString* pickDirRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:@"pixelzero_picked"];
+    [fm createDirectoryAtPath:pickDirRoot withIntermediateDirectories:YES attributes:nil error:nil];
+    for (NSURL* u in urls) {
+        if (!u) continue;
+        BOOL scoped = [u startAccessingSecurityScopedResource];
+        if (_pickDir) {
+            if (u.path) [_pickedPaths addObject:u.path];
+        } else if (u.path) {
+            NSString* baseName = u.lastPathComponent ?: @"file.bin";
+            NSString* dst = [pickDirRoot stringByAppendingPathComponent:baseName];
+            [fm removeItemAtPath:dst error:nil];
+            NSError* err = nil;
+            if ([fm copyItemAtURL:u toURL:[NSURL fileURLWithPath:dst] error:&err]) {
+                [_pickedPaths addObject:dst];
+            } else {
+                [_pickedPaths addObject:u.path];
+            }
+        }
+        if (scoped) [u stopAccessingSecurityScopedResource];
+    }
+    _done = YES;
+}
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController*)controller {
+    (void)controller;
+    _done = YES;
+}
+@end
+
 @implementation PixelZeroMetalViewController {
     MTKView* _mtkView;
     id<MTLDevice> _device;
@@ -802,6 +850,97 @@ static constexpr uint32_t kAtlasSize = 2048;
                 [self presentViewController:picker animated:YES completion:nil];
             });
         });
+
+    native::Clipboard::set_backend({
+        .set_text = [](const std::string& text) -> Status {
+            @autoreleasepool {
+                [UIPasteboard generalPasteboard].string = std_to_ns(text);
+            }
+            return Status::Ok();
+        },
+        .get_text = []() -> Result<std::string> {
+            @autoreleasepool {
+                NSString* s = [UIPasteboard generalPasteboard].string;
+                return s ? ns_to_std(s) : std::string{};
+            }
+        }
+    });
+
+    native::DeviceInfo::set_provider([]() -> native::DeviceInfoData {
+        native::DeviceInfoData info{};
+        info.platform = TargetPlatform::IOS;
+        info.os_name = "iOS";
+        info.cpu_arch = "arm64";
+        info.is_physical_device = true;
+        @autoreleasepool {
+            UIDevice* d = [UIDevice currentDevice];
+            info.device_model = ns_to_std(d.name ?: d.model);
+            info.os_version = ns_to_std(d.systemVersion);
+        }
+        return info;
+    });
+
+    __weak PixelZeroMetalViewController* weakSelf = self;
+    native::FilePicker::set_backend({
+        .pick_files = [weakSelf](const std::vector<native::FileFilter>&, bool allow_multiple) -> Result<std::vector<std::string>> {
+            __block PixelZeroIosFilePickerDelegate* del = [[PixelZeroIosFilePickerDelegate alloc] init];
+            del.pickDir = NO;
+            void (^presentPicker)(void) = ^{
+                PixelZeroMetalViewController* strongSelf = weakSelf;
+                if (!strongSelf) { del.done = YES; return; }
+                NSArray<UTType*>* types = @[UTTypeItem];
+                UIDocumentPickerViewController* picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
+                picker.delegate = del;
+                picker.allowsMultipleSelection = allow_multiple ? YES : NO;
+                picker.modalPresentationStyle = UIModalPresentationFormSheet;
+                [strongSelf presentViewController:picker animated:YES completion:nil];
+            };
+            if ([NSThread isMainThread]) {
+                presentPicker();
+                while (!del.done) {
+                    [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+                }
+            } else {
+                dispatch_async(dispatch_get_main_queue(), presentPicker);
+                while (!del.done) {
+                    [NSThread sleepForTimeInterval:0.05];
+                }
+            }
+            std::vector<std::string> out;
+            for (NSString* p in del.pickedPaths) {
+                out.push_back(ns_to_std(p));
+            }
+            return out;
+        },
+        .pick_directory = [weakSelf]() -> Result<std::string> {
+            __block PixelZeroIosFilePickerDelegate* del = [[PixelZeroIosFilePickerDelegate alloc] init];
+            del.pickDir = YES;
+            void (^presentPicker)(void) = ^{
+                PixelZeroMetalViewController* strongSelf = weakSelf;
+                if (!strongSelf) { del.done = YES; return; }
+                UIDocumentPickerViewController* picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeFolder] asCopy:NO];
+                picker.delegate = del;
+                picker.allowsMultipleSelection = NO;
+                picker.modalPresentationStyle = UIModalPresentationFormSheet;
+                [strongSelf presentViewController:picker animated:YES completion:nil];
+            };
+            if ([NSThread isMainThread]) {
+                presentPicker();
+                while (!del.done) {
+                    [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+                }
+            } else {
+                dispatch_async(dispatch_get_main_queue(), presentPicker);
+                while (!del.done) {
+                    [NSThread sleepForTimeInterval:0.05];
+                }
+            }
+            if (del.pickedPaths.count > 0) {
+                return ns_to_std(del.pickedPaths.firstObject);
+            }
+            return std::string{};
+        },
+    });
 
     [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:nil];
     [[AVAudioSession sharedInstance] setActive:YES error:nil];

@@ -13,6 +13,10 @@
 #include <thread>
 #include <unordered_map>
 
+#if defined(__APPLE__)
+#  include <TargetConditionals.h>
+#endif
+
 #if defined(_WIN32)
 #  ifndef NOMINMAX
 #    define NOMINMAX
@@ -296,6 +300,11 @@ std::string FileSystem::downloads_dir() {
         }
     }
 #elif defined(__APPLE__) && (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        auto p = fs::path(home) / "Documents";
+        fs::create_directories(p, ec);
+        return p.generic_string();
+    }
     return app_documents_dir();
 #elif defined(__APPLE__) || defined(__linux__)
     if (const char* xdg_dl = std::getenv("XDG_DOWNLOAD_DIR"); xdg_dl && *xdg_dl) {

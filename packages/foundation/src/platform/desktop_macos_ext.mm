@@ -146,6 +146,68 @@ static void init_macos_native_bridges_once() {
         }
     });
 
+    native::FilePicker::set_backend({
+        .pick_files = [](const std::vector<native::FileFilter>&, bool allow_multiple) -> Result<std::vector<std::string>> {
+            __block std::vector<std::string> out;
+            void (^runPanel)(void) = ^{
+                @autoreleasepool {
+                    NSOpenPanel* panel = [NSOpenPanel openPanel];
+                    panel.canChooseFiles = YES;
+                    panel.canChooseDirectories = NO;
+                    panel.allowsMultipleSelection = allow_multiple ? YES : NO;
+                    panel.resolvesAliases = YES;
+                    if ([panel runModal] == NSModalResponseOK) {
+                        for (NSURL* u in panel.URLs) {
+                            if (u.path) out.emplace_back([u.path UTF8String]);
+                        }
+                    }
+                }
+            };
+            if ([NSThread isMainThread]) {
+                runPanel();
+            } else {
+                dispatch_sync(dispatch_get_main_queue(), runPanel);
+            }
+            return out;
+        },
+        .pick_directory = []() -> Result<std::string> {
+            __block std::string chosen;
+            void (^runPanel)(void) = ^{
+                @autoreleasepool {
+                    NSOpenPanel* panel = [NSOpenPanel openPanel];
+                    panel.canChooseFiles = NO;
+                    panel.canChooseDirectories = YES;
+                    panel.canCreateDirectories = YES;
+                    panel.allowsMultipleSelection = NO;
+                    if ([panel runModal] == NSModalResponseOK && panel.URL && panel.URL.path) {
+                        chosen = std::string([panel.URL.path UTF8String]);
+                    }
+                }
+            };
+            if ([NSThread isMainThread]) {
+                runPanel();
+            } else {
+                dispatch_sync(dispatch_get_main_queue(), runPanel);
+            }
+            return chosen;
+        },
+    });
+
+    native::DeviceInfo::set_provider([]() -> native::DeviceInfoData {
+        native::DeviceInfoData info{};
+        info.platform = TargetPlatform::MacOS;
+        info.os_name = "macOS";
+        info.cpu_arch = "arm64";
+        info.is_physical_device = true;
+        @autoreleasepool {
+            NSProcessInfo* pi = [NSProcessInfo processInfo];
+            info.os_version = pi.operatingSystemVersionString
+                ? std::string([pi.operatingSystemVersionString UTF8String]) : "macOS";
+            info.device_model = pi.hostName ? std::string([pi.hostName UTF8String]) : "Mac";
+        }
+        return info;
+    });
+
     CacheManager::instance().set_image_decoder(macos_decode_image_rgba);
     std::string cdir = CacheManager::instance().cache_dir();
     if (cdir.empty()) cdir = native::FileSystem::app_cache_dir();
