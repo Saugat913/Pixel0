@@ -266,6 +266,8 @@ public:
     [[nodiscard]] static std::vector<TrayMenuItem> items();
     static bool trigger_menu_item(const std::string& id);
     static void trigger_activate();
+    static void set_minimize_to_tray_on_close(bool enabled);
+    [[nodiscard]] static std::optional<bool> minimize_to_tray_on_close_override();
 };
 
 // Dedicated desktop application lifecycle manager.

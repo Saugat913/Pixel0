@@ -58,6 +58,26 @@
 }
 @end
 
+@interface PixelZeroMacTrayTarget : NSObject
+@property (nonatomic, copy) void (^activateHandler)(void);
+- (void)onMenuItemClicked:(NSMenuItem*)sender;
+@end
+
+static std::vector<pixelzero::TrayMenuItem> g_mac_tray_items;
+static NSStatusItem* g_mac_status_item = nil;
+static PixelZeroMacTrayTarget* g_mac_tray_target = nil;
+static std::string g_mac_tray_tooltip = "PixelZero";
+
+@implementation PixelZeroMacTrayTarget
+- (void)onMenuItemClicked:(NSMenuItem*)sender {
+    NSInteger idx = sender.tag;
+    if (idx >= 0 && static_cast<size_t>(idx) < g_mac_tray_items.size()) {
+        auto cb = g_mac_tray_items[static_cast<size_t>(idx)].on_click;
+        if (cb) cb();
+    }
+}
+@end
+
 static PixelZeroMacOpenDocsHandler* g_mac_open_docs_handler = nil;
 
 namespace pixelzero::platform {
@@ -250,6 +270,106 @@ static void init_macos_native_bridges_once() {
             info.device_model = pi.hostName ? std::string([pi.hostName UTF8String]) : "Mac";
         }
         return info;
+    });
+
+    // Native macOS Top Menu Bar Tray (NSStatusItem)
+    SystemTray::set_backend({
+        .configure = [](const std::string& tooltip, const std::vector<TrayMenuItem>& items, std::function<void()> on_activate) -> Status {
+            g_mac_tray_tooltip = tooltip;
+            g_mac_tray_items = items;
+            void (^setup)(void) = ^{
+                if (!g_mac_tray_target) g_mac_tray_target = [[PixelZeroMacTrayTarget alloc] init];
+                g_mac_tray_target.activateHandler = ^{
+                    if (on_activate) on_activate();
+                    [NSApp activateIgnoringOtherApps:YES];
+                };
+                if (g_mac_status_item) {
+                    NSMenu* menu = [[NSMenu alloc] init];
+                    for (size_t i = 0; i < g_mac_tray_items.size(); ++i) {
+                        const auto& it = g_mac_tray_items[i];
+                        if (it.is_separator) {
+                            [menu addItem:[NSMenuItem separatorItem]];
+                        } else {
+                            NSString* title = [NSString stringWithUTF8String:it.label.c_str()] ?: @"";
+                            NSMenuItem* mi = [[NSMenuItem alloc] initWithTitle:title
+                                                                        action:@selector(onMenuItemClicked:)
+                                                                 keyEquivalent:@""];
+                            mi.target = g_mac_tray_target;
+                            mi.tag = static_cast<NSInteger>(i);
+                            mi.enabled = it.enabled ? YES : NO;
+                            [menu addItem:mi];
+                        }
+                    }
+                    g_mac_status_item.menu = menu;
+                    if (g_mac_status_item.button) {
+                        g_mac_status_item.button.toolTip = [NSString stringWithUTF8String:g_mac_tray_tooltip.c_str()];
+                    }
+                }
+            };
+            if ([NSThread isMainThread]) setup();
+            else dispatch_sync(dispatch_get_main_queue(), setup);
+            return Status::Ok();
+        },
+        .show = []() -> Status {
+            void (^doShow)(void) = ^{
+                @autoreleasepool {
+                    if (!g_mac_tray_target) g_mac_tray_target = [[PixelZeroMacTrayTarget alloc] init];
+                    if (!g_mac_status_item) {
+                        g_mac_status_item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+                        if (g_mac_status_item.button) {
+                            NSImage* iconImg = nil;
+                            NSString* resLogo = [[NSBundle mainBundle] pathForResource:@"logo" ofType:@"png"];
+                            if (resLogo) {
+                                iconImg = [[NSImage alloc] initWithContentsOfFile:resLogo];
+                            }
+                            if (!iconImg) {
+                                iconImg = [NSImage imageWithSystemSymbolName:@"infinity" accessibilityDescription:@"Infinity"];
+                            }
+                            if (iconImg) {
+                                iconImg.size = NSMakeSize(18, 18);
+                                g_mac_status_item.button.image = iconImg;
+                            } else {
+                                g_mac_status_item.button.title = @"∞";
+                            }
+                            g_mac_status_item.button.toolTip = [NSString stringWithUTF8String:g_mac_tray_tooltip.c_str()];
+                        }
+                    }
+                    NSMenu* menu = [[NSMenu alloc] init];
+                    for (size_t i = 0; i < g_mac_tray_items.size(); ++i) {
+                        const auto& it = g_mac_tray_items[i];
+                        if (it.is_separator) {
+                            [menu addItem:[NSMenuItem separatorItem]];
+                        } else {
+                            NSString* title = [NSString stringWithUTF8String:it.label.c_str()] ?: @"";
+                            NSMenuItem* mi = [[NSMenuItem alloc] initWithTitle:title
+                                                                        action:@selector(onMenuItemClicked:)
+                                                                 keyEquivalent:@""];
+                            mi.target = g_mac_tray_target;
+                            mi.tag = static_cast<NSInteger>(i);
+                            mi.enabled = it.enabled ? YES : NO;
+                            [menu addItem:mi];
+                        }
+                    }
+                    g_mac_status_item.menu = menu;
+                }
+            };
+            if ([NSThread isMainThread]) doShow();
+            else dispatch_async(dispatch_get_main_queue(), doShow);
+            return Status::Ok();
+        },
+        .hide = []() {
+            void (^doHide)(void) = ^{
+                if (g_mac_status_item) {
+                    [[NSStatusBar systemStatusBar] removeStatusItem:g_mac_status_item];
+                    g_mac_status_item = nil;
+                }
+            };
+            if ([NSThread isMainThread]) doHide();
+            else dispatch_async(dispatch_get_main_queue(), doHide);
+        },
+        .is_visible = []() -> bool {
+            return g_mac_status_item != nil;
+        }
     });
 
     CacheManager::instance().set_image_decoder(macos_decode_image_rgba);

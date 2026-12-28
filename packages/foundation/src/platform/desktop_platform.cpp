@@ -34,6 +34,7 @@ SystemTray::Backend g_tray_backend{};
 std::vector<TrayMenuItem> g_tray_items{};
 std::function<void()> g_tray_activate{};
 bool g_tray_visible_fallback = false;
+std::optional<bool> g_tray_min_on_close_override{};
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -66,6 +67,16 @@ Status SystemTray::show() {
         g_tray_visible_fallback = true;
     }
     return fn ? fn() : Status::Ok();
+}
+
+void SystemTray::set_minimize_to_tray_on_close(bool enabled) {
+    std::lock_guard<std::mutex> lk(g_tray_mu);
+    g_tray_min_on_close_override = enabled;
+}
+
+std::optional<bool> SystemTray::minimize_to_tray_on_close_override() {
+    std::lock_guard<std::mutex> lk(g_tray_mu);
+    return g_tray_min_on_close_override;
 }
 
 void SystemTray::hide() {
@@ -457,7 +468,8 @@ void DesktopApplication::handle_close_action() {
         return;
     }
     const auto opts = app_ ? app_->app_window_options() : DesktopWindowOptions{};
-    if (opts.minimize_to_tray_on_close) {
+    const bool min_to_tray = SystemTray::minimize_to_tray_on_close_override().value_or(opts.minimize_to_tray_on_close);
+    if (min_to_tray) {
         window_->cancel_close();
         (void)window_->hide();
         (void)SystemTray::show();
