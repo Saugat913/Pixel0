@@ -148,6 +148,12 @@ function(pixelzero_add_app target_name)
       RUNTIME_OUTPUT_DIRECTORY "${_PZ_OUT_DIR}"
     )
 
+    # Statically link C++ runtime on Windows (MinGW/Clang64) so executables are 100% standalone
+    # and launch cleanly from Start Menu / MSIX Share Target without needing libc++.dll in PATH.
+    if(WIN32 AND MINGW)
+      target_link_options(${target_name} PRIVATE -static-libstdc++ -static-libgcc)
+    endif()
+
     # Hide console terminal window in Windows Release builds (GUI subsystem)
     if(WIN32 AND _PZ_MODE STREQUAL "release")
       target_link_options(${target_name} PRIVATE -mwindows)
