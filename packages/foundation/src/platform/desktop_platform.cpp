@@ -901,15 +901,23 @@ std::unique_ptr<DesktopRendererSurface> create_default_desktop_renderer(DesktopP
 #endif
 }
 
+#if defined(_WIN32)
+extern std::vector<std::string> collect_winrt_share_target_files();
+#endif
+
 int run_desktop_app(int argc, char** argv) {
     auto entry = registered_app_entry();
     if (!entry) return 0;
 
-    // Collect any file paths passed via OS "Open With" / "Send To" / CLI arguments
+    // Collect any file paths passed via OS "Open With" / "Send To" / Windows Share Sheet / CLI arguments
     {
         std::vector<std::string> incoming_files;
         std::error_code ec;
 #if defined(_WIN32)
+        // Check Windows 11 Share Sheet activation first
+        for (auto& sf : collect_winrt_share_target_files()) {
+            if (!sf.empty()) incoming_files.push_back(std::move(sf));
+        }
         int wargc = 0;
         LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
         if (wargv) {

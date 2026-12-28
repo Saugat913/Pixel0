@@ -1238,6 +1238,198 @@ WindowServerKind detect_native_window_server() {
     return WindowServerKind::Win32;
 }
 
+// ===========================================================================
+// Windows 11 Native Share Sheet (WinRT windows.shareTarget) reader
+// Dynamically loads combase.dll so unpackaged launches have zero extra deps.
+// ===========================================================================
+namespace {
+struct PzHString__ { int unused; };
+using PzHSTRING = PzHString__*;
+
+struct PzIInspectable : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetIids(ULONG*, IID**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetRuntimeClassName(PzHSTRING*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetTrustLevel(int*) = 0;
+};
+
+struct PzIAppInstanceStatics : public PzIInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_RecommendedInstance(IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetActivatedEventArgs(IUnknown**) = 0;
+};
+
+struct PzIShareOperation : public PzIInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_Data(IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_QuickLinkId(PzHSTRING*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE RemoveThisQuickLink() = 0;
+    virtual HRESULT STDMETHODCALLTYPE ReportStarted() = 0;
+    virtual HRESULT STDMETHODCALLTYPE ReportDataRetrieved() = 0;
+    virtual HRESULT STDMETHODCALLTYPE ReportSubmittedBackgroundTask() = 0;
+    virtual HRESULT STDMETHODCALLTYPE ReportCompletedWithQuickLink(IUnknown*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ReportCompleted() = 0;
+    virtual HRESULT STDMETHODCALLTYPE ReportError(PzHSTRING) = 0;
+};
+
+struct PzIShareTargetActivatedEventArgs : public PzIInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_ShareOperation(PzIShareOperation**) = 0;
+};
+
+struct PzIDataPackageView : public PzIInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_Properties(IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_RequestedOperation(int*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ReportOperationCompleted(int) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_AvailableFormats(IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Contains(PzHSTRING, unsigned char*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDataAsync(PzHSTRING, IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetTextAsync(IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetCustomTextAsync(PzHSTRING, IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetUriAsync(IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetHtmlFormatAsync(IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetResourceMapAsync(IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetRtfAsync(IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetBitmapAsync(IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetStorageItemsAsync(IUnknown**) = 0;
+};
+
+struct PzIAsyncInfo : public PzIInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_Id(unsigned int*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Status(int*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_ErrorCode(HRESULT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Cancel() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Close() = 0;
+};
+
+struct PzIAsyncOp : public PzIInspectable {
+    virtual HRESULT STDMETHODCALLTYPE put_Completed(IUnknown*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Completed(IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetResults(IUnknown**) = 0;
+};
+
+struct PzIVectorView : public PzIInspectable {
+    virtual HRESULT STDMETHODCALLTYPE GetAt(unsigned int, IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Size(unsigned int*) = 0;
+};
+
+struct PzIStorageItem : public PzIInspectable {
+    virtual HRESULT STDMETHODCALLTYPE RenameAsync1(PzHSTRING, IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE RenameAsync2(PzHSTRING, int, IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE DeleteAsync1(IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE DeleteAsync2(int, IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetBasicPropertiesAsync(IUnknown**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Name(PzHSTRING*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Path(PzHSTRING*) = 0;
+};
+} // namespace
+
+std::vector<std::string> collect_winrt_share_target_files() {
+    std::vector<std::string> out;
+    HMODULE combase = LoadLibraryW(L"combase.dll");
+    if (!combase) return out;
+
+    using FnRoInit = HRESULT(WINAPI*)(int);
+    using FnRoGetFactory = HRESULT(WINAPI*)(PzHSTRING, REFIID, void**);
+    using FnWinCreateStr = HRESULT(WINAPI*)(LPCWSTR, UINT32, PzHSTRING*);
+    using FnWinDelStr = HRESULT(WINAPI*)(PzHSTRING);
+    using FnWinGetRaw = PCWSTR(WINAPI*)(PzHSTRING, UINT32*);
+
+    auto pRoInit = reinterpret_cast<FnRoInit>(GetProcAddress(combase, "RoInitialize"));
+    auto pRoGetFactory = reinterpret_cast<FnRoGetFactory>(GetProcAddress(combase, "RoGetActivationFactory"));
+    auto pCreateStr = reinterpret_cast<FnWinCreateStr>(GetProcAddress(combase, "WindowsCreateString"));
+    auto pDelStr = reinterpret_cast<FnWinDelStr>(GetProcAddress(combase, "WindowsDeleteString"));
+    auto pGetRaw = reinterpret_cast<FnWinGetRaw>(GetProcAddress(combase, "WindowsGetStringRawBuffer"));
+    if (!pRoInit || !pRoGetFactory || !pCreateStr || !pDelStr || !pGetRaw) return out;
+
+    (void)pRoInit(1); // RO_INIT_MULTITHREADED
+
+    const wchar_t* kAppInst = L"Windows.ApplicationModel.AppInstance";
+    PzHSTRING hClass = nullptr;
+    if (FAILED(pCreateStr(kAppInst, static_cast<UINT32>(wcslen(kAppInst)), &hClass))) return out;
+
+    static const GUID kIidAppInstStatics = {0x9d11e77f, 0x9ea6, 0x47af, {0xa6, 0xec, 0x46, 0x78, 0x4c, 0x5b, 0xa2, 0x54}};
+    static const GUID kIidShareTargetArgs = {0x4bdaf9c8, 0xcdb2, 0x4acb, {0xbf, 0xc3, 0x66, 0x48, 0x56, 0x33, 0x78, 0xec}};
+    static const GUID kIidDataPkgView = {0x7b840471, 0x5900, 0x4d85, {0xa9, 0x0b, 0x10, 0xcb, 0x85, 0xfe, 0x35, 0x52}};
+    static const GUID kIidAsyncInfo = {0x00000036, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+    static const GUID kIidStorageItem = {0x4207a996, 0xca2f, 0x42f7, {0xbd, 0xe8, 0x8b, 0x10, 0x45, 0x7a, 0x7f, 0x30}};
+
+    PzIAppInstanceStatics* statics = nullptr;
+    HRESULT hr = pRoGetFactory(hClass, kIidAppInstStatics, reinterpret_cast<void**>(&statics));
+    pDelStr(hClass);
+    if (FAILED(hr) || !statics) return out;
+
+    IUnknown* rawArgs = nullptr;
+    if (SUCCEEDED(statics->GetActivatedEventArgs(&rawArgs)) && rawArgs) {
+        PzIShareTargetActivatedEventArgs* shareArgs = nullptr;
+        if (SUCCEEDED(rawArgs->QueryInterface(kIidShareTargetArgs, reinterpret_cast<void**>(&shareArgs))) && shareArgs) {
+            PzIShareOperation* op = nullptr;
+            if (SUCCEEDED(shareArgs->get_ShareOperation(&op)) && op) {
+                (void)op->ReportStarted();
+                IUnknown* rawData = nullptr;
+                if (SUCCEEDED(op->get_Data(&rawData)) && rawData) {
+                    PzIDataPackageView* view = nullptr;
+                    if (SUCCEEDED(rawData->QueryInterface(kIidDataPkgView, reinterpret_cast<void**>(&view))) && view) {
+                        IUnknown* rawAsync = nullptr;
+                        if (SUCCEEDED(view->GetStorageItemsAsync(&rawAsync)) && rawAsync) {
+                            PzIAsyncInfo* ainfo = nullptr;
+                            if (SUCCEEDED(rawAsync->QueryInterface(kIidAsyncInfo, reinterpret_cast<void**>(&ainfo))) && ainfo) {
+                                int st = 0;
+                                for (int i = 0; i < 400; ++i) {
+                                    if (FAILED(ainfo->get_Status(&st)) || st != 0) break;
+                                    Sleep(10);
+                                }
+                                if (st == 1) { // Completed
+                                    auto* aop = static_cast<PzIAsyncOp*>(rawAsync);
+                                    IUnknown* rawVec = nullptr;
+                                    if (SUCCEEDED(aop->GetResults(&rawVec)) && rawVec) {
+                                        auto* vec = static_cast<PzIVectorView*>(rawVec);
+                                        unsigned int cnt = 0;
+                                        if (SUCCEEDED(vec->get_Size(&cnt))) {
+                                            for (unsigned int idx = 0; idx < cnt; ++idx) {
+                                                IUnknown* rawItem = nullptr;
+                                                if (SUCCEEDED(vec->GetAt(idx, &rawItem)) && rawItem) {
+                                                    PzIStorageItem* sitem = nullptr;
+                                                    if (SUCCEEDED(rawItem->QueryInterface(kIidStorageItem, reinterpret_cast<void**>(&sitem))) && sitem) {
+                                                        PzHSTRING hPath = nullptr;
+                                                        if (SUCCEEDED(sitem->get_Path(&hPath)) && hPath) {
+                                                            UINT32 wlen = 0;
+                                                            PCWSTR wptr = pGetRaw(hPath, &wlen);
+                                                            if (wptr && wlen > 0) {
+                                                                int n = WideCharToMultiByte(CP_UTF8, 0, wptr, static_cast<int>(wlen), nullptr, 0, nullptr, nullptr);
+                                                                if (n > 0) {
+                                                                    std::string u8(static_cast<size_t>(n), '\0');
+                                                                    WideCharToMultiByte(CP_UTF8, 0, wptr, static_cast<int>(wlen), u8.data(), n, nullptr, nullptr);
+                                                                    out.push_back(std::move(u8));
+                                                                }
+                                                            }
+                                                            pDelStr(hPath);
+                                                        }
+                                                        sitem->Release();
+                                                    }
+                                                    rawItem->Release();
+                                                }
+                                            }
+                                        }
+                                        rawVec->Release();
+                                    }
+                                }
+                                ainfo->Release();
+                            }
+                            rawAsync->Release();
+                        }
+                        view->Release();
+                    }
+                    rawData->Release();
+                }
+                (void)op->ReportDataRetrieved();
+                (void)op->ReportCompleted();
+                op->Release();
+            }
+            shareArgs->Release();
+        }
+        rawArgs->Release();
+    }
+    statics->Release();
+    return out;
+}
+
 } // namespace pixelzero::platform
 
 #endif // _WIN32 && PIXELZERO_HAS_GLFW
