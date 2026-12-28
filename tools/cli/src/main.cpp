@@ -290,14 +290,16 @@ void write_text_file(const fs::path& p, std::string_view content) {
 
 int cmd_help() {
     std::cout
-        << "PixelZero CLI v" << kVersion << " (Native C++20/23 Mobile Framework for iOS & Android)\n\n"
+        << "PixelZero CLI v" << kVersion << " (Cross-Platform C++23 Framework: Android, iOS, Windows, macOS, Linux)\n\n"
         << "Usage:\n"
-        << "  pixelzero create <appname> [--template helloworld]\n"
-        << "  pixelzero doctor [--fix] [--offline] [--json] [--emulator]\n"
-        << "  pixelzero run [--platform android|ios] [--device <id>] [--profiler]\n"
-        << "  pixelzero build --platform <android|ios> [--debug|--release] [--split-per-abi] [--releaseBundle] [--out <dir>]\n"
-        << "  pixelzero clean\n"
-        << "  pixelzero help\n";
+        << "  pixel0 create <appname> [--template helloworld]\n"
+        << "  pixel0 doctor [--fix] [--offline] [--json] [--emulator]\n"
+        << "  pixel0 run [--platform android|ios|windows|macos|linux] [--device <id>] [--profiler]\n"
+        << "  pixel0 build <apk|android|ios|windows|macos|linux> [--debug|--release] [--split-per-abi] [--releaseBundle] [--out <dir>]\n"
+        << "  pixel0 lsp-setup [project_dir]\n"
+        << "  pixel0 sdk-path\n"
+        << "  pixel0 clean\n"
+        << "  pixel0 help\n";
     return 0;
 }
 
@@ -460,45 +462,153 @@ int cmd_create(const fs::path& sdk_root, const std::vector<std::string>& args) {
         ")\n";
     write_text_file(app_dir / "CMakeLists.txt", cmake_src);
 
-    // 3) Pure cross-platform src/main.cpp using <pixelzero/base.hpp> + PIXELZERO_APP(...)
-    std::string main_cpp = R"CPP(#include <pixelzero/base.hpp>
-
-using namespace pixelzero;
-
-namespace {
-
-void configure_app(App& app) {
-    app.name("PixelZero App")
-       .theme(ExpressiveTheme::dark())
-       .system_chrome({
-           .ui_mode = SystemUiMode::EdgeToEdge,
-           .overlay_style = SystemUiOverlayStyle::light()
-       })
-       .root([]() -> Widget {
-           return SafeArea({.top = 34.0f, .bottom = 14.0f}, Scaffold({
-               .body = Center(
-                   Column({
-                       .gap = 12.0f,
-                       .cross_axis = CrossAxisAlignment::Center,
-                       .children = {
-                           Icon(Icons.sparkles, {.size = 36.0f, .color = Color::from_rgb(0xFF9F0A)}),
-                           IosText::large_title("Hello, PixelZero"),
-                           IosText::subheadline("Native C++23 with Liquid Glass & Google Sans")
-                       }
-                   })
-               ),
-               .background_color = Color::from_rgb(0x000000)
-           }));
-       });
-}
-
-} // namespace
-
-PIXELZERO_APP(configure_app);
-)CPP";
+    // 3) Pure cross-platform src/main.cpp using <pixelzero/base.hpp> + PIXELZERO_RUN_APP(...)
+    std::string main_cpp =
+        "#include <pixelzero/base.hpp>\n\n"
+        "using namespace pixelzero;\n\n"
+        "namespace {\n\n"
+        "ExpressiveApp create_app() {\n"
+        "    return ExpressiveApp{\n"
+        "        .title = \"" + app_name + "\",\n"
+        "        .theme = ExpressiveTheme::dark(),\n"
+        "        .system_chrome = SystemChromeConfig{\n"
+        "            .ui_mode = SystemUiMode::EdgeToEdge,\n"
+        "            .overlay_style = SystemUiOverlayStyle::light()\n"
+        "        },\n"
+        "        .window = DesktopWindowOptions{\n"
+        "            .width = 1280,\n"
+        "            .height = 720,\n"
+        "            .min_width = 420,\n"
+        "            .min_height = 560,\n"
+        "            .max_width = 0,\n"
+        "            .max_height = 0,\n"
+        "            .fullscreen = false,\n"
+        "            .resizable = true,\n"
+        "            .title_bar = TitleBarStyle::CustomDefault,\n"
+        "            .title_bar_title = \"" + app_name + "\",\n"
+        "            .minimize_to_tray_on_close = false,\n"
+        "            .enable_system_tray = false\n"
+        "        },\n"
+        "        .initial_route = \"/\",\n"
+        "        .routes = {\n"
+        "            {\"/\", [](const RouteArgs&) {\n"
+        "                return SafeArea(Center(Column({\n"
+        "                    .gap = 12.0f,\n"
+        "                    .cross_axis = CrossAxisAlignment::Center,\n"
+        "                    .children = {\n"
+        "                        Icon(Icons.sparkles, {.size = 40.0f, .color = Color::from_rgb(0x1ED760)}),\n"
+        "                        Text(\"Hello, " + app_name + "\", {.font_size = 26.0f, .weight = FontWeight::Bold, .color = Color::from_rgb(0xFFFFFF)}),\n"
+        "                        Text(\"Single C++23 codebase for Android, iOS, Windows, macOS & Linux\", {.font_size = 14.5f, .color = Color::from_rgb(0xA0A4AE)})\n"
+        "                    }\n"
+        "                })));\n"
+        "            }}\n"
+        "        },\n"
+        "        .builder = [](Widget active) {\n"
+        "            return Scaffold({\n"
+        "                .body = std::move(active),\n"
+        "                .background_color = Color::from_rgb(0x0A0A0C)\n"
+        "            });\n"
+        "        }\n"
+        "    };\n"
+        "}\n\n"
+        "} // namespace\n\n"
+        "PIXELZERO_RUN_APP(create_app);\n";
     write_text_file(app_dir / "src" / "main.cpp", main_cpp);
 
-    // 4) Pre-wired connector/android & connector/ios stubs
+    // 4) All-platform scaffold files (Android, iOS, Windows, macOS, Linux — build any platform you want!)
+    write_text_file(app_dir / "android" / "AndroidManifest.xml",
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"\n"
+        "    package=\"com.pixelzero." + app_name + "\"\n"
+        "    android:versionCode=\"1\"\n"
+        "    android:versionName=\"1.0.0\">\n"
+        "    <uses-permission android:name=\"android.permission.INTERNET\" />\n"
+        "    <uses-sdk android:minSdkVersion=\"28\" android:targetSdkVersion=\"36\" />\n"
+        "    <uses-feature android:name=\"android.hardware.vulkan.level\" android:version=\"0\" android:required=\"false\" />\n"
+        "    <application\n"
+        "        android:label=\"" + app_name + "\"\n"
+        "        android:icon=\"@mipmap/ic_launcher\"\n"
+        "        android:roundIcon=\"@mipmap/ic_launcher_round\"\n"
+        "        android:theme=\"@style/Theme.PixelZero.Launch\"\n"
+        "        android:extractNativeLibs=\"false\">\n"
+        "        <activity\n"
+        "            android:name=\"android.app.NativeActivity\"\n"
+        "            android:label=\"" + app_name + "\"\n"
+        "            android:configChanges=\"orientation|keyboard|keyboardHidden|navigation|screenSize|screenLayout|smallestScreenSize|uiMode|density\"\n"
+        "            android:windowSoftInputMode=\"adjustNothing|stateHidden\"\n"
+        "            android:exported=\"true\">\n"
+        "            <meta-data android:name=\"android.app.lib_name\" android:value=\"" + app_name + "\" />\n"
+        "            <intent-filter>\n"
+        "                <action android:name=\"android.intent.action.MAIN\" />\n"
+        "                <category android:name=\"android.intent.category.LAUNCHER\" />\n"
+        "            </intent-filter>\n"
+        "        </activity>\n"
+        "    </application>\n"
+        "</manifest>\n");
+
+    write_text_file(app_dir / "ios" / "Info.plist",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n"
+        "<dict>\n"
+        "  <key>CFBundleDevelopmentRegion</key><string>en</string>\n"
+        "  <key>CFBundleDisplayName</key><string>" + app_name + "</string>\n"
+        "  <key>CFBundleExecutable</key><string>" + app_name + "</string>\n"
+        "  <key>CFBundleIdentifier</key><string>com.pixelzero." + app_name + "</string>\n"
+        "  <key>CFBundlePackageType</key><string>APPL</string>\n"
+        "  <key>CFBundleShortVersionString</key><string>1.0.0</string>\n"
+        "  <key>CFBundleVersion</key><string>1</string>\n"
+        "  <key>LSRequiresIPhoneOS</key><true/>\n"
+        "  <key>UIUserInterfaceStyle</key><string>Dark</string>\n"
+        "  <key>UIApplicationSceneManifest</key>\n"
+        "  <dict>\n"
+        "    <key>UIApplicationSupportsMultipleScenes</key><false/>\n"
+        "    <key>UISceneConfigurations</key>\n"
+        "    <dict>\n"
+        "      <key>UIWindowSceneSessionRoleApplication</key>\n"
+        "      <array><dict>\n"
+        "        <key>UISceneConfigurationName</key><string>Default Configuration</string>\n"
+        "        <key>UISceneDelegateClassName</key><string>PixelZeroSceneDelegate</string>\n"
+        "      </dict></array>\n"
+        "    </dict>\n"
+        "  </dict>\n"
+        "</dict>\n"
+        "</plist>\n");
+
+    write_text_file(app_dir / "windows" / "app.rc",
+        "IDI_ICON1 ICON \"app_icon.ico\"\n");
+
+    write_text_file(app_dir / "macos" / "Info.plist",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n"
+        "<dict>\n"
+        "  <key>CFBundleDisplayName</key><string>" + app_name + "</string>\n"
+        "  <key>CFBundleExecutable</key><string>" + app_name + "</string>\n"
+        "  <key>CFBundleIdentifier</key><string>com.pixelzero." + app_name + "</string>\n"
+        "  <key>CFBundlePackageType</key><string>APPL</string>\n"
+        "  <key>CFBundleShortVersionString</key><string>1.0.0</string>\n"
+        "  <key>LSMinimumSystemVersion</key><string>13.0</string>\n"
+        "  <key>NSHighResolutionCapable</key><true/>\n"
+        "</dict>\n"
+        "</plist>\n");
+
+    write_text_file(app_dir / "linux" / (app_name + ".desktop"),
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=" + app_name + "\n"
+        "Exec=" + app_name + "\n"
+        "Terminal=false\n"
+        "Categories=Utility;\n");
+
+    write_text_file(app_dir / ".gitignore",
+        "build/\n"
+        "build-*/\n"
+        "builds/\n"
+        ".pixelzero/\n"
+        ".clangd\n");
+
+    // 5) Pre-wired connector/android & connector/ios stubs
     write_text_file(app_dir / "connector" / "android" / "AppConnector.kt",
         "package dev.pixelzero." + app_name + "\n\n"
         "object AppConnector {\n"
@@ -551,13 +661,25 @@ int cmd_build(const fs::path& sdk_root, const std::vector<std::string>& args) {
     bool split_per_abi = false;
     bool release_bundle = false;
 
+    auto normalize_platform = [](const std::string& p) -> std::string {
+        if (p == "apk" || p == "aab" || p == "android") return "android";
+        if (p == "ipa" || p == "ios") return "ios";
+        if (p == "win" || p == "win32" || p == "windows" || p == "exe") return "windows";
+        if (p == "mac" || p == "macos" || p == "osx") return "macos";
+        if (p == "linux") return "linux";
+        return p;
+    };
+
     for (size_t i = 0; i < args.size(); ++i) {
-        if (args[i] == "--platform" && i + 1 < args.size()) platform = args[++i];
+        if (args[i] == "--platform" && i + 1 < args.size()) platform = normalize_platform(args[++i]);
         else if (args[i] == "--out" && i + 1 < args.size()) out_arg = args[++i];
         else if (args[i] == "--release") is_release = true;
         else if (args[i] == "--debug") is_release = false;
         else if (args[i] == "--split-per-abi") split_per_abi = true;
         else if (args[i] == "--releaseBundle") release_bundle = true;
+        else if (platform.empty() && !args[i].empty() && args[i][0] != '-') {
+            platform = normalize_platform(args[i]);
+        }
     }
 
     if (platform == "android") {
@@ -565,13 +687,21 @@ int cmd_build(const fs::path& sdk_root, const std::vector<std::string>& args) {
     }
     const bool is_desktop_target = (platform == "windows" || platform == "linux" || platform == "macos");
     if (platform != "ios" && !is_desktop_target) {
-        std::cerr << "Error: --platform <android|ios|windows|linux|macos> is required.\n";
+        std::cerr << "Error: specify a target: `pixel0 build <apk|android|ios|windows|macos|linux> [--release]`.\n";
         return 1;
+    }
+
+    // If project provides a custom Apple bundling script, use it directly for .app / .ipa packaging
+    if (platform == "macos" && fs::exists(fs::current_path() / "scripts" / "build_macos.sh")) {
+        return std::system("bash scripts/build_macos.sh");
+    }
+    if (platform == "ios" && fs::exists(fs::current_path() / "scripts" / "build_ios_device.sh")) {
+        return std::system("bash scripts/build_ios_device.sh");
     }
 
     auto rep = inspect_toolchain(sdk_root);
     if (!rep.clang_ok || !rep.cmake_ok) {
-        std::cerr << "Error: Clang (>= 21) and CMake are required. Run `pixelzero doctor`.\n";
+        std::cerr << "Error: Clang (>= 21) and CMake are required. Run `pixel0 doctor`.\n";
         return 1;
     }
 
@@ -584,8 +714,13 @@ int cmd_build(const fs::path& sdk_root, const std::vector<std::string>& args) {
     if (rep.ninja_ok) {
         cfg << " -G Ninja -DCMAKE_MAKE_PROGRAM=\"" << rep.ninja_path << "\"";
     }
-    cfg << " -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++"
-        << " -DCMAKE_BUILD_TYPE=" << build_type
+    if (platform == "ios") {
+        cfg << " -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64"
+            << " -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DPIXELZERO_ENABLE_DESKTOP_GLFW=OFF";
+    } else {
+        cfg << " -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++";
+    }
+    cfg << " -DCMAKE_BUILD_TYPE=" << build_type
         << " -DPIXELZERO_DEV_HOT_RELOAD=" << hot_reload;
 
     std::cout << "[pixelzero build] platform=" << platform
