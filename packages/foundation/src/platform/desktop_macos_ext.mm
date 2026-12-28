@@ -12,6 +12,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Carbon/Carbon.h>
 #import <Cocoa/Cocoa.h>
+#import <CoreMedia/CoreMedia.h>
 #import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -67,6 +68,10 @@ static std::vector<pixelzero::TrayMenuItem> g_mac_tray_items;
 static NSStatusItem* g_mac_status_item = nil;
 static PixelZeroMacTrayTarget* g_mac_tray_target = nil;
 static std::string g_mac_tray_tooltip = "PixelZero";
+static AVPlayer* g_mac_avplayer = nil;
+static id g_mac_time_obs = nil;
+static id g_mac_end_obs = nil;
+static std::atomic<uint64_t> g_mac_audio_gen{0};
 
 @implementation PixelZeroMacTrayTarget
 - (void)onMenuItemClicked:(NSMenuItem*)sender {
@@ -390,6 +395,104 @@ static void init_macos_native_bridges_once() {
             return (r.status >= 200 && r.status < 300) ? r.body : std::string{};
         },
         macos_http_request);
+
+    // Native macOS AVFoundation AudioPlayer bridge (streaming + local file + volume + seek)
+    AudioPlayer::instance().set_platform_bridge(
+        [](const std::string& stream_url, const MediaMetadata& meta) {
+            uint64_t gen = g_mac_audio_gen.fetch_add(1) + 1;
+            if (stream_url.empty()) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (g_mac_avplayer) [g_mac_avplayer pause];
+                });
+                return;
+            }
+            std::string url_copy = stream_url;
+            float meta_dur = meta.duration_sec;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (g_mac_audio_gen.load() != gen) return;
+                @autoreleasepool {
+                    if (g_mac_end_obs) {
+                        [[NSNotificationCenter defaultCenter] removeObserver:g_mac_end_obs];
+                        g_mac_end_obs = nil;
+                    }
+                    if (g_mac_avplayer && g_mac_time_obs) {
+                        [g_mac_avplayer removeTimeObserver:g_mac_time_obs];
+                        g_mac_time_obs = nil;
+                    }
+                    NSURL* u = nil;
+                    if (url_copy.rfind("http://", 0) == 0 || url_copy.rfind("https://", 0) == 0) {
+                        u = [NSURL URLWithString:[NSString stringWithUTF8String:url_copy.c_str()]];
+                    } else {
+                        u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:url_copy.c_str()]];
+                    }
+                    if (!u) return;
+                    NSDictionary* opts = @{
+                        @"AVURLAssetHTTPHeaderFieldsKey": @{
+                            @"User-Agent": @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
+                        }
+                    };
+                    AVURLAsset* asset = [AVURLAsset URLAssetWithURL:u options:opts];
+                    AVPlayerItem* item = [AVPlayerItem playerItemWithAsset:asset];
+                    if (!g_mac_avplayer) {
+                        g_mac_avplayer = [AVPlayer playerWithPlayerItem:item];
+                    } else {
+                        [g_mac_avplayer replaceCurrentItemWithPlayerItem:item];
+                    }
+                    g_mac_avplayer.volume = AudioPlayer::instance().state().volume;
+                    [g_mac_avplayer play];
+                    AudioPlayer::instance().sync_native_state(0.0f, meta_dur > 1.0f ? meta_dur : 180.0f, true);
+
+                    g_mac_end_obs = [[NSNotificationCenter defaultCenter]
+                        addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
+                                    object:item
+                                     queue:[NSOperationQueue mainQueue]
+                                usingBlock:^(NSNotification*) {
+                                    if (g_mac_audio_gen.load() == gen) {
+                                        AudioPlayer::instance().dispatch_remote_next();
+                                    }
+                                }];
+                    g_mac_time_obs = [g_mac_avplayer
+                        addPeriodicTimeObserverForInterval:CMTimeMakeWithSeconds(0.5, NSEC_PER_SEC)
+                                                     queue:dispatch_get_main_queue()
+                                                usingBlock:^(CMTime t) {
+                                                    if (g_mac_audio_gen.load() != gen || !g_mac_avplayer) return;
+                                                    double pos = CMTimeGetSeconds(t);
+                                                    if (std::isfinite(pos) && pos >= 0.0) {
+                                                        AudioPlayer::instance().sync_native_position(static_cast<float>(pos));
+                                                    }
+                                                }];
+                }
+            });
+        },
+        [](bool playing) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!g_mac_avplayer) return;
+                if (playing) [g_mac_avplayer play];
+                else [g_mac_avplayer pause];
+            });
+        },
+        [](float pos_sec) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!g_mac_avplayer) return;
+                CMTime t = CMTimeMakeWithSeconds(pos_sec, NSEC_PER_SEC);
+                [g_mac_avplayer seekToTime:t toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+            });
+        },
+        [](const MediaMetadata&, const PlaybackState&) {}
+    );
+
+    AudioPlayer::instance().set_device_bridge(
+        []() -> std::vector<AudioOutputDevice> {
+            return {AudioOutputDevice{.id = "default", .name = "macOS Default Output", .is_default = true}};
+        },
+        [](const std::string&) -> bool { return true; },
+        [](float vol) {
+            float v = std::clamp(vol, 0.0f, 1.0f);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (g_mac_avplayer) g_mac_avplayer.volume = v;
+            });
+        }
+    );
 }
 
 } // namespace
