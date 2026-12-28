@@ -1647,17 +1647,26 @@ struct AndroidHost {
                         jstring jname = env->NewStringUTF("com.pixelzero.pixel0music.Pixel0PlaybackService");
                         auto svc_cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, jname));
                         env->DeleteLocalRef(jname);
-                        if (svc_cls && !env->ExceptionCheck()) {
+                        if (env->ExceptionCheck()) {
+                            env->ExceptionClear();
+                            svc_cls = nullptr;
+                        }
+                        if (svc_cls) {
                             static const JNINativeMethod kMethods[] = {
                                 {"nativeOnMediaAction", "(IJ)V", reinterpret_cast<void*>(&pz_native_on_media_action)}
                             };
                             env->RegisterNatives(svc_cls, kMethods, 1);
+                            if (env->ExceptionCheck()) env->ExceptionClear();
                             env->DeleteLocalRef(svc_cls);
                         }
                         jstring jime = env->NewStringUTF("com.pixelzero.pixel0music.Pixel0ImeBridge");
                         auto ime_cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, jime));
                         env->DeleteLocalRef(jime);
-                        if (ime_cls && !env->ExceptionCheck()) {
+                        if (env->ExceptionCheck()) {
+                            env->ExceptionClear();
+                            ime_cls = nullptr;
+                        }
+                        if (ime_cls) {
                             static const JNINativeMethod kImeMethods[] = {
                                 {"nativeOnImeText", "(Ljava/lang/String;)V", reinterpret_cast<void*>(&pz_native_on_ime_text)},
                                 {"nativeOnImeCursor", "(I)V", reinterpret_cast<void*>(&pz_native_on_ime_cursor)},
@@ -1666,10 +1675,12 @@ struct AndroidHost {
                                 {"nativeOnSafeInsets", "(IIII)V", reinterpret_cast<void*>(&pz_native_on_safe_insets)}
                             };
                             env->RegisterNatives(ime_cls, kImeMethods, 5);
+                            if (env->ExceptionCheck()) env->ExceptionClear();
                             jmethodID inst_mid = env->GetStaticMethodID(ime_cls, "install", "(Landroid/app/Activity;)V");
                             if (inst_mid && !env->ExceptionCheck()) {
                                 env->CallStaticVoidMethod(ime_cls, inst_mid, act->clazz);
                             }
+                            if (env->ExceptionCheck()) env->ExceptionClear();
                             env->DeleteLocalRef(ime_cls);
                         }
                         env->DeleteLocalRef(cl_cls);
