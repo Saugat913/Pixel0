@@ -137,7 +137,7 @@ int run_headless_app();
 
 // Cross-platform desktop runner (GLFW + Vulkan on Windows/Linux, GLFW + Metal on macOS;
 // gracefully falls back to run_headless_app() when no desktop host is available).
-int run_desktop_app();
+int run_desktop_app(int argc = 0, char** argv = nullptr);
 
 namespace detail {
 struct AppAutoRegistrar {
@@ -189,11 +189,11 @@ inline void mount_expressive_app(App& app, ExpressiveApp cfg) {
 #else
 #define PIXELZERO_APP(configure_fn) \
     static ::pixelzero::detail::AppAutoRegistrar _pixelzero_app_registrar(configure_fn); \
-    int main() { return ::pixelzero::run_desktop_app(); }
+    int main(int argc, char** argv) { return ::pixelzero::run_desktop_app(argc, argv); }
 #define PIXELZERO_RUN_APP(expressive_app_factory) \
     static ::pixelzero::detail::AppAutoRegistrar _pixelzero_app_registrar( \
         [](::pixelzero::App& _pz_app) { ::pixelzero::mount_expressive_app(_pz_app, (expressive_app_factory)()); }); \
-    int main() { return ::pixelzero::run_desktop_app(); }
+    int main(int argc, char** argv) { return ::pixelzero::run_desktop_app(argc, argv); }
 #endif
 
 } // namespace pixelzero

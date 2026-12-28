@@ -340,6 +340,6 @@ std::unique_ptr<DesktopPlatform> create_default_desktop_platform();
 std::unique_ptr<DesktopRendererSurface> create_default_desktop_renderer(DesktopPlatform& platform);
 
 // Desktop runner invoked by PIXELZERO_APP / PIXELZERO_RUN_APP on Windows/Linux/macOS.
-int run_desktop_app();
+int run_desktop_app(int argc = 0, char** argv = nullptr);
 
 } // namespace pixelzero::platform

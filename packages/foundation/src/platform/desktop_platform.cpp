@@ -16,6 +16,7 @@
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
+#  include <shellapi.h>
 #elif defined(__APPLE__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 #  include <mach-o/dyld.h>
 #elif defined(__linux__) && !defined(__ANDROID__)
@@ -900,9 +901,45 @@ std::unique_ptr<DesktopRendererSurface> create_default_desktop_renderer(DesktopP
 #endif
 }
 
-int run_desktop_app() {
+int run_desktop_app(int argc, char** argv) {
     auto entry = registered_app_entry();
     if (!entry) return 0;
+
+    // Collect any file paths passed via OS "Open With" / "Send To" / CLI arguments
+    {
+        std::vector<std::string> incoming_files;
+        std::error_code ec;
+#if defined(_WIN32)
+        int wargc = 0;
+        LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+        if (wargv) {
+            for (int i = 1; i < wargc; ++i) {
+                std::filesystem::path p(wargv[i]);
+                if (std::filesystem::is_regular_file(p, ec)) {
+                    int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+                    if (n > 1) {
+                        std::string u8(static_cast<size_t>(n - 1), '\0');
+                        WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, u8.data(), n, nullptr, nullptr);
+                        incoming_files.push_back(std::move(u8));
+                    }
+                }
+            }
+            LocalFree(wargv);
+        }
+        (void)argc; (void)argv;
+#else
+        for (int i = 1; i < argc && argv; ++i) {
+            if (!argv[i] || argv[i][0] == '-') continue;
+            std::filesystem::path p(argv[i]);
+            if (std::filesystem::is_regular_file(p, ec)) {
+                incoming_files.emplace_back(argv[i]);
+            }
+        }
+#endif
+        if (!incoming_files.empty()) {
+            native::Share::dispatch_incoming_files(incoming_files);
+        }
+    }
 
     auto platform = create_default_desktop_platform();
     if (!platform || !platform->capabilities().is_desktop) {
@@ -1003,8 +1040,8 @@ int run_desktop_app() {
 
 namespace pixelzero {
 
-int run_desktop_app() {
-    return pixelzero::platform::run_desktop_app();
+int run_desktop_app(int argc, char** argv) {
+    return pixelzero::platform::run_desktop_app(argc, argv);
 }
 
 } // namespace pixelzero

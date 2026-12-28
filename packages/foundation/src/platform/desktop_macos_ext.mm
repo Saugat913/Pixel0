@@ -10,6 +10,7 @@
 #include <GLFW/glfw3native.h>
 
 #import <AVFoundation/AVFoundation.h>
+#import <Carbon/Carbon.h>
 #import <Cocoa/Cocoa.h>
 #import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
@@ -23,6 +24,41 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+
+@interface PixelZeroMacOpenDocsHandler : NSObject
+- (void)handleOpenDocumentsEvent:(NSAppleEventDescriptor*)event withReplyEvent:(NSAppleEventDescriptor*)replyEvent;
+@end
+
+@implementation PixelZeroMacOpenDocsHandler
+- (void)handleOpenDocumentsEvent:(NSAppleEventDescriptor*)event withReplyEvent:(NSAppleEventDescriptor*)replyEvent {
+    (void)replyEvent;
+    NSAppleEventDescriptor* listDesc = [event paramDescriptorForKeyword:keyDirectObject];
+    if (!listDesc) return;
+    std::vector<std::string> paths;
+    NSInteger count = listDesc.numberOfItems;
+    if (count == 0) {
+        NSString* s = listDesc.stringValue;
+        if (s) {
+            NSURL* u = [NSURL URLWithString:s];
+            if (u && u.isFileURL && u.path) paths.emplace_back([u.path UTF8String]);
+        }
+    } else {
+        for (NSInteger i = 1; i <= count; ++i) {
+            NSAppleEventDescriptor* item = [listDesc descriptorAtIndex:i];
+            NSString* s = item ? item.stringValue : nil;
+            if (!s) continue;
+            NSURL* u = [NSURL URLWithString:s];
+            if (u && u.isFileURL && u.path) paths.emplace_back([u.path UTF8String]);
+        }
+    }
+    if (!paths.empty()) {
+        pixelzero::native::Share::dispatch_incoming_files(paths);
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+}
+@end
+
+static PixelZeroMacOpenDocsHandler* g_mac_open_docs_handler = nil;
 
 namespace pixelzero::platform {
 
@@ -111,6 +147,14 @@ static void init_macos_native_bridges_once() {
     static bool done = false;
     if (done) return;
     done = true;
+
+    // Receive Finder "Open With" / Dock drag-and-drop / macOS Share open-document AppleEvents
+    g_mac_open_docs_handler = [[PixelZeroMacOpenDocsHandler alloc] init];
+    [[NSAppleEventManager sharedAppleEventManager]
+        setEventHandler:g_mac_open_docs_handler
+            andSelector:@selector(handleOpenDocumentsEvent:withReplyEvent:)
+          forEventClass:kCoreEventClass
+             andEventID:kAEOpenDocuments];
 
     native::Clipboard::set_backend({
         .set_text = [](const std::string& text) -> Status {
