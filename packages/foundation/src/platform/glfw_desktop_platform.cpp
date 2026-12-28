@@ -212,9 +212,36 @@ public:
 
     Status maximize() override {
         if (!win_) return Status::InvalidArgument("Window destroyed");
+        if (glfwGetWindowAttrib(win_, GLFW_RESIZABLE) == GLFW_FALSE) {
+            return Status::Unsupported("Window is not resizable");
+        }
         if (mode_ != WindowMode::Windowed) {
             (void)exit_fullscreen();
         }
+        if (state_ == WindowState::Normal) {
+            int wx = 100, wy = 100, ww = 1280, wh = 800;
+            glfwGetWindowPos(win_, &wx, &wy);
+            glfwGetWindowSize(win_, &ww, &wh);
+            saved_x_ = wx;
+            saved_y_ = wy;
+            saved_w_ = static_cast<uint32_t>(std::max(1, ww));
+            saved_h_ = static_cast<uint32_t>(std::max(1, wh));
+        }
+#if defined(__APPLE__)
+        if (!decorated_) {
+            GLFWmonitor* mon = glfwGetPrimaryMonitor();
+            if (mon) {
+                int ax = 0, ay = 0, aw = 1280, ah = 800;
+                glfwGetMonitorWorkarea(mon, &ax, &ay, &aw, &ah);
+                if (aw > 0 && ah > 0) {
+                    glfwSetWindowPos(win_, ax, ay);
+                    glfwSetWindowSize(win_, aw, ah);
+                    update_state(WindowState::Maximized);
+                    return Status::Ok();
+                }
+            }
+        }
+#endif
         glfwMaximizeWindow(win_);
         update_state(WindowState::Maximized);
         return Status::Ok();
@@ -225,6 +252,14 @@ public:
         if (mode_ != WindowMode::Windowed) {
             return exit_fullscreen();
         }
+#if defined(__APPLE__)
+        if (!decorated_ && state_ == WindowState::Maximized) {
+            glfwSetWindowPos(win_, saved_x_, saved_y_);
+            glfwSetWindowSize(win_, static_cast<int>(saved_w_), static_cast<int>(saved_h_));
+            update_state(WindowState::Normal);
+            return Status::Ok();
+        }
+#endif
         glfwRestoreWindow(win_);
         update_state(WindowState::Normal);
         return Status::Ok();

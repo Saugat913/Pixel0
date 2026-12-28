@@ -176,6 +176,9 @@ if(NOT ANDROID AND NOT IOS)
         "-framework QuartzCore"
         "-framework IOKit"
         "-framework CoreVideo"
+        "-framework ImageIO"
+        "-framework AVFoundation"
+        "-framework CoreMedia"
       )
     elseif(UNIX)
       find_package(Vulkan QUIET)

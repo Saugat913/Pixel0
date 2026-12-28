@@ -129,13 +129,12 @@ inline std::span<const StrokePrimitive> get_primitives(LucideId id) noexcept {
         P::circle(11, 11, 8),
         P::line(21, 21, 16.65f, 16.65f)
     };
+    // Lucide settings-2 (clean two-slider icon, unmistakable at 16-24px)
     static constexpr P kSettings[] = {
-        P::circle(12, 12, 3),
-        P::circle(12, 12, 7.5f),
-        P::line(12, 2, 12, 4.5f), P::line(12, 19.5f, 12, 22),
-        P::line(2, 12, 4.5f, 12), P::line(19.5f, 12, 22, 12),
-        P::line(4.9f, 4.9f, 6.7f, 6.7f), P::line(17.3f, 17.3f, 19.1f, 19.1f),
-        P::line(19.1f, 4.9f, 17.3f, 6.7f), P::line(6.7f, 17.3f, 4.9f, 19.1f)
+        P::circle(7, 7, 3),
+        P::line(10, 7, 20, 7),
+        P::line(4, 17, 14, 17),
+        P::circle(17, 17, 3)
     };
     static constexpr P kMenu[] = {
         P::line(4, 6, 20, 6), P::line(4, 12, 20, 12), P::line(4, 18, 20, 18)
