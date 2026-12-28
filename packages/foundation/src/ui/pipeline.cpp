@@ -1051,6 +1051,7 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
         std::string live_text = is_focused ? SoftKeyboard::current_text() : w.text;
         std::string shown = live_text.empty() ? w.placeholder : (w.secure ? std::string(live_text.size(), '*') : live_text);
         Color txt_c = live_text.empty() ? Color::from_rgb(0x8E8E93) : (dark_ui ? Color::from_rgb(0xFFFFFF) : Color::from_rgb(0x1C1C1E));
+        float max_text_w = std::max(0.0f, draw_rect.right() - w.padding.right - text_left);
         float text_adv = 0.0f;
         float line_h = 18.0f;
         float ty = (w.kind == WidgetKind::TextField)
@@ -1066,6 +1067,32 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
             return psh.has_value() ? psh.value()->total_width : 0.0f;
         };
 
+        // Ellipsize placeholder or unfocused text when wider than the input box
+        if (!shown.empty() && default_font_.is_valid() && max_text_w > 12.0f && (live_text.empty() || !is_focused)) {
+            auto full_sh = text_engine_.shape_and_rasterize_cached(default_font_, shown, 15);
+            if (full_sh.has_value() && full_sh.value()->total_width > max_text_w) {
+                std::string ell = "...";
+                size_t lo = 0, hi = shown.size();
+                while (lo < hi) {
+                    size_t mid = (lo + hi + 1) / 2;
+                    while (mid > 0 && (static_cast<unsigned char>(shown[mid]) & 0xC0) == 0x80) --mid;
+                    if (mid == lo) break;
+                    auto cand = text_engine_.shape_and_rasterize_cached(default_font_, shown.substr(0, mid) + ell, 15);
+                    if (cand.has_value() && cand.value()->total_width <= max_text_w) lo = mid;
+                    else hi = mid - 1;
+                }
+                shown = shown.substr(0, lo) + ell;
+            }
+        }
+
+        // Clip inner text, selection, and caret strictly inside the TextField bounds
+        Rect clip_rect{text_left - 1.0f, draw_rect.y + 2.0f, max_text_w + 3.0f, std::max(0.0f, draw_rect.h - 4.0f)};
+        snap.commands.push_back(DrawCommand{
+            .type = DrawCommandType::PushClip,
+            .bounds = clip_rect
+        });
+
+        float scroll_x = 0.0f;
         if (!shown.empty() && default_font_.is_valid()) {
             auto shaped = text_engine_.shape_and_rasterize_cached(default_font_, shown, 15);
             if (shaped.has_value()) {
@@ -1075,13 +1102,17 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
                     ? (draw_rect.y + (draw_rect.h - line_h) * 0.5f)
                     : (draw_rect.y + w.padding.top);
 
+                if (is_focused && !live_text.empty() && max_text_w > 8.0f) {
+                    float c_off = measure_prefix(SoftKeyboard::cursor_pos());
+                    if (c_off > max_text_w - 4.0f) {
+                        scroll_x = c_off - (max_text_w - 4.0f);
+                    }
+                }
+
                 // Draw native text selection highlight behind glyphs when a range is selected
                 if (is_focused && !live_text.empty() && SoftKeyboard::has_selection()) {
-                    float sx0 = text_left + measure_prefix(SoftKeyboard::selection_start());
-                    float sx1 = text_left + measure_prefix(SoftKeyboard::selection_end());
-                    float max_r = draw_rect.right() - w.padding.right;
-                    sx0 = std::min(sx0, max_r);
-                    sx1 = std::min(sx1, max_r);
+                    float sx0 = text_left - scroll_x + measure_prefix(SoftKeyboard::selection_start());
+                    float sx1 = text_left - scroll_x + measure_prefix(SoftKeyboard::selection_end());
                     if (sx1 > sx0) {
                         snap.commands.push_back(DrawCommand{
                             .type = DrawCommandType::RoundedRect,
@@ -1095,8 +1126,8 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
 
                 snap.commands.push_back(DrawCommand{
                     .type = DrawCommandType::GlyphRun,
-                    .bounds = Rect{text_left, ty,
-                                   std::max(0.0f, draw_rect.right() - w.padding.right - text_left), line_h},
+                    .bounds = Rect{text_left - scroll_x, ty,
+                                   std::max(max_text_w + scroll_x, text_adv + 4.0f), line_h},
                     .fill_color = txt_c,
                     .opacity = w.opacity,
                     .text = shown,
@@ -1107,7 +1138,7 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
         }
         if (is_focused) {
             float caret_offset = measure_prefix(SoftKeyboard::cursor_pos());
-            float cx = std::min(draw_rect.right() - w.padding.right, text_left + caret_offset + 1.0f);
+            float cx = text_left - scroll_x + caret_offset + 1.0f;
             float ch = std::max(16.0f, line_h - 2.0f);
             float cy = (w.kind == WidgetKind::TextField)
                 ? (ty + (line_h - ch) * 0.5f)
@@ -1120,6 +1151,9 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
                 .opacity = w.opacity
             });
         }
+        snap.commands.push_back(DrawCommand{
+            .type = DrawCommandType::PopClip
+        });
     } else if (w.kind == WidgetKind::Switch) {
         // Sleek iOS 26/27 spring-animated UISwitch: 58x30 capsule track with 30x24 pill thumb + jelly stretch!
         float t = std::clamp(node->switch_spring.value, 0.0f, 1.0f);
