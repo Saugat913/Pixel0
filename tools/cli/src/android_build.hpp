@@ -682,9 +682,10 @@ inline int build_android(const fs::path& sdk_root, bool is_release, bool split_p
             java_files.push_back(e.path());
         }
     };
-    // App-provided Java sources take precedence, followed automatically by Pixel0 SDK bridge classes
-    add_java_root(java_dir);
+    // Canonical Pixel0 SDK bridge classes (com/pixelzero/bridge/*) always take precedence so apps
+    // never shadow updated SDK JNI bridges with stale local copies; app-specific Java follows.
     add_java_root(sdk_root / "packages" / "foundation" / "android" / "java");
+    add_java_root(java_dir);
     add_java_root(staging / "gen");
     if (!java_files.empty()) {
         std::ostringstream cmd;

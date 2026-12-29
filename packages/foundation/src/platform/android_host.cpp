@@ -2365,8 +2365,12 @@ struct AndroidHost {
                                 {"nativeOnKeyboardHeight", "(I)V", reinterpret_cast<void*>(&pz_native_on_keyboard_height)},
                                 {"nativeOnSafeInsets", "(IIII)V", reinterpret_cast<void*>(&pz_native_on_safe_insets)}
                             };
-                            env->RegisterNatives(ime_cls, kImeMethods, 6);
-                            if (env->ExceptionCheck()) env->ExceptionClear();
+                            // Register each native method individually so an older bridge missing an optional method
+                            // never aborts registration of core IME and keyboard-height callbacks.
+                            for (const auto& m : kImeMethods) {
+                                env->RegisterNatives(ime_cls, &m, 1);
+                                if (env->ExceptionCheck()) env->ExceptionClear();
+                            }
                             jmethodID inst_mid = env->GetStaticMethodID(ime_cls, "install", "(Landroid/app/Activity;)V");
                             if (inst_mid && !env->ExceptionCheck()) {
                                 env->CallStaticVoidMethod(ime_cls, inst_mid, act->clazz);
