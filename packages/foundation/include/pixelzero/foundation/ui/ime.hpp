@@ -44,6 +44,16 @@ struct TextSelection {
     [[nodiscard]] bool is_collapsed() const noexcept { return base == extent; }
 };
 
+namespace utf8_edit {
+// Offsets exposed by the controller remain UTF-8 byte offsets.
+inline size_t boundary(std::string_view text, size_t offset) noexcept {
+    offset = std::min(offset, text.size());
+    while (offset > 0 && offset < text.size() &&
+           (static_cast<unsigned char>(text[offset]) & 0xC0) == 0x80) --offset;
+    return offset;
+}
+} // namespace utf8_edit
+
 // PixelZero-drawn TextField/TextArea controller receiving OS IME preedit, commit, and clipboard callbacks
 class TextInputController {
 public:
@@ -67,7 +77,7 @@ public:
 
     void on_backspace() {
         if (!composing_text_.empty()) {
-            composing_text_.pop_back();
+            composing_text_.resize(utf8_edit::boundary(composing_text_, composing_text_.size() - 1));
             return;
         }
         if (!selection_.is_collapsed()) {
@@ -75,16 +85,17 @@ public:
             return;
         }
         if (selection_.base > 0) {
-            text_.erase(selection_.base - 1, 1);
-            selection_.base -= 1;
+            const size_t start = utf8_edit::boundary(text_, selection_.base - 1);
+            text_.erase(start, selection_.base - start);
+            selection_.base = start;
             selection_.extent = selection_.base;
             if (on_changed_) on_changed_(text_);
         }
     }
 
     void set_selection(size_t base, size_t extent) {
-        selection_.base = std::min(base, text_.size());
-        selection_.extent = std::min(extent, text_.size());
+        selection_.base = utf8_edit::boundary(text_, base);
+        selection_.extent = utf8_edit::boundary(text_, extent);
     }
 
     [[nodiscard]] std::string selected_text() const {
@@ -102,7 +113,7 @@ public:
     [[nodiscard]] std::string display_text() const {
         if (composing_text_.empty()) return text_;
         std::string out = text_;
-        out.insert(selection_.start(), composing_text_);
+        out.replace(selection_.start(), selection_.end() - selection_.start(), composing_text_);
         return out;
     }
 
@@ -483,7 +494,8 @@ public:
     }
 
     static void commit_text(std::string_view utf8) {
-        if (utf8 == "\n" || utf8 == "\r" || utf8 == "\r\n") {
+        if ((utf8 == "\n" || utf8 == "\r" || utf8 == "\r\n") &&
+            current_config().input_type != TextInputType::Multiline) {
             submit();
             return;
         }
@@ -497,9 +509,13 @@ public:
             if (!s.active || utf8.empty()) return;
             std::string filtered;
             filtered.reserve(utf8.size());
-            for (char ch : utf8) {
-                unsigned char uc = static_cast<unsigned char>(ch);
-                if (uc >= 32 && ch != '\n' && ch != '\r') {
+            const bool multiline = s.config.input_type == TextInputType::Multiline;
+            for (size_t i = 0; i < utf8.size(); ++i) {
+                const char ch = utf8[i];
+                if (multiline && (ch == '\r' || ch == '\n')) {
+                    filtered.push_back('\n');
+                    if (ch == '\r' && i + 1 < utf8.size() && utf8[i + 1] == '\n') ++i;
+                } else if (static_cast<unsigned char>(ch) >= 32) {
                     filtered.push_back(ch);
                 }
             }

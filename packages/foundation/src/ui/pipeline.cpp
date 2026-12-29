@@ -11,6 +11,32 @@
 
 namespace pixelzero {
 
+namespace {
+std::string mask_text(std::string_view text) {
+    const auto count = std::count_if(text.begin(), text.end(), [](unsigned char c) {
+        return (c & 0xC0) != 0x80;
+    });
+    return std::string(count, '*');
+}
+
+template <class Fits>
+std::string fit_ellipsis(std::string_view text, Fits fits) {
+    if (!fits("...")) return {};
+    // Search in bytes, snapping only the candidate so even a four-byte
+    // character at the midpoint always makes progress.
+    auto candidate = [&](size_t n) {
+        return std::string(text.substr(0, utf8_edit::boundary(text, n))) + "...";
+    };
+    size_t lo = 0, hi = text.size();
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo + 1) / 2;
+        if (fits(candidate(mid))) lo = mid;
+        else hi = mid - 1;
+    }
+    return candidate(lo);
+}
+} // namespace
+
 UiPipeline::UiPipeline(ExpressiveTheme theme)
     : theme_(std::move(theme)) {
     auto f = text_engine_.load_default_font();
@@ -1118,7 +1144,7 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
 
         const bool is_focused = w.focused || SoftKeyboard::is_focused(w.key);
         std::string live_text = is_focused ? SoftKeyboard::current_text() : w.text;
-        std::string shown = live_text.empty() ? w.placeholder : (w.secure ? std::string(live_text.size(), '*') : live_text);
+        std::string shown = live_text.empty() ? w.placeholder : (w.secure ? mask_text(live_text) : live_text);
         Color txt_c = live_text.empty() ? Color::from_rgb(0x8E8E93) : (dark_ui ? Color::from_rgb(0xFFFFFF) : Color::from_rgb(0x1C1C1E));
         float max_text_w = std::max(0.0f, draw_rect.right() - w.padding.right - text_left);
         float text_adv = 0.0f;
@@ -1131,7 +1157,7 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
             if (byte_pos == 0 || live_text.empty() || !default_font_.is_valid()) return 0.0f;
             size_t clamped = std::min(byte_pos, live_text.size());
             if (clamped == live_text.size()) return text_adv;
-            std::string prefix = w.secure ? std::string(clamped, '*') : live_text.substr(0, clamped);
+            std::string prefix = w.secure ? mask_text(std::string_view(live_text).substr(0, clamped)) : live_text.substr(0, clamped);
             auto psh = text_engine_.shape_and_rasterize_cached(default_font_, prefix, 15);
             return psh.has_value() ? psh.value()->total_width : 0.0f;
         };
@@ -1140,17 +1166,10 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
         if (!shown.empty() && default_font_.is_valid() && max_text_w > 12.0f && (live_text.empty() || !is_focused)) {
             auto full_sh = text_engine_.shape_and_rasterize_cached(default_font_, shown, 15);
             if (full_sh.has_value() && full_sh.value()->total_width > max_text_w) {
-                std::string ell = "...";
-                size_t lo = 0, hi = shown.size();
-                while (lo < hi) {
-                    size_t mid = (lo + hi + 1) / 2;
-                    while (mid > 0 && (static_cast<unsigned char>(shown[mid]) & 0xC0) == 0x80) --mid;
-                    if (mid == lo) break;
-                    auto cand = text_engine_.shape_and_rasterize_cached(default_font_, shown.substr(0, mid) + ell, 15);
-                    if (cand.has_value() && cand.value()->total_width <= max_text_w) lo = mid;
-                    else hi = mid - 1;
-                }
-                shown = shown.substr(0, lo) + ell;
+                shown = fit_ellipsis(shown, [&](const std::string& candidate) {
+                    auto shaped = text_engine_.shape_and_rasterize_cached(default_font_, candidate, 15);
+                    return shaped.has_value() && shaped.value()->total_width <= max_text_w;
+                });
             }
         }
 
@@ -1425,12 +1444,10 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
 
         auto ellipsize_line = [&](std::string s, float max_w) -> std::string {
             float safe_w = std::max(0.0f, max_w - 4.0f);
-            if (safe_w <= 8.0f || measure_str(s) <= safe_w) return s;
-            while (s.size() > 1) {
-                s.pop_back();
-                if (measure_str(s + "...") <= safe_w) return s + "...";
-            }
-            return "...";
+            if (measure_str(s) <= safe_w) return s;
+            return fit_ellipsis(s, [&](const std::string& candidate) {
+                return measure_str(candidate) <= safe_w;
+            });
         };
 
         if (w.kind == WidgetKind::Text || w.kind == WidgetKind::RichText) {
@@ -2216,7 +2233,7 @@ void UiPipeline::dispatch_pointer(const PointerEvent& ev) {
             if (tw.leading_icon.is_valid()) text_left += 18.0f + 10.0f;
             float max_w = std::max(1.0f, tnode->layout_rect.right() - tw.padding.right - text_left);
             auto measure_pref = [&](size_t byte_end) -> float {
-                std::string p = tw.secure ? std::string(byte_end, '*') : cur_txt.substr(0, byte_end);
+                std::string p = tw.secure ? mask_text(std::string_view(cur_txt).substr(0, byte_end)) : cur_txt.substr(0, byte_end);
                 if (p.empty()) return 0.0f;
                 auto sh = text_engine_.shape_and_rasterize_cached(default_font_, p, 15);
                 return sh.has_value() ? sh.value()->total_width : 0.0f;
@@ -2476,7 +2493,7 @@ void UiPipeline::dispatch_pointer(const PointerEvent& ev) {
                     if (tw.leading_icon.is_valid()) text_left += 18.0f + 10.0f;
                     float max_w = std::max(1.0f, tnode->layout_rect.right() - tw.padding.right - text_left);
                     auto measure_pref = [&](size_t byte_end) -> float {
-                        std::string p = tw.secure ? std::string(byte_end, '*') : cur_txt.substr(0, byte_end);
+                        std::string p = tw.secure ? mask_text(std::string_view(cur_txt).substr(0, byte_end)) : cur_txt.substr(0, byte_end);
                         if (p.empty()) return 0.0f;
                         auto sh = text_engine_.shape_and_rasterize_cached(default_font_, p, 15);
                         return sh.has_value() ? sh.value()->total_width : 0.0f;
