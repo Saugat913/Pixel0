@@ -633,16 +633,50 @@ inline Widget FilterChip(ChipProps p) {
     return Chip(std::move(p));
 }
 
+struct FormFieldProps {
+    std::string label;
+    TextFieldProps input;
+    std::string helper{};
+    std::string error{};
+    bool is_dark = true;
+    std::optional<ControlPalette> palette{};
+};
+
+// Keep the identifying label visible during editing. Errors occupy the helper
+// slot and include a text message, so the outline is never the only signal.
+inline Widget FormField(FormFieldProps p) {
+    const auto pal = p.palette.value_or(ControlPalette::for_mode(p.is_dark));
+    auto field = TextField(std::move(p.input));
+    const auto error = p.is_dark ? Color::from_rgb(0xFFAAA4) : Color::from_rgb(0xB12739);
+    field.background_color = pal.panel;
+    field.foreground_color = pal.text;
+    if (!p.error.empty()) field.border_color = error;
+    std::vector<Widget> parts;
+    parts.push_back(Text(std::move(p.label), {
+        .font_size = 16.0f, .weight = FontWeight::SemiBold, .color = pal.text
+    }));
+    parts.push_back(std::move(field));
+    if (!p.error.empty()) {
+        parts.push_back(Text(std::move(p.error), {.font_size = 14.0f, .color = error}));
+    } else if (!p.helper.empty()) {
+        parts.push_back(Text(std::move(p.helper), {.font_size = 14.0f, .color = pal.muted}));
+    }
+    return Column({.gap = 7.0f, .cross_axis = CrossAxisAlignment::Stretch, .children = std::move(parts)});
+}
+
 struct SegmentedControlProps {
     std::string key{};
     std::vector<std::string> segments{};
     size_t selected_index = 0;
     bool is_dark = true;
     std::function<void(size_t)> on_select{};
+    std::optional<ControlPalette> palette{};
 };
 
 inline Widget SegmentedControl(SegmentedControlProps p) {
-    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    const auto pal = p.palette.value_or(ControlPalette::for_mode(p.is_dark));
+    if (p.segments.empty()) return SizedBox({.height = 0.0f});
+    p.selected_index = std::min(p.selected_index, p.segments.size() - 1);
     std::vector<Widget> cells;
     for (size_t i = 0; i < p.segments.size(); ++i) {
         bool active = (i == p.selected_index);
@@ -653,12 +687,13 @@ inline Widget SegmentedControl(SegmentedControlProps p) {
                 GestureDetector(
                     GestureCallbacks{.on_tap = [cb, i]() { if (cb) cb(i); }},
                     Container({
-                        .height = 34.0f,
+                        .height = 38.0f,
                         .children = {
                             Center(Text(p.segments[i], {
-                                .font_size = 13.5f,
+                                .font_size = 14.5f,
                                 .weight = active ? FontWeight::Bold : FontWeight::Medium,
-                                .color = active ? pal.label : pal.label_secondary
+                                .color = active ? pal.accent : pal.muted,
+                                .overflow = TextOverflow::Ellipsis, .max_lines = 1
                             }))
                         }
                     })
@@ -669,14 +704,15 @@ inline Widget SegmentedControl(SegmentedControlProps p) {
     return Widget{
         .kind = WidgetKind::Container,
         .key = p.key.empty() ? "segmented_control" : std::move(p.key),
-        .height = 42.0f,
+        .height = 46.0f,
         .padding = EdgeInsets::all(4.0f),
-        .corner_radius = 21.0f,
-        .border_width = 0.9f,
+        .corner_radius = 15.0f,
         .sliding_indicator_pos = static_cast<float>(p.selected_index),
         .sliding_indicator_count = static_cast<uint32_t>(p.segments.size()),
-        .border_color = p.is_dark ? Color{255, 255, 255, 48} : Color{0, 0, 0, 24},
-        .glass = GlassStyle::regular(p.is_dark),
+        .sliding_active_color = pal.accent,
+        .sliding_inactive_color = pal.muted,
+        .background_color = pal.well,
+        .foreground_color = pal.panel,
         .on_slide_select = std::move(p.on_select),
         .children = {
             Row({
@@ -974,40 +1010,39 @@ struct NavigationBarProps {
     bool is_dark = true;
     std::optional<Widget> leading{};
     std::optional<Widget> trailing{};
+    std::optional<ControlPalette> palette{};
 };
 
 inline Widget NavigationBar(NavigationBarProps p) {
-    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    const auto pal = p.palette.value_or(ControlPalette::for_mode(p.is_dark));
     std::vector<Widget> row_kids;
     if (p.leading.has_value()) {
         row_kids.push_back(std::move(*p.leading));
     }
-    if (p.subtitle.empty()) {
-        row_kids.push_back(IosText::title2(std::move(p.title), pal.label));
-    } else {
-        row_kids.push_back(Column({
-            .gap = 1.0f,
-            .children = {
-                IosText::title3(std::move(p.title), pal.label),
-                IosText::caption(std::move(p.subtitle), pal.label_secondary)
-            }
+    std::vector<Widget> labels;
+    labels.push_back(Text(std::move(p.title), {
+        .font_size = 23.0f, .weight = FontWeight::Bold, .color = pal.text,
+        .overflow = TextOverflow::Ellipsis, .max_lines = 1
+    }));
+    if (!p.subtitle.empty()) {
+        labels.push_back(Text(std::move(p.subtitle), {
+            .font_size = 14.0f, .color = pal.muted, .overflow = TextOverflow::Ellipsis, .max_lines = 1
         }));
     }
-    row_kids.push_back(Spacer());
+    row_kids.push_back(Expanded({.children = {Column({
+        .gap = 2.0f, .cross_axis = CrossAxisAlignment::Stretch, .children = std::move(labels)
+    })}}));
+    const auto insets = PlatformInsets::get();
     if (p.trailing.has_value()) {
         row_kids.push_back(std::move(*p.trailing));
     }
     return Padding({
-        .padding = EdgeInsets{.left = 14.0f, .top = 46.0f, .right = 14.0f, .bottom = 6.0f},
+        .padding = EdgeInsets{.left = insets.left + 20.0f, .top = insets.top + 6.0f,
+                              .right = insets.right + 20.0f, .bottom = 6.0f},
         .children = {
             Container({
                 .key = p.key.empty() ? "floating_nav_bar" : std::move(p.key),
-                .height = 56.0f,
-                .padding = EdgeInsets::symmetric(16.0f, 0.0f),
-                .corner_radius = 28.0f,
-                .border_width = 0.9f,
-                .border_color = p.is_dark ? Color{255, 255, 255, 56} : Color{0, 0, 0, 22},
-                .glass = GlassStyle::regular(p.is_dark),
+                .height = 60.0f,
                 .children = {
                     Row({
                         .gap = 10.0f,
@@ -1088,52 +1123,53 @@ struct BottomSheetOverlayProps {
     bool is_dark = true;
     std::function<void()> on_dismiss{};
     std::vector<Widget> children{};
+    std::optional<ControlPalette> palette{};
+    std::string dismiss_label = "Close";
 };
 
 inline Widget BottomSheetOverlay(BottomSheetOverlayProps p) {
-    const auto pal = UiKitPalette::for_mode(p.is_dark);
+    const auto pal = p.palette.value_or(ControlPalette::for_mode(p.is_dark));
     auto dismiss = p.on_dismiss;
     std::vector<Widget> col_kids;
-    // UIKit Grabber Pill
+    const auto insets = PlatformInsets::get();
     col_kids.push_back(Center(Container({
-        .width = 38.0f,
-        .height = 5.0f,
-        .corner_radius = 2.5f,
-        .color = p.is_dark ? Color{255, 255, 255, 84} : Color{0, 0, 0, 56}
+        .width = 38.0f, .height = 4.0f, .corner_radius = 2.0f, .color = pal.edge
     })));
-    col_kids.push_back(Row({
-        .cross_axis = CrossAxisAlignment::Center,
-        .children = {
-            IosText::title3(std::move(p.title), pal.label),
-            Spacer(),
-            TintedButton({
-                .label = "Done",
-                .height = 34.0f,
-                .accent = pal.blue,
-                .is_dark = p.is_dark,
-                .on_tap = std::move(p.on_dismiss)
-            })
-        }
-    }));
-    col_kids.push_back(Divider(pal.separator, 0.75f));
+    std::vector<Widget> header;
+    header.push_back(Expanded({.children = {Text(std::move(p.title), {
+        .font_size = 22.0f, .weight = FontWeight::Bold, .color = pal.text,
+        .overflow = TextOverflow::Ellipsis, .max_lines = 1
+    })}}));
+    if (p.on_dismiss) {
+        header.push_back(IconButton({
+            .key = "sheet_dismiss", .label = std::move(p.dismiss_label), .icon = Icons.x,
+            .width = 44.0f, .height = 44.0f,
+            .color = pal.well, .text_color = pal.text, .on_tap = std::move(p.on_dismiss)
+        }));
+    }
+    col_kids.push_back(Row({.gap = 12.0f, .cross_axis = CrossAxisAlignment::Center,
+                            .children = std::move(header)}));
     for (auto& c : p.children) col_kids.push_back(std::move(c));
 
     Widget sheet = Padding({
-        .padding = EdgeInsets{.left = 10.0f, .right = 10.0f, .bottom = 18.0f},
+        .padding = EdgeInsets{.left = insets.left + 12.0f, .top = insets.top + 12.0f,
+                              .right = insets.right + 12.0f, .bottom = std::max(12.0f, insets.bottom + 4.0f)},
         .children = {
             GestureDetector(
                 GestureCallbacks{.on_tap = []() {}}, // Tap-isolation
                 Container({
-                    .padding = EdgeInsets::all(20.0f),
-                    .corner_radius = 30.0f,
+                    .width = 520.0f,
+                    .padding = EdgeInsets{20.0f, 12.0f, 20.0f, 22.0f},
+                    .corner_radius = 26.0f,
                     .border_width = 0.95f,
-                    .border_color = p.is_dark ? Color{255, 255, 255, 64} : Color{0, 0, 0, 22},
-                    .glass = GlassStyle::frosted(6.0f, p.is_dark),
+                    .color = pal.panel,
+                    .border_color = pal.edge,
                     .children = {
-                        Column({
+                        ScrollView({
+                            .key = "sheet_content",
                             .gap = 14.0f,
-                            .cross_axis = CrossAxisAlignment::Stretch,
-                            .children = std::move(col_kids)
+                            .children = std::move(col_kids),
+                            .shrink_wrap = true
                         })
                     }
                 })
