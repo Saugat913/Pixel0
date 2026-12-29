@@ -32,7 +32,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * + SurfaceTexture + offscreen EGL/GLES2 RGBA8 FBO readback with zero external dependencies.
  */
 public final class Pixel0VideoBridge {
-    private static final int MAX_CAPTURE_DIM = 960;
+    private static final int MAX_CAPTURE_DIM = 720;
+    private static volatile int sAdaptiveMaxDim = MAX_CAPTURE_DIM;
 
     private static HandlerThread sGlThread;
     private static Handler sGlHandler;
@@ -52,7 +53,8 @@ public final class Pixel0VideoBridge {
     private static int sMtxLoc = -1;
     private static int sCapW = 0;
     private static int sCapH = 0;
-    private static ByteBuffer sReadBuf;
+    private static final ByteBuffer[] sReadBufs = new ByteBuffer[2];
+    private static int sReadBufIdx = 0;
     private static final float[] sTexMtx = new float[16];
     private static final FloatBuffer sQuadVerts;
 
@@ -221,10 +223,11 @@ public final class Pixel0VideoBridge {
                     // Local file
                     mp.setDataSource(uri);
                 } else {
-                    // Network HTTP/HTTPS/HLS
+                    // Network HTTP/HTTPS/HLS: route through Pixel0's sliding-window RAM (~8 MB) + 150 MB disk cache proxy
+                    String proxied = Pixel0StreamCache.get().proxyUrl(ctx, uri);
                     Map<String, String> headers = new HashMap<>();
-                    headers.put("User-Agent", "Pixel0Video/1.0 (Android)");
-                    mp.setDataSource(ctx, Uri.parse(uri), headers);
+                    headers.put("User-Agent", "Mozilla/5.0 (Linux; Android 14) Pixel0Video/1.0");
+                    mp.setDataSource(ctx, Uri.parse(proxied), headers);
                 }
                 sPlayer = mp;
                 emitMetrics();
@@ -372,6 +375,7 @@ public final class Pixel0VideoBridge {
         sFramePending.set(false);
         if (sSurfaceTex == null || sEglDisplay == EGL14.EGL_NO_DISPLAY) return;
         try {
+            long t0 = System.nanoTime();
             sSurfaceTex.updateTexImage();
             sSurfaceTex.getTransformMatrix(sTexMtx);
 
@@ -380,13 +384,15 @@ public final class Pixel0VideoBridge {
             int tw = vw;
             int th = vh;
             int maxSide = Math.max(vw, vh);
-            if (maxSide > MAX_CAPTURE_DIM) {
-                float scale = (float) MAX_CAPTURE_DIM / (float) maxSide;
+            int limit = sAdaptiveMaxDim;
+            if (maxSide > limit) {
+                float scale = (float) limit / (float) maxSide;
                 tw = Math.max(2, (Math.round(vw * scale) & ~1));
                 th = Math.max(2, (Math.round(vh * scale) & ~1));
             }
             ensureFbo(tw, th);
-            if (sFbo == 0 || sReadBuf == null) return;
+            ByteBuffer rb = sReadBufs[sReadBufIdx];
+            if (sFbo == 0 || rb == null) return;
 
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, sFbo);
             GLES20.glViewport(0, 0, sCapW, sCapH);
@@ -404,11 +410,16 @@ public final class Pixel0VideoBridge {
 
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
 
-            sReadBuf.rewind();
-            GLES20.glReadPixels(0, 0, sCapW, sCapH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, sReadBuf);
+            rb.rewind();
+            GLES20.glReadPixels(0, 0, sCapW, sCapH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, rb);
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
 
-            // Measure smoothed actual video FPS
+            // Adaptive downscale if GPU readback exceeds 14ms so decoder never drops frames
+            long readMs = (System.nanoTime() - t0) / 1_000_000L;
+            if (readMs > 14 && sAdaptiveMaxDim > 480) {
+                sAdaptiveMaxDim = 540;
+            }
+
             sFpsFrameCount++;
             long now = System.nanoTime();
             long elapsed = now - sFpsWindowStartNs;
@@ -418,7 +429,8 @@ public final class Pixel0VideoBridge {
                 sFpsWindowStartNs = now;
             }
 
-            nativeOnVideoFrame(sReadBuf, sCapW, sCapH);
+            sReadBufIdx = 1 - sReadBufIdx;
+            nativeOnVideoFrame(rb, sCapW, sCapH);
         } catch (Throwable ignored) {}
     }
 
@@ -498,7 +510,7 @@ public final class Pixel0VideoBridge {
     }
 
     private static void ensureFbo(int w, int h) {
-        if (sFbo != 0 && sCapW == w && sCapH == h && sReadBuf != null) return;
+        if (sFbo != 0 && sCapW == w && sCapH == h && sReadBufs[0] != null) return;
         if (sFbo != 0) {
             int[] f = new int[] { sFbo };
             GLES20.glDeleteFramebuffers(1, f, 0);
@@ -528,6 +540,7 @@ public final class Pixel0VideoBridge {
 
         sCapW = w;
         sCapH = h;
-        sReadBuf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder());
+        sReadBufs[0] = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder());
+        sReadBufs[1] = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder());
     }
 }
