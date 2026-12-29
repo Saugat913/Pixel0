@@ -6,6 +6,10 @@ add_executable(test_m2_render_text test_m2_render_text.cpp)
 target_link_libraries(test_m2_render_text PRIVATE pixelzero::foundation)
 add_test(NAME M2_RenderTextGlass COMMAND test_m2_render_text)
 
+add_executable(test_control_theme test_control_theme.cpp)
+target_link_libraries(test_control_theme PRIVATE pixelzero::testing)
+add_test(NAME ControlTheme COMMAND test_control_theme)
+
 add_executable(test_m3_ui_layout_testing test_m3_ui_layout_testing.cpp)
 target_link_libraries(test_m3_ui_layout_testing PRIVATE pixelzero::testing)
 add_test(NAME M3_UiLayoutTesting COMMAND test_m3_ui_layout_testing)
