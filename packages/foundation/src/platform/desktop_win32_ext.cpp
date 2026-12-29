@@ -877,6 +877,23 @@ public:
         return visible_.load(std::memory_order_acquire);
     }
 
+    Status show_notification(const std::string& title, const std::string& body) {
+        if (!hwnd_ || !visible_.load(std::memory_order_acquire)) {
+            return Status::Unsupported("Tray icon not active for Win32 notification");
+        }
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = hwnd_;
+        nid.uID = 1001;
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO;
+        std::wstring wt = utf8_to_wide(title.empty() ? "Notification" : title);
+        std::wstring wb = utf8_to_wide(body);
+        wcsncpy_s(nid.szInfoTitle, wt.c_str(), _TRUNCATE);
+        wcsncpy_s(nid.szInfo, wb.c_str(), _TRUNCATE);
+        return Shell_NotifyIconW(NIM_MODIFY, &nid) ? Status::Ok() : Status::Internal("Shell_NotifyIconW NIF_INFO failed");
+    }
+
 private:
     static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_APP + 42) {
@@ -1060,6 +1077,13 @@ static void init_win32_native_modules_once() {
             auto path = std::filesystem::path(native::FileSystem::app_data_dir()) / "secure" / (std::to_string(std::hash<std::string>{}(key)) + ".dpapi");
             std::filesystem::remove(path, ec);
             return Status::Ok();
+        }
+    });
+
+    // 4b. Notifications (Win32 tray balloon/toast via Shell_NotifyIconW NIF_INFO)
+    native::Notifications::set_backend({
+        .show = [](const native::LocalNotification& n) -> Status {
+            return Win32TrayHost::instance().show_notification(n.title, n.body);
         }
     });
 

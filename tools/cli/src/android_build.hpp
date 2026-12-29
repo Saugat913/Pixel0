@@ -669,16 +669,23 @@ inline int build_android(const fs::path& sdk_root, bool is_release, bool split_p
     }
 
     std::vector<fs::path> java_files;
-    if (fs::exists(java_dir)) {
-        for (const auto& e : fs::recursive_directory_iterator(java_dir)) {
+    std::vector<std::string> seen_java_rel;
+    auto add_java_root = [&](const fs::path& root) {
+        std::error_code dir_ec;
+        if (!fs::exists(root, dir_ec)) return;
+        for (const auto& e : fs::recursive_directory_iterator(root, dir_ec)) {
             std::error_code file_ec;
-            if (e.is_regular_file(file_ec) && e.path().extension() == ".java") java_files.push_back(e.path());
+            if (!e.is_regular_file(file_ec) || e.path().extension() != ".java") continue;
+            std::string rel = fs::relative(e.path(), root, file_ec).generic_string();
+            if (std::find(seen_java_rel.begin(), seen_java_rel.end(), rel) != seen_java_rel.end()) continue;
+            seen_java_rel.push_back(std::move(rel));
+            java_files.push_back(e.path());
         }
-    }
-    for (const auto& e : fs::recursive_directory_iterator(staging / "gen")) {
-        std::error_code file_ec;
-        if (e.is_regular_file(file_ec) && e.path().extension() == ".java") java_files.push_back(e.path());
-    }
+    };
+    // App-provided Java sources take precedence, followed automatically by Pixel0 SDK bridge classes
+    add_java_root(java_dir);
+    add_java_root(sdk_root / "packages" / "foundation" / "android" / "java");
+    add_java_root(staging / "gen");
     if (!java_files.empty()) {
         std::ostringstream cmd;
         cmd << qpath(tools.javac_exe) << " -source 11 -target 11 -Xlint:-options -encoding UTF-8 -classpath "

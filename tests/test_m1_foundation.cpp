@@ -63,7 +63,9 @@ void test_generational_handles() {
     assert(got.has_value() && *got.value() == "Button");
 
     // Remove and re-allocate same slot index
-    assert(map.remove(h1).ok());
+    const bool removed = map.remove(h1).ok();
+    assert(removed);
+    (void)removed;
     WidgetId h2 = map.emplace("Text");
     assert(h2.index == h1.index);
     assert(h2.generation != h1.generation);
@@ -124,7 +126,9 @@ void test_runtime_cross_thread_promise_and_render() {
     assert(callback_tid == rt.ui_thread_id());
 
     // Submit immutable snapshot to dedicated Render Instance
-    assert(rt.submit_frame(FrameSnapshotPacket{.frame_index = 7, .viewport_width = 1080, .viewport_height = 2400}));
+    const bool submitted = rt.submit_frame(FrameSnapshotPacket{.frame_index = 7, .viewport_width = 1080, .viewport_height = 2400});
+    assert(submitted);
+    (void)submitted;
     while (rt.render_instance().frames_consumed() < 1) {
         std::this_thread::yield();
     }

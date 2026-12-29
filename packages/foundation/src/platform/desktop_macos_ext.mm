@@ -328,13 +328,16 @@ static void init_macos_native_bridges_once() {
                                 iconImg = [[NSImage alloc] initWithContentsOfFile:resLogo];
                             }
                             if (!iconImg) {
-                                iconImg = [NSImage imageWithSystemSymbolName:@"infinity" accessibilityDescription:@"Infinity"];
+                                iconImg = [[NSApp applicationIconImage] copy];
+                            }
+                            if (!iconImg) {
+                                iconImg = [NSImage imageWithSystemSymbolName:@"square.stack.3d.up" accessibilityDescription:@"App"];
                             }
                             if (iconImg) {
                                 iconImg.size = NSMakeSize(18, 18);
                                 g_mac_status_item.button.image = iconImg;
                             } else {
-                                g_mac_status_item.button.title = @"∞";
+                                g_mac_status_item.button.title = @"●";
                             }
                             g_mac_status_item.button.toolTip = [NSString stringWithUTF8String:g_mac_tray_tooltip.c_str()];
                         }
@@ -397,6 +400,23 @@ static void init_macos_native_bridges_once() {
         macos_http_request);
 
     // Native macOS AVFoundation AudioPlayer bridge (streaming + local file + volume + seek)
+    native::Notifications::set_backend({
+        .show = [](const native::LocalNotification& n) -> Status {
+            auto esc = [](const std::string& s) {
+                std::string out;
+                for (char c : s) {
+                    if (c == '\\' || c == '"') out.push_back('\\');
+                    if (c != '\n' && c != '\r') out.push_back(c);
+                }
+                return out;
+            };
+            std::string cmd = "osascript -e 'display notification \"" + esc(n.body) +
+                              "\" with title \"" + esc(n.title.empty() ? "Pixel0" : n.title) +
+                              "\"' >/dev/null 2>&1 &";
+            return std::system(cmd.c_str()) == 0 ? Status::Ok() : Status::Internal("osascript notification failed");
+        }
+    });
+
     AudioPlayer::instance().set_platform_bridge(
         [](const std::string& stream_url, const MediaMetadata& meta) {
             uint64_t gen = g_mac_audio_gen.fetch_add(1) + 1;

@@ -885,7 +885,7 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
             NSString* src = std_to_ns(exportPath);
             dispatch_async(dispatch_get_main_queue(), ^{
                 self->_pickerIsExport = YES;
-                NSString* tmpName = [NSTemporaryDirectory() stringByAppendingPathComponent:@"pixel0music_backup.json"];
+                NSString* tmpName = [NSTemporaryDirectory() stringByAppendingPathComponent:@"pixel0_backup.json"];
                 [[NSFileManager defaultManager] removeItemAtPath:tmpName error:nil];
                 [[NSFileManager defaultManager] copyItemAtPath:src toPath:tmpName error:nil];
                 NSURL* fileUrl = [NSURL fileURLWithPath:tmpName];

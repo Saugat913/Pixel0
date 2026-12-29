@@ -1382,6 +1382,81 @@ bool call_android_file_bridge(ANativeActivity* act, const char* method_name, con
     return ok;
 }
 
+bool call_android_bridge_bool_2str(ANativeActivity* act, const char* method_name,
+                                   const std::string& a, const std::string& b) {
+    if (!act || !act->vm || !act->clazz) return false;
+    ScopedJniEnv jni(act->vm);
+    JNIEnv* env = jni.env;
+    if (!env) return false;
+    bool ok = false;
+    jclass ctx_cls = env->GetObjectClass(act->clazz);
+    jmethodID get_cl = env->GetMethodID(ctx_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jobject cl = get_cl ? env->CallObjectMethod(act->clazz, get_cl) : nullptr;
+    if (cl && !env->ExceptionCheck()) {
+        jclass cl_cls = env->GetObjectClass(cl);
+        jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+        jstring cname = env->NewStringUTF("com.pixelzero.bridge.Pixel0NativeBridge");
+        auto cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, cname));
+        env->DeleteLocalRef(cname);
+        if (env->ExceptionCheck()) { env->ExceptionClear(); cls = nullptr; }
+        if (cls) {
+            jmethodID mid = env->GetStaticMethodID(cls, method_name, "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z");
+            if (mid && !env->ExceptionCheck()) {
+                jstring ja = env->NewStringUTF(a.c_str());
+                jstring jb = env->NewStringUTF(b.c_str());
+                jboolean res = env->CallStaticBooleanMethod(cls, mid, act->clazz, ja, jb);
+                ok = (!env->ExceptionCheck() && res == JNI_TRUE);
+                env->DeleteLocalRef(ja);
+                env->DeleteLocalRef(jb);
+            }
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(cls);
+        }
+        env->DeleteLocalRef(cl_cls);
+        env->DeleteLocalRef(cl);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(ctx_cls);
+    return ok;
+}
+
+std::string call_android_clipboard_get(ANativeActivity* act) {
+    if (!act || !act->vm || !act->clazz) return {};
+    ScopedJniEnv jni(act->vm);
+    JNIEnv* env = jni.env;
+    if (!env) return {};
+    std::string out;
+    jclass ctx_cls = env->GetObjectClass(act->clazz);
+    jmethodID get_cl = env->GetMethodID(ctx_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jobject cl = get_cl ? env->CallObjectMethod(act->clazz, get_cl) : nullptr;
+    if (cl && !env->ExceptionCheck()) {
+        jclass cl_cls = env->GetObjectClass(cl);
+        jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+        jstring cname = env->NewStringUTF("com.pixelzero.bridge.Pixel0NativeBridge");
+        auto cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, cname));
+        env->DeleteLocalRef(cname);
+        if (env->ExceptionCheck()) { env->ExceptionClear(); cls = nullptr; }
+        if (cls) {
+            jmethodID mid = env->GetStaticMethodID(cls, "getClipboardText", "(Landroid/content/Context;)Ljava/lang/String;");
+            if (mid && !env->ExceptionCheck()) {
+                auto js = static_cast<jstring>(env->CallStaticObjectMethod(cls, mid, act->clazz));
+                if (js && !env->ExceptionCheck()) {
+                    const char* s = env->GetStringUTFChars(js, nullptr);
+                    if (s) { out = s; env->ReleaseStringUTFChars(js, s); }
+                    env->DeleteLocalRef(js);
+                }
+            }
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(cls);
+        }
+        env->DeleteLocalRef(cl_cls);
+        env->DeleteLocalRef(cl);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(ctx_cls);
+    return out;
+}
+
 bool show_android_notification(ANativeActivity* act, const std::string& id, const std::string& title, const std::string& body) {
     if (!act || !act->vm || !act->clazz) return false;
     ScopedJniEnv jni(act->vm);
@@ -1880,6 +1955,36 @@ struct AndroidHost {
                     : Status::Internal("Could not open folder on Android");
             }
         );
+
+        native::Clipboard::set_backend({
+            .set_text = [this](const std::string& text) -> Status {
+                return call_android_file_bridge(activity, "setClipboardText", text)
+                    ? Status::Ok()
+                    : Status::Unsupported("Android clipboard bridge not bundled");
+            },
+            .get_text = [this]() -> Result<std::string> {
+                return call_android_clipboard_get(activity);
+            }
+        });
+
+        native::UrlLauncher::set_handler([this](const std::string& url) -> Status {
+            return call_android_file_bridge(activity, "openUrl", url)
+                ? Status::Ok()
+                : Status::Internal("Could not open URL on Android");
+        });
+
+        native::Share::set_backend({
+            .share_text = [this](const std::string& text, const std::string& subject) -> Status {
+                return call_android_bridge_bool_2str(activity, "shareText", text, subject)
+                    ? Status::Ok()
+                    : Status::Unsupported("Android share bridge not bundled");
+            },
+            .share_file = [this](const std::string& path, const std::string& mime) -> Status {
+                return call_android_bridge_bool_2str(activity, "shareFile", path, mime)
+                    ? Status::Ok()
+                    : Status::Unsupported("Android share bridge not bundled");
+            }
+        });
 
         if (auto entry = registered_app_entry()) {
             entry(app);
