@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -37,6 +38,7 @@ struct VideoPlaybackState {
     bool is_live = false;
     bool looping = false;
     bool muted = false;
+    bool fullscreen = false;
     float position_sec = 0.0f;
     float duration_sec = 0.0f;
     float buffered_sec = 0.0f;
@@ -72,6 +74,7 @@ public:
         std::function<void(bool looping)> set_looping{};
         std::function<void(float rate)> set_playback_rate{};
         std::function<void()> stop{};
+        std::function<void()> dispose{};
     };
 
     static constexpr const char* kTextureUri = "video://primary";
@@ -226,6 +229,84 @@ public:
         notify_listeners();
     }
 
+    // Gracefully unhooks video playback, clears URL disk cache, and releases frame memory
+    void dispose() {
+        std::function<void()> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_.is_playing = false;
+            state_.is_loading = false;
+            state_.is_buffering = false;
+            state_.fullscreen = false;
+            state_.position_sec = 0.0f;
+            state_.duration_sec = 0.0f;
+            state_.video_width = 0;
+            state_.video_height = 0;
+            state_.fps = 0.0f;
+            state_.frame_seq = 0;
+            fn = backend_.dispose ? backend_.dispose : backend_.stop;
+        }
+        {
+            std::lock_guard<std::mutex> lk(frame_mu_);
+            frame_rgba_.clear();
+            frame_rgba_.shrink_to_fit();
+            frame_w_ = 0;
+            frame_h_ = 0;
+            frame_seq_.store(0, std::memory_order_release);
+        }
+        if (fn) fn();
+        notify_listeners();
+    }
+
+    void set_fullscreen(bool fs) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_.fullscreen = fs;
+        }
+        touch_hud();
+        notify_listeners();
+    }
+
+    void toggle_fullscreen() {
+        bool target = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            target = !state_.fullscreen;
+        }
+        set_fullscreen(target);
+    }
+
+    [[nodiscard]] bool is_fullscreen() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return state_.fullscreen;
+    }
+
+    // Intelligent HUD auto-hide controller (stays visible when paused/buffering, auto-hides after timeout while playing)
+    void touch_hud() {
+        std::lock_guard<std::mutex> lk(mu_);
+        hud_manually_hidden_ = false;
+        hud_last_touch_ = std::chrono::steady_clock::now();
+    }
+
+    void toggle_hud(bool auto_hide, float auto_hide_sec) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            bool currently_vis = compute_hud_visible_locked(auto_hide, auto_hide_sec);
+            if (currently_vis) {
+                hud_manually_hidden_ = true;
+            } else {
+                hud_manually_hidden_ = false;
+                hud_last_touch_ = std::chrono::steady_clock::now();
+            }
+        }
+        notify_listeners();
+    }
+
+    [[nodiscard]] bool is_hud_visible(bool auto_hide, float auto_hide_sec) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return compute_hud_visible_locked(auto_hide, auto_hide_sec);
+    }
+
     [[nodiscard]] VideoPlaybackState state() const {
         std::lock_guard<std::mutex> lk(mu_);
         return state_;
@@ -348,9 +429,23 @@ private:
         if (wake_fn) wake_fn();
     }
 
+    bool compute_hud_visible_locked(bool auto_hide, float auto_hide_sec) const {
+        if (hud_manually_hidden_) return false;
+        if (!auto_hide) return true;
+        // Always keep HUD visible while paused, loading, buffering, or on error
+        if (!state_.is_playing || state_.is_loading || state_.is_buffering || !state_.error_message.empty()) {
+            return true;
+        }
+        float timeout = std::max(0.5f, auto_hide_sec);
+        float elapsed = std::chrono::duration<float>(std::chrono::steady_clock::now() - hud_last_touch_).count();
+        return elapsed < timeout;
+    }
+
     mutable std::mutex mu_;
     Backend backend_{};
     VideoPlaybackState state_{};
+    bool hud_manually_hidden_ = false;
+    std::chrono::steady_clock::time_point hud_last_touch_ = std::chrono::steady_clock::now();
     std::vector<std::function<void()>> listeners_{};
     std::function<void()> on_frame_ready_{};
 

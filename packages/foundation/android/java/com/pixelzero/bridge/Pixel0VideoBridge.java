@@ -71,6 +71,7 @@ public final class Pixel0VideoBridge {
     private static volatile int sFpsFrameCount = 0;
     private static volatile float sMeasuredFps = 0.0f;
     private static volatile long sSessionGen = 0;
+    private static volatile String sCurrentUrl = null;
 
     static {
         // Interleaved X, Y, U, V (V flipped so glReadPixels produces top-down RGBA8 for Vulkan/Metal!)
@@ -119,6 +120,7 @@ public final class Pixel0VideoBridge {
         sGlHandler.post(() -> {
             if (gen != sSessionGen) return;
             releasePlayerOnly();
+            sCurrentUrl = (sourceKind == 0) ? uri : null;
             if (!ensureEgl()) {
                 safeError("Failed to initialize Android EGL video context");
                 return;
@@ -194,6 +196,8 @@ public final class Pixel0VideoBridge {
                 mp.setOnSeekCompleteListener(player -> {
                     if (gen != sSessionGen) return;
                     sBuffering = false;
+                    // Re-apply playback speed after seek (Android NuPlayer HLS resets rate to 1.0x on seek!)
+                    applyPlaybackRateLocked(player, player.isPlaying());
                     emitMetrics();
                 });
 
@@ -203,16 +207,10 @@ public final class Pixel0VideoBridge {
                     sBuffering = false;
                     sVideoW = player.getVideoWidth();
                     sVideoH = player.getVideoHeight();
-                    if (Build.VERSION.SDK_INT >= 23 && Math.abs(sRate - 1.0f) > 0.01f) {
-                        try {
-                            PlaybackParams pp = player.getPlaybackParams();
-                            pp.setSpeed(sRate);
-                            player.setPlaybackParams(pp);
-                        } catch (Throwable ignored) {}
-                    }
                     if (autoplay) {
                         player.start();
                     }
+                    applyPlaybackRateLocked(player, autoplay);
                     emitMetrics();
                     sGlHandler.removeCallbacks(sMetricsTick);
                     sGlHandler.postDelayed(sMetricsTick, 250);
@@ -243,6 +241,27 @@ public final class Pixel0VideoBridge {
         });
     }
 
+    private static void applyPlaybackRateLocked(MediaPlayer player, boolean shouldPlay) {
+        if (player == null || !sPrepared || Build.VERSION.SDK_INT < 23) return;
+        try {
+            PlaybackParams pp = new PlaybackParams();
+            pp.setSpeed(sRate);
+            pp.setPitch(1.0f);
+            pp.setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT);
+            player.setPlaybackParams(pp);
+            if (!shouldPlay && player.isPlaying()) {
+                player.pause();
+            }
+        } catch (Throwable ignored) {
+            try {
+                // Secondary fallback without explicit pitch/fallback mode for strict HLS codecs
+                PlaybackParams pp2 = new PlaybackParams().setSpeed(sRate);
+                player.setPlaybackParams(pp2);
+                if (!shouldPlay && player.isPlaying()) player.pause();
+            } catch (Throwable ignored2) {}
+        }
+    }
+
     public static void setPlaying(final boolean playing) {
         ensureGlThread();
         sGlHandler.post(() -> {
@@ -250,6 +269,7 @@ public final class Pixel0VideoBridge {
             try {
                 if (playing) {
                     if (!sPlayer.isPlaying()) sPlayer.start();
+                    if (Math.abs(sRate - 1.0f) > 0.01f) applyPlaybackRateLocked(sPlayer, true);
                 } else {
                     if (sPlayer.isPlaying()) sPlayer.pause();
                 }
@@ -312,14 +332,9 @@ public final class Pixel0VideoBridge {
         sRate = Math.max(0.25f, Math.min(3.0f, rate));
         ensureGlThread();
         sGlHandler.post(() -> {
-            if (sPlayer == null || !sPrepared || Build.VERSION.SDK_INT < 23) return;
-            try {
-                boolean wasPlaying = sPlayer.isPlaying();
-                PlaybackParams pp = sPlayer.getPlaybackParams();
-                pp.setSpeed(sRate);
-                sPlayer.setPlaybackParams(pp);
-                if (!wasPlaying && sPlayer.isPlaying()) sPlayer.pause();
-            } catch (Throwable ignored) {}
+            if (sPlayer == null || !sPrepared) return;
+            applyPlaybackRateLocked(sPlayer, sPlayer.isPlaying());
+            emitMetrics();
         });
     }
 
@@ -327,6 +342,34 @@ public final class Pixel0VideoBridge {
         ++sSessionGen;
         if (sGlHandler != null) {
             sGlHandler.post(Pixel0VideoBridge::releasePlayerOnly);
+        }
+    }
+
+    public static void dispose() {
+        ++sSessionGen;
+        final String urlToClean = sCurrentUrl;
+        sCurrentUrl = null;
+        if (urlToClean != null) {
+            Pixel0StreamCache.get().clearCacheForUrl(urlToClean);
+        }
+        if (sGlHandler != null) {
+            sGlHandler.post(() -> {
+                releasePlayerOnly();
+                sReadBufs[0] = null;
+                sReadBufs[1] = null;
+                if (sFbo != 0) {
+                    int[] f = new int[] { sFbo };
+                    GLES20.glDeleteFramebuffers(1, f, 0);
+                    sFbo = 0;
+                }
+                if (sFboTex != 0) {
+                    int[] t = new int[] { sFboTex };
+                    GLES20.glDeleteTextures(1, t, 0);
+                    sFboTex = 0;
+                }
+                sCapW = 0;
+                sCapH = 0;
+            });
         }
     }
 

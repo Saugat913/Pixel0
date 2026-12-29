@@ -1515,18 +1515,23 @@ struct VideoViewProps {
     float corner_radius = 16.0f;
     VideoFit fit = VideoFit::Contain;
     Color background_color = Color::from_rgb(0x000000);
+    bool fullscreen = false;
+    bool auto_hide_hud = true;
+    float auto_hide_sec = 5.0f;
     std::optional<Widget> overlay{};
     std::optional<Widget> placeholder{};
     std::function<void()> on_tap{};
 };
 
-// Cross-platform hardware-accelerated VideoView widget with dynamic aspect ratio fitting
-// and arbitrary custom overlay composition via Stack.
+// Cross-platform hardware-accelerated VideoView widget with dynamic aspect ratio fitting,
+// smooth animated fullscreen transition, intelligent auto-hide HUD, and custom overlay composition.
 inline Widget VideoView(VideoViewProps p) {
     const auto st = VideoPlayer::instance().state();
+    const bool is_fs = p.fullscreen || st.fullscreen;
     const float box_w = std::max(1.0f, p.width);
     const float box_ar = (p.aspect_ratio > 0.05f) ? p.aspect_ratio : (16.0f / 9.0f);
     const float box_h = p.height.has_value() ? std::max(1.0f, *p.height) : (box_w / box_ar);
+    const float eff_radius = is_fs ? 0.0f : p.corner_radius;
 
     std::vector<Widget> layers;
 
@@ -1543,14 +1548,12 @@ inline Widget VideoView(VideoViewProps p) {
                 img_w = std::max(1.0f, box_h * vid_ar);
             }
         }
-        // VideoFit::Cover uses full box_w x box_h (GPU ImageQuad applies centered cover crop).
-        // VideoFit::Fill also fills full box_w x box_h.
         Widget frame_img{
             .kind = WidgetKind::Image,
             .key = p.key + "_surface",
             .width = img_w,
             .height = img_h,
-            .corner_radius = p.corner_radius,
+            .corner_radius = eff_radius,
             .image_path = VideoPlayer::texture_uri()
         };
         if (p.fit == VideoFit::Contain) {
@@ -1574,23 +1577,33 @@ inline Widget VideoView(VideoViewProps p) {
         })));
     }
 
-    if (p.overlay.has_value()) {
-        layers.push_back(std::move(*p.overlay));
+    const bool hud_vis = VideoPlayer::instance().is_hud_visible(p.auto_hide_hud, p.auto_hide_sec);
+    if (p.overlay.has_value() && hud_vis) {
+        Widget ov = std::move(*p.overlay);
+        ov.animate_opacity = true;
+        ov.opacity = 1.0f;
+        layers.push_back(std::move(ov));
     }
 
-    Widget viewport = Container({
+    Widget viewport = AnimatedContainer({
         .key = p.key,
         .width = box_w,
         .height = box_h,
-        .corner_radius = p.corner_radius,
+        .corner_radius = eff_radius,
         .color = p.background_color,
         .children = { Stack(std::move(layers), p.key + "_stack") }
     });
 
-    if (p.on_tap) {
-        return GestureDetector(GestureCallbacks{.on_tap = std::move(p.on_tap)}, std::move(viewport));
-    }
-    return viewport;
+    auto tap_cb = std::move(p.on_tap);
+    bool ah = p.auto_hide_hud;
+    float ah_sec = p.auto_hide_sec;
+    return GestureDetector(GestureCallbacks{.on_tap = [tap_cb = std::move(tap_cb), ah, ah_sec]() {
+        if (tap_cb) {
+            tap_cb();
+        } else {
+            VideoPlayer::instance().toggle_hud(ah, ah_sec);
+        }
+    }}, std::move(viewport));
 }
 
 } // namespace pixelzero

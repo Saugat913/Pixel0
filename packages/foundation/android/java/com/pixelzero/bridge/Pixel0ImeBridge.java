@@ -240,12 +240,42 @@ public final class Pixel0ImeBridge {
                 try {
                     if (sEditText == null) return;
                     String safe = text != null ? text : "";
-                    String cur = sEditText.getText() != null ? sEditText.getText().toString() : "";
+                    Editable ed = sEditText.getText();
+                    String cur = ed != null ? ed.toString() : "";
                     int clamped = Math.max(0, Math.min(pos, safe.length()));
-                    if (!cur.equals(safe) || sEditText.getSelectionStart() != clamped) {
+                    if (!cur.equals(safe)) {
                         sSuppressCallback = true;
-                        sEditText.setText(safe);
+                        // Mutate Editable in-place instead of setText() so Gboard's active key-hold repeat is NEVER cancelled!
+                        if (ed != null) {
+                            ed.replace(0, ed.length(), safe);
+                        } else {
+                            sEditText.setText(safe);
+                        }
                         sEditText.setSelection(clamped);
+                        sSuppressCallback = false;
+                    } else if (sEditText.getSelectionStart() != clamped || sEditText.getSelectionEnd() != clamped) {
+                        sSuppressCallback = true;
+                        sEditText.setSelection(clamped);
+                        sSuppressCallback = false;
+                    }
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    public static void setSelection(final Activity activity, final int start, final int end) {
+        if (activity == null) return;
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (sEditText == null || sEditText.getText() == null) return;
+                    int len = sEditText.getText().length();
+                    int a = Math.max(0, Math.min(start, len));
+                    int b = Math.max(0, Math.min(end, len));
+                    if (sEditText.getSelectionStart() != a || sEditText.getSelectionEnd() != b) {
+                        sSuppressCallback = true;
+                        sEditText.setSelection(a, b);
                         sSuppressCallback = false;
                     }
                 } catch (Throwable ignored) {}

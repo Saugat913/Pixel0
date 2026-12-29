@@ -1291,6 +1291,8 @@ private:
     ElementId active_textfield_id_{};
     ElementId last_tf_tap_id_{};
     uint64_t last_tf_tap_ms_ = 0;
+    Rect selection_menu_rect_{};
+    bool selection_menu_visible_ = false;
     ElementId active_reorder_id_{};
     ElementId active_reorder_list_id_{};
     ElementId active_reorder_item_id_{};

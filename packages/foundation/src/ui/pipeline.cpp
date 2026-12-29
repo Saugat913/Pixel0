@@ -1,6 +1,8 @@
 #include "pixelzero/foundation/ui/widgets.hpp"
 #include "pixelzero/foundation/ui/navigator.hpp"
 #include "pixelzero/foundation/assets/cache_manager.hpp"
+#include "pixelzero/foundation/platform/native_modules.hpp"
+#include "pixelzero/foundation/platform/platform_capabilities.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1828,6 +1830,87 @@ void UiPipeline::build_frame_into(uint32_t viewport_w, uint32_t viewport_h, Fram
         auto t1 = std::chrono::steady_clock::now();
         // Root viewport frustum clip enables game-engine occlusion & frustum culling across the entire tree!
         paint_node(root_, snap, 0, Rect{0.0f, 0.0f, static_cast<float>(viewport_w), static_cast<float>(viewport_h)});
+
+        // Native OS-styled floating selection menu (Cut | Copy | Paste | All) when text is selected!
+        selection_menu_visible_ = false;
+        if (SoftKeyboard::is_active() && SoftKeyboard::has_selection()) {
+            ElementId focused_id{};
+            std::function<void(ElementId)> find_f = [&](ElementId cur) {
+                if (focused_id.is_valid() || !cur.is_valid()) return;
+                auto r = elements_.get(cur);
+                if (!r.has_value()) return;
+                const auto* n = r.value();
+                if ((n->widget.kind == WidgetKind::TextField || n->widget.kind == WidgetKind::TextArea) &&
+                    SoftKeyboard::is_focused(n->widget.key)) {
+                    focused_id = cur;
+                    return;
+                }
+                for (ElementId c : n->children) find_f(c);
+            };
+            find_f(root_);
+            if (focused_id.is_valid()) {
+                if (auto fr = elements_.get(focused_id); fr.has_value()) {
+                    const Rect tf = fr.value()->layout_rect;
+                    const float mw = 236.0f;
+                    const float mh = 38.0f;
+                    float mx = std::clamp(tf.x + (tf.w - mw) * 0.5f, 12.0f, std::max(12.0f, static_cast<float>(viewport_w) - mw - 12.0f));
+                    float my = tf.y - mh - 8.0f;
+                    if (my < 12.0f) my = tf.bottom() + 8.0f;
+                    selection_menu_rect_ = Rect{mx, my, mw, mh};
+                    selection_menu_visible_ = true;
+
+                    const bool is_apple = (compile_time_platform() == TargetPlatform::IOS || compile_time_platform() == TargetPlatform::MacOS);
+                    Color menu_bg = is_apple ? Color::from_rgb(0x2C2C2E) : Color::from_rgb(0x1E222A);
+                    Color menu_border = Color{255, 255, 255, 42};
+                    float rad = is_apple ? 11.0f : 19.0f;
+
+                    snap.commands.push_back(DrawCommand{
+                        .type = DrawCommandType::RoundedRect,
+                        .bounds = selection_menu_rect_,
+                        .radii = CornerRadii::all(rad),
+                        .fill_color = menu_bg,
+                        .border_color = menu_border,
+                        .border_width = 1.0f,
+                        .opacity = 1.0f
+                    });
+
+                    static constexpr const char* kMenuLabels[4] = {"Cut", "Copy", "Paste", "All"};
+                    const float cell_w = mw / 4.0f;
+                    for (int i = 0; i < 4; ++i) {
+                        if (i > 0) {
+                            snap.commands.push_back(DrawCommand{
+                                .type = DrawCommandType::RoundedRect,
+                                .bounds = Rect{mx + cell_w * i, my + 8.0f, 1.0f, mh - 16.0f},
+                                .radii = CornerRadii::all(0.5f),
+                                .fill_color = Color{255, 255, 255, 36},
+                                .opacity = 1.0f
+                            });
+                        }
+                        if (default_font_.is_valid()) {
+                            auto sh = text_engine_.shape_and_rasterize_cached(default_font_, kMenuLabels[i], 13);
+                            float tw = sh.has_value() ? sh.value()->total_width : 28.0f;
+                            float lh = sh.has_value() ? sh.value()->line_height : 15.0f;
+                            float tx = mx + cell_w * i + (cell_w - tw) * 0.5f;
+                            float ty = my + (mh - lh) * 0.5f;
+                            DrawCommand tcmd{
+                                .type = DrawCommandType::GlyphRun,
+                                .bounds = Rect{tx, ty, tw + 2.0f, lh},
+                                .fill_color = Color::from_rgb(0xFFFFFF),
+                                .opacity = 1.0f,
+                                .text = kMenuLabels[i],
+                                .font_size = 13.0f,
+                                .font_bold = true
+                            };
+                            if (sh.has_value()) {
+                                tcmd.glyphs = sh.value()->quads;
+                            }
+                            snap.commands.push_back(std::move(tcmd));
+                        }
+                    }
+                }
+            }
+        }
+
         auto t2 = std::chrono::steady_clock::now();
         last_metrics_.layout_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
         last_metrics_.paint_ms  = std::chrono::duration<float, std::milli>(t2 - t1).count();
@@ -2025,6 +2108,34 @@ void UiPipeline::dispatch_pointer(const PointerEvent& ev) {
         reorder_active_ = false;
         reorder_hold_sec_ = 0.0f;
         last_slide_idx_ = -1;
+
+        // -1) Native Selection Action Menu (Cut | Copy | Paste | All) hit-test BEFORE TextField unfocus!
+        if (selection_menu_visible_ && SoftKeyboard::is_active() && SoftKeyboard::has_selection() &&
+            ev.x >= selection_menu_rect_.x && ev.x <= selection_menu_rect_.right() &&
+            ev.y >= selection_menu_rect_.y && ev.y <= selection_menu_rect_.bottom()) {
+            int idx = static_cast<int>((ev.x - selection_menu_rect_.x) / (selection_menu_rect_.w * 0.25f));
+            idx = std::clamp(idx, 0, 3);
+            if (idx == 0) {
+                // Cut
+                std::string sel = SoftKeyboard::selected_text();
+                if (!sel.empty()) (void)native::Clipboard::copy(sel);
+                SoftKeyboard::backspace();
+            } else if (idx == 1) {
+                // Copy
+                std::string sel = SoftKeyboard::selected_text();
+                if (!sel.empty()) (void)native::Clipboard::copy(sel);
+                SoftKeyboard::set_cursor(SoftKeyboard::selection_end(), true, false);
+            } else if (idx == 2) {
+                // Paste
+                if (auto clip = native::Clipboard::paste(); clip.has_value() && !clip->empty()) {
+                    SoftKeyboard::commit_text(*clip);
+                }
+            } else if (idx == 3) {
+                // Select All
+                SoftKeyboard::select_all();
+            }
+            return;
+        }
 
         // 0) TextField IME focus management: focus tapped TextField, tap-to-cursor, double-tap word select,
         //    or unfocus (hiding keyboard & firing on_focus_exit) if tapped elsewhere.

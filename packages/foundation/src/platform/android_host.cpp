@@ -1246,6 +1246,33 @@ static void call_java_ime_set_text_and_cursor(ANativeActivity* act, const std::s
     env->DeleteLocalRef(ctx_cls);
 }
 
+static void call_java_ime_set_selection(ANativeActivity* act, int start, int end) {
+    if (!act || !act->vm || !act->clazz) return;
+    ScopedJniEnv jni(act->vm);
+    JNIEnv* env = jni.env;
+    if (!env) return;
+    jclass ctx_cls = env->GetObjectClass(act->clazz);
+    jmethodID get_cl = env->GetMethodID(ctx_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jobject cl = get_cl ? env->CallObjectMethod(act->clazz, get_cl) : nullptr;
+    if (cl && !env->ExceptionCheck()) {
+        jclass cl_cls = env->GetObjectClass(cl);
+        jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+        jclass cls = load_android_ime_bridge_class(env, cl, load_cls);
+        if (cls && !env->ExceptionCheck()) {
+            jmethodID mid = env->GetStaticMethodID(cls, "setSelection", "(Landroid/app/Activity;II)V");
+            if (mid && !env->ExceptionCheck()) {
+                env->CallStaticVoidMethod(cls, mid, act->clazz, static_cast<jint>(start), static_cast<jint>(end));
+            }
+            env->DeleteLocalRef(cls);
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cl_cls);
+        env->DeleteLocalRef(cl);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(ctx_cls);
+}
+
 static void call_java_ime_set_cursor(ANativeActivity* act, int pos) {
     if (!act || !act->vm || !act->clazz) return;
     ScopedJniEnv jni(act->vm);
@@ -1998,7 +2025,8 @@ struct AndroidHost {
             .set_muted = [this](bool m) { call_android_video_bool(activity, "setMuted", m); },
             .set_looping = [this](bool l) { call_android_video_bool(activity, "setLooping", l); },
             .set_playback_rate = [this](float r) { call_android_video_float(activity, "setPlaybackRate", r); },
-            .stop = [this]() { call_android_video_void(activity, "stop"); }
+            .stop = [this]() { call_android_video_void(activity, "stop"); },
+            .dispose = [this]() { call_android_video_void(activity, "dispose"); }
         });
         VideoPlayer::instance().set_on_frame_ready([this]() {
             wake_from_any_thread();
@@ -2104,6 +2132,11 @@ struct AndroidHost {
                 }
             }
         );
+        SoftKeyboard::set_selection_handler([this](size_t u16_s, size_t u16_e) {
+            if (activity) {
+                call_java_ime_set_selection(activity, static_cast<int>(u16_s), static_cast<int>(u16_e));
+            }
+        });
 
         // Register Android native FilePicker (multi-file + directory) and OS Notifications backends
         native::FilePicker::set_backend({
@@ -2296,6 +2329,7 @@ struct AndroidHost {
     }
 
     ~AndroidHost() {
+        VideoPlayer::instance().dispose();
         running.store(false, std::memory_order_release);
         if (ticker_thread.joinable()) ticker_thread.join();
         if (wake_pipe[0] >= 0) close(wake_pipe[0]);

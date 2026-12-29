@@ -138,6 +138,11 @@ public:
         s.sync_text_fn = std::move(sync_text_fn);
     }
 
+    static void set_selection_handler(std::function<void(size_t, size_t)> sel_fn) {
+        std::lock_guard<std::mutex> lk(mu());
+        state().selection_fn = std::move(sel_fn);
+    }
+
     static size_t utf8_to_utf16_index(std::string_view utf8, size_t byte_pos) noexcept {
         size_t limit = std::min(byte_pos, utf8.size());
         size_t u16 = 0;
@@ -242,8 +247,9 @@ public:
     }
 
     static void select_word_at(size_t byte_pos) {
+        std::function<void(size_t, size_t)> sfn;
         std::function<void(size_t)> cfn;
-        size_t u16_pos = 0;
+        size_t u16_s = 0, u16_e = 0;
         {
             std::lock_guard<std::mutex> lk(mu());
             auto& s = state();
@@ -267,10 +273,13 @@ public:
             }
             s.selection_anchor = start;
             s.cursor_pos = end;
-            u16_pos = utf8_to_utf16_index(s.text, s.cursor_pos);
+            u16_s = utf8_to_utf16_index(s.text, start);
+            u16_e = utf8_to_utf16_index(s.text, end);
+            sfn = s.selection_fn;
             cfn = s.cursor_fn;
         }
-        if (cfn) cfn(u16_pos);
+        if (sfn) sfn(u16_s, u16_e);
+        else if (cfn) cfn(u16_e);
     }
 
     static bool is_active() noexcept {
@@ -324,16 +333,24 @@ public:
     }
 
     static void select_all() {
-        std::lock_guard<std::mutex> lk(mu());
-        auto& s = state();
-        if (!s.active) return;
-        s.selection_anchor = 0;
-        s.cursor_pos = s.text.size();
+        std::function<void(size_t, size_t)> sfn;
+        size_t u16_e = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu());
+            auto& s = state();
+            if (!s.active) return;
+            s.selection_anchor = 0;
+            s.cursor_pos = s.text.size();
+            u16_e = utf8_to_utf16_index(s.text, s.cursor_pos);
+            sfn = s.selection_fn;
+        }
+        if (sfn) sfn(0, u16_e);
     }
 
     static void set_cursor(size_t byte_pos, bool notify_platform = true, bool extend_selection = false) {
+        std::function<void(size_t, size_t)> sfn;
         std::function<void(size_t)> cfn;
-        size_t u16_pos = 0;
+        size_t u16_s = 0, u16_e = 0;
         {
             std::lock_guard<std::mutex> lk(mu());
             auto& s = state();
@@ -344,12 +361,17 @@ public:
             }
             s.cursor_pos = clamped;
             if (!extend_selection) s.selection_anchor = clamped;
-            if (notify_platform && s.cursor_fn) {
-                cfn = s.cursor_fn;
-                u16_pos = utf8_to_utf16_index(s.text, clamped);
+            if (notify_platform) {
+                size_t a = std::min(s.selection_anchor, s.cursor_pos);
+                size_t b = std::max(s.selection_anchor, s.cursor_pos);
+                u16_s = utf8_to_utf16_index(s.text, a);
+                u16_e = utf8_to_utf16_index(s.text, b);
+                if (a != b && s.selection_fn) sfn = s.selection_fn;
+                else if (s.cursor_fn) cfn = s.cursor_fn;
             }
         }
-        if (cfn) cfn(u16_pos);
+        if (sfn) sfn(u16_s, u16_e);
+        else if (cfn) cfn(u16_e);
     }
 
     static void move_cursor_left(bool extend_selection = false) {
@@ -623,6 +645,7 @@ private:
         std::function<void()> show_fn{};
         std::function<void()> hide_fn{};
         std::function<void(size_t)> cursor_fn{};
+        std::function<void(size_t, size_t)> selection_fn{};
         std::function<void(const std::string&, size_t)> sync_text_fn{};
     };
 

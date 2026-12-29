@@ -55,6 +55,8 @@ public final class Pixel0StreamCache {
     private final ConcurrentHashMap<String, StreamMeta> streams = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Object> inFlightLocks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, List<String>> hlsNextSegments = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> hlsSegToStreamHash = new ConcurrentHashMap<>();
+    private volatile String activeStreamHash = null;
     private final AtomicInteger tokenGen = new AtomicInteger(1);
 
     // Bounded sliding-window RAM cache (evicts oldest chunks automatically)
@@ -106,17 +108,41 @@ public final class Pixel0StreamCache {
         String lower = remoteUrl.toLowerCase(Locale.ROOT);
         boolean isHls = lower.contains(".m3u8");
         if (isHls) {
+            String hash = sha1Hex(remoteUrl);
+            activeStreamHash = hash;
             String enc = Base64.encodeToString(remoteUrl.getBytes(StandardCharsets.UTF_8),
                                                Base64.URL_SAFE | Base64.NO_WRAP);
             return "http://127.0.0.1:" + port + "/hls/playlist.m3u8?u=" + enc;
         }
         String token = "s" + tokenGen.getAndIncrement();
         String hash = sha1Hex(remoteUrl);
+        activeStreamHash = hash;
         File dir = new File(cacheRoot, hash);
         if (!dir.exists()) dir.mkdirs();
         StreamMeta meta = new StreamMeta(remoteUrl, hash, dir);
         streams.put(token, meta);
         return "http://127.0.0.1:" + port + "/vod/" + token + "/video.mp4";
+    }
+
+    public void clearCacheForUrl(String remoteUrl) {
+        if (remoteUrl == null || remoteUrl.isEmpty() || cacheRoot == null) return;
+        String hash = sha1Hex(remoteUrl);
+        synchronized (ramWindow) {
+            ramWindow.entrySet().removeIf(e -> e.getKey().startsWith(hash + "_") || e.getKey().startsWith("hls_" + hash + "_"));
+        }
+        deleteRecursive(new File(cacheRoot, hash));
+        deleteRecursive(new File(cacheRoot, "hls_" + hash));
+    }
+
+    private static void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] children = f.listFiles();
+            if (children != null) {
+                for (File c : children) deleteRecursive(c);
+            }
+        }
+        f.delete();
     }
 
     private void acceptLoop() {
@@ -408,7 +434,9 @@ public final class Pixel0StreamCache {
             }
         }
         // Map each segment -> next 3 segments so continuous playback & seeking both stay prefetched!
+        String streamHash = (activeStreamHash != null) ? activeStreamHash : sha1Hex(baseUrl.toString());
         for (int i = 0; i < segmentUrls.size(); i++) {
+            hlsSegToStreamHash.put(segmentUrls.get(i), streamHash);
             List<String> ahead = new ArrayList<>(3);
             for (int j = 1; j <= 3 && (i + j) < segmentUrls.size(); j++) {
                 ahead.add(segmentUrls.get(i + j));
@@ -444,7 +472,9 @@ public final class Pixel0StreamCache {
     }
 
     private byte[] fetchOrLoadHlsSegment(String segUrl) {
-        String key = "hls_" + sha1Hex(segUrl);
+        String sHash = hlsSegToStreamHash.get(segUrl);
+        if (sHash == null) sHash = (activeStreamHash != null) ? activeStreamHash : "default";
+        String key = "hls_" + sHash + "_" + sha1Hex(segUrl);
         synchronized (ramWindow) {
             byte[] cached = ramWindow.get(key);
             if (cached != null) return cached;
@@ -455,7 +485,7 @@ public final class Pixel0StreamCache {
                 byte[] cached = ramWindow.get(key);
                 if (cached != null) return cached;
             }
-            File dir = new File(cacheRoot, "hls");
+            File dir = new File(cacheRoot, "hls_" + sHash);
             if (!dir.exists()) dir.mkdirs();
             File f = new File(dir, key + ".seg");
             if (f.exists() && f.length() > 0) {
