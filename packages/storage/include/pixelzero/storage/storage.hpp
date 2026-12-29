@@ -6,6 +6,7 @@
 #include "pixelzero/foundation/status.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -35,6 +36,8 @@ public:
     Database& operator=(const Database&) = delete;
 
     Status open(const std::string& path);
+    // Wait for the current statement. Pending operations on this connection
+    // fail once closed, even if the Database is reopened on a different file.
     void close();
 
     Promise<bool> exec_async(Runtime& rt, std::string sql);
@@ -42,8 +45,12 @@ public:
     Promise<bool> migrate_async(Runtime& rt, std::vector<Migration> migrations);
 
 private:
+    struct Connection;
+    std::shared_ptr<Connection> connection();
+    void close_locked();
+
     std::mutex db_mutex_;
-    sqlite3* db_ = nullptr;
+    std::shared_ptr<Connection> connection_;
 };
 
 // Encrypted Key-Value Store (AEAD-encrypted values; backed by Keystore/Keychain key on device)
