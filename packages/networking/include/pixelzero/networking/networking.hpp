@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace pixelzero::networking {
@@ -68,6 +69,25 @@ struct SseEvent {
     std::string data;
 };
 
+// Keep one parser per connection. Only blank-line-terminated events are
+// emitted. Discard the parser at EOF to drop an incomplete last event.
+class SseParser {
+public:
+    std::vector<SseEvent> feed(std::string_view bytes);
+
+private:
+    void process_line(std::string_view line, std::vector<SseEvent>& events);
+    std::string pending_;
+    std::string event_;
+    std::string last_id_;
+    std::string data_;
+    bool has_data_ = false;
+    bool first_line_ = true;
+    bool skip_lf_ = false;
+};
+
+// Convenience for a complete buffer, including a final unterminated event.
+// For arbitrary network reads use SseParser::feed instead.
 std::vector<SseEvent> parse_sse_chunk(std::string_view chunk);
 
 } // namespace pixelzero::networking

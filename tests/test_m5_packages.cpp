@@ -151,6 +151,28 @@ int main() {
     auto sse = networking::parse_sse_chunk("event: update\nid: 7\ndata: hello\n\n");
     assert(sse.size() == 1 && sse[0].event == "update" && sse[0].id == "7" && sse[0].data == "hello");
 
+    assert(networking::parse_sse_chunk("data: final").front().data == "final");
+    networking::SseParser stream;
+    assert(stream.feed("data: he").empty());
+    assert(stream.feed("llo\n").empty());
+    auto hello = stream.feed("\n");
+    assert(hello.size() == 1 && hello.front().data == "hello");
+
+    // Split anywhere, including inside the BOM, a UTF-8 character or a CRLF.
+    const std::string wire = "\xEF\xBB\xBF: ping\r\nid: 7\r\nevent: update\r\n"
+                             "data: क🙂\r\ndata:  hello\r\n\r\nevent: ignored\r\r"
+                             "data\n\nid:\ndata: last\n\ndata: incomplete";
+    for (size_t split = 0; split <= wire.size(); ++split) {
+        networking::SseParser parser;
+        auto events = parser.feed(std::string_view(wire).substr(0, split));
+        auto rest = parser.feed(std::string_view(wire).substr(split));
+        events.insert(events.end(), rest.begin(), rest.end());
+        assert(events.size() == 3);
+        assert(events[0].event == "update" && events[0].data == "क🙂\n hello" && events[0].id == "7");
+        assert(events[1].event == "message" && events[1].data.empty() && events[1].id == "7");
+        assert(events[2].data == "last" && events[2].id.empty());
+    }
+
     std::cout << "[PASS] M5 Opt-In Modular Packages tests passed!\n";
     return 0;
 }
