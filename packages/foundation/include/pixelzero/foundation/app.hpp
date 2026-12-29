@@ -168,6 +168,7 @@ inline void mount_expressive_app(App& app, ExpressiveApp cfg) {
        .window_options(cfg.window);
     if (cfg.on_tick) app.on_tick(std::move(cfg.on_tick));
 
+    Navigator::set_reduced_motion(app.app_theme().reduced_motion());
     Navigator::set_rebuild_callback([&app]() { app.request_rebuild(); });
     if (!cfg.routes.empty()) {
         Navigator::set_routes(std::move(cfg.routes), std::move(cfg.initial_route));
