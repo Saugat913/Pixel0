@@ -534,11 +534,7 @@ void DesktopApplication::force_quit() {
 }
 
 Widget DesktopApplication::wrap_with_title_bar(Widget content) {
-    const auto ui_mode = SystemChrome::active_config().ui_mode.value_or(SystemUiMode::EdgeToEdge);
-    const bool immersive_fs = (ui_mode == SystemUiMode::ImmersiveSticky ||
-                               ui_mode == SystemUiMode::Immersive ||
-                               ui_mode == SystemUiMode::LeanBack);
-    if (active_title_bar_ == TitleBarStyle::NativeOS || immersive_fs ||
+    if (active_title_bar_ == TitleBarStyle::NativeOS ||
         (window_ && window_->mode() != WindowMode::Windowed)) {
         return content;
     }
