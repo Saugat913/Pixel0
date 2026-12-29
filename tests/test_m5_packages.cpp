@@ -46,6 +46,11 @@ int main() {
     assert(loc.layout_direction() == TextDirection::Rtl);
     loc.add_string("en", "greeting", "Hello");
     loc.add_plural("en", "items", {.zero = "No items", .one = "1 item", .other = "{count} items"});
+    loc.add_plural("en", "progress", {.one = "{count} of {count}", .other = "{count}/{count} files"});
+    assert(loc.tr_plural("progress", 1) == "1 of 1");
+    assert(loc.tr_plural("progress", 12345678) == "12345678/12345678 files");
+    loc.add_plural("ar", "adjacent", {.other = "{count}{count}"});
+    assert(loc.tr_plural("adjacent", 0) == "00");
     assert(loc.tr("greeting") == "Hello");
     assert(loc.tr_plural("items", 0) == "No items");
     assert(loc.tr_plural("items", 1) == "1 item");
