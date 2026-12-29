@@ -31,12 +31,17 @@ WorkerPool::~WorkerPool() {
 }
 
 void WorkerPool::enqueue(std::function<void()> task) {
+    (void)try_enqueue(std::move(task));
+}
+
+bool WorkerPool::try_enqueue(std::function<void()> task) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (stop_) return;
+        if (stop_) return false;
         tasks_.push(std::move(task));
     }
     cv_.notify_one();
+    return true;
 }
 
 void WorkerPool::shutdown() {
@@ -110,11 +115,11 @@ Runtime::~Runtime() {
 }
 
 void Runtime::post_to_ui(std::function<void()> fn) {
-    ui_completions_.push(std::move(fn));
+    ui_completions_->push(std::move(fn));
 }
 
 size_t Runtime::pump_ui_events() {
-    return ui_completions_.drain([](std::function<void()> fn) {
+    return ui_completions_->drain([](std::function<void()> fn) {
         if (fn) fn();
     });
 }
