@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -26,40 +28,57 @@ public:
 
     FrameArena(const FrameArena&) = delete;
     FrameArena& operator=(const FrameArena&) = delete;
-    FrameArena(FrameArena&&) noexcept = default;
-    FrameArena& operator=(FrameArena&&) noexcept = default;
+    FrameArena(FrameArena&& other) noexcept : slab_size_(other.slab_size_) {
+        *this = std::move(other);
+    }
+
+    FrameArena& operator=(FrameArena&& other) noexcept {
+        if (this != &other) {
+            // Destroy live objects before releasing their backing storage.
+            reset();
+            slab_size_ = other.slab_size_;
+            slabs_.swap(other.slabs_);
+            destructors_.swap(other.destructors_);
+            current_slab_ = std::exchange(other.current_slab_, 0);
+            total_allocated_ = std::exchange(other.total_allocated_, 0);
+        }
+        return *this;
+    }
 
     [[nodiscard]] void* allocate(size_t bytes, size_t alignment = alignof(std::max_align_t)) {
         if (bytes == 0) bytes = 1;
-        if (alignment < alignof(void*)) alignment = alignof(void*);
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0)
+            throw std::invalid_argument("FrameArena alignment must be a power of two");
+        alignment = std::max(alignment, alignof(void*));
+        const auto limit = std::numeric_limits<size_t>::max();
+        if (bytes > limit - (alignment - 1) || bytes > limit - total_allocated_)
+            throw std::bad_alloc();
 
-        Slab& cur = slabs_[current_slab_];
-        uintptr_t base = reinterpret_cast<uintptr_t>(cur.data.get());
-        uintptr_t ptr = (base + cur.offset + alignment - 1) & ~(alignment - 1);
-        size_t new_offset = static_cast<size_t>(ptr - base) + bytes;
-
-        if (new_offset <= cur.capacity) {
-            cur.offset = new_offset;
+        // Keep used slabs in a prefix. Reuse a later large slab even when
+        // a smaller one comes first, without moving any live allocations.
+        for (size_t i = current_slab_; i < slabs_.size(); ++i) {
+            auto& slab = slabs_[i];
+            void* ptr = slab.data.get() + slab.offset;
+            size_t available = slab.capacity - slab.offset;
+            if (!std::align(alignment, bytes, ptr, available)) continue;
+            slab.offset = slab.capacity - available + bytes;
+            if (i != current_slab_) {
+                ++current_slab_;
+                if (i != current_slab_) std::swap(slabs_[i], slabs_[current_slab_]);
+            }
             total_allocated_ += bytes;
-            return reinterpret_cast<void*>(ptr);
+            return ptr;
         }
 
-        // Advance to next pre-allocated slab or allocate a new one
-        if (current_slab_ + 1 < slabs_.size() && slabs_[current_slab_ + 1].capacity >= bytes + alignment) {
-            ++current_slab_;
-            slabs_[current_slab_].offset = 0;
-        } else {
-            size_t cap = std::max(slab_size_, bytes + alignment);
-            slabs_.push_back(make_slab(cap));
-            current_slab_ = slabs_.size() - 1;
-        }
-
-        Slab& next = slabs_[current_slab_];
-        uintptr_t nbase = reinterpret_cast<uintptr_t>(next.data.get());
-        uintptr_t nptr = (nbase + alignment - 1) & ~(alignment - 1);
-        next.offset = static_cast<size_t>(nptr - nbase) + bytes;
+        slabs_.push_back(make_slab(std::max(slab_size_, bytes + (alignment - 1))));
+        current_slab_ = slabs_.size() - 1;
+        auto& slab = slabs_.back();
+        void* ptr = slab.data.get();
+        size_t available = slab.capacity;
+        std::align(alignment, bytes, ptr, available);
+        slab.offset = slab.capacity - available + bytes;
         total_allocated_ += bytes;
-        return reinterpret_cast<void*>(nptr);
+        return ptr;
     }
 
     template <typename T, typename... Args>
@@ -67,7 +86,11 @@ public:
         void* mem = allocate(sizeof(T), alignof(T));
         T* obj = ::new (mem) T(std::forward<Args>(args)...);
         if constexpr (!std::is_trivially_destructible_v<T>) {
-            destructors_.push_back({obj, [](void* p) { static_cast<T*>(p)->~T(); }});
+            // If growing the registry throws, the constructed object still owns resources.
+            auto destroy = [](T* p) { std::destroy_at(p); };
+            std::unique_ptr<T, decltype(destroy)> guard(obj, destroy);
+            destructors_.push_back({obj, [](void* p) { std::destroy_at(static_cast<T*>(p)); }});
+            guard.release();
         }
         return obj;
     }

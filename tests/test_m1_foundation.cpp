@@ -92,6 +92,28 @@ void test_frame_arena() {
         assert(arena.bytes_used() == 0);
     }
     assert(arena.slab_count() == 1);
+
+    (void)arena.allocate(4000);
+    (void)arena.allocate(4000);
+    for (int frame = 0; frame < 30; ++frame) {
+        arena.reset();
+        (void)arena.allocate(4000);
+        auto* aligned = arena.allocate(12000, 256);
+        assert(reinterpret_cast<uintptr_t>(aligned) % 256 == 0);
+        assert(arena.slab_count() == 3 && arena.bytes_used() == 16000);
+    }
+
+    auto owner = std::make_shared<int>(1);
+    FrameArena destination;
+    (void)destination.create<std::shared_ptr<int>>(owner);
+    (void)arena.create<std::shared_ptr<int>>(owner);
+    destination = std::move(arena);
+    assert(owner.use_count() == 2 && arena.bytes_used() == 0);
+    FrameArena moved(std::move(destination));
+    auto* reused = destination.create<int>(42);
+    assert(*reused == 42);
+    moved.reset();
+    assert(owner.use_count() == 1);
 }
 
 void test_runtime_cross_thread_promise_and_render() {
