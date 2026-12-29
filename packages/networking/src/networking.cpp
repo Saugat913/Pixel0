@@ -1,7 +1,7 @@
 #include "pixelzero/networking/networking.hpp"
 
 #include <chrono>
-#include <sstream>
+#include <utility>
 #include <thread>
 
 namespace pixelzero::networking {
@@ -54,38 +54,52 @@ Promise<HttpResponse> HttpClient::send(Runtime& rt, HttpRequest req, Cancellatio
     }, cancel);
 }
 
-std::vector<SseEvent> parse_sse_chunk(std::string_view chunk) {
+std::vector<SseEvent> SseParser::feed(std::string_view bytes) {
     std::vector<SseEvent> events;
-    SseEvent cur;
-    bool has_data = false;
-
-    std::istringstream iss{std::string(chunk)};
-    std::string line;
-    while (std::getline(iss, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty()) {
-            if (has_data) {
-                events.push_back(cur);
-                cur = SseEvent{};
-                has_data = false;
-            }
-            continue;
-        }
-        if (line.rfind("event:", 0) == 0) {
-            cur.event = line.substr(6);
-            while (!cur.event.empty() && cur.event.front() == ' ') cur.event.erase(cur.event.begin());
-        } else if (line.rfind("id:", 0) == 0) {
-            cur.id = line.substr(3);
-            while (!cur.id.empty() && cur.id.front() == ' ') cur.id.erase(cur.id.begin());
-        } else if (line.rfind("data:", 0) == 0) {
-            std::string d = line.substr(5);
-            if (!d.empty() && d.front() == ' ') d.erase(d.begin());
-            if (has_data) cur.data.push_back('\n');
-            cur.data += d;
-            has_data = true;
+    for (char ch : bytes) {
+        if (std::exchange(skip_lf_, false) && ch == '\n') continue;
+        if (ch == '\n' || ch == '\r') {
+            skip_lf_ = ch == '\r';
+            process_line(pending_, events);
+            pending_.clear();
+        } else {
+            pending_.push_back(ch);
         }
     }
-    if (has_data) events.push_back(cur);
+    return events;
+}
+
+void SseParser::process_line(std::string_view line, std::vector<SseEvent>& events) {
+    if (std::exchange(first_line_, false) && line.starts_with("\xEF\xBB\xBF"))
+        line.remove_prefix(3);
+    if (line.empty()) {
+        if (has_data_) {
+            events.push_back({event_.empty() ? "message" : event_, last_id_, std::move(data_)});
+            data_.clear();
+            has_data_ = false;
+        }
+        event_.clear();
+        return;
+    }
+    const auto colon = line.find(':');
+    const auto field = line.substr(0, colon);
+    auto value = colon == std::string_view::npos ? std::string_view{} : line.substr(colon + 1);
+    if (value.starts_with(' ')) value.remove_prefix(1);
+    if (field == "event") {
+        event_ = value;
+    } else if (field == "id" && value.find('\0') == std::string_view::npos) {
+        last_id_ = value;
+    } else if (field == "data") {
+        if (has_data_) data_.push_back('\n');
+        data_ += value;
+        has_data_ = true;
+    }
+}
+
+std::vector<SseEvent> parse_sse_chunk(std::string_view chunk) {
+    SseParser parser;
+    auto events = parser.feed(chunk);
+    for (auto& event : parser.feed("\n\n")) events.push_back(std::move(event));
     return events;
 }
 
