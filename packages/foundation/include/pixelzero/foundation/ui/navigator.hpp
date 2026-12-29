@@ -33,7 +33,7 @@ struct RouteArgs {
 using RouteWidgetBuilder = std::function<Widget(const RouteArgs&)>;
 using ResultCallback     = std::function<void(std::any)>;
 
-// Hero Shared-Element Transition Registry (records screen-space bounds so 300ms EaseInOut transitions morph smoothly!)
+// Hero Shared-Element Transition Registry (records screen-space bounds so 260ms ease-out transitions morph smoothly!)
 struct HeroSnapshot {
     Rect bounds{};
     float corner_radius = 0.0f;
@@ -70,7 +70,7 @@ private:
 };
 
 // Global Flutter-style Navigator managing both Screen Route Stack and Imperative Modal Overlay Stack
-// with Apple-style 300ms EaseInOut route/sheet transitions and Hero shared-element morphing!
+// with 260ms ease-out route/sheet transitions and Hero shared-element morphing!
 class Navigator {
 public:
     struct RouteEntry {
@@ -91,6 +91,12 @@ public:
         return nav;
     }
 
+    static void set_reduced_motion(bool enabled) noexcept {
+        auto& n = instance();
+        n.reduced_motion_ = enabled;
+        if (enabled) n.route_anim_elapsed_ = n.modal_anim_elapsed_ = kTransitionDuration;
+    }
+
     static void set_rebuild_callback(std::function<void()> cb) {
         instance().rebuild_cb_ = std::move(cb);
     }
@@ -109,14 +115,14 @@ public:
         push(std::move(initial_route));
     }
 
-    // Push a named route with optional typed data & return-value callback (300ms EaseInOut slide + Hero!)
+    // Push a named route with optional typed data & return-value callback (260ms ease-out slide + Hero!)
     static void push(std::string route_name, std::any data = {}, ResultCallback on_result = {}) {
         auto& n = instance();
         auto it = n.routes_.find(route_name);
         if (it == n.routes_.end()) return;
         if (!n.stack_.empty()) {
             HeroRegistry::snapshot_for_transition();
-            n.route_anim_elapsed_ = 0.0f;
+            n.route_anim_elapsed_ = n.reduced_motion_ ? kTransitionDuration : 0.0f;
             n.route_anim_dir_ = 1;
         }
         n.stack_.push_back(RouteEntry{
@@ -133,7 +139,7 @@ public:
         auto& n = instance();
         if (!n.stack_.empty()) {
             HeroRegistry::snapshot_for_transition();
-            n.route_anim_elapsed_ = 0.0f;
+            n.route_anim_elapsed_ = n.reduced_motion_ ? kTransitionDuration : 0.0f;
             n.route_anim_dir_ = 1;
         }
         n.stack_.push_back(RouteEntry{
@@ -150,7 +156,7 @@ public:
         auto it = n.routes_.find(route_name);
         if (it == n.routes_.end()) return;
         HeroRegistry::snapshot_for_transition();
-        n.route_anim_elapsed_ = 0.0f;
+        n.route_anim_elapsed_ = n.reduced_motion_ ? kTransitionDuration : 0.0f;
         n.route_anim_dir_ = 1;
         if (!n.stack_.empty()) n.stack_.pop_back();
         n.stack_.push_back(RouteEntry{
@@ -169,7 +175,7 @@ public:
         auto it = n.routes_.find(route_name);
         if (it == n.routes_.end()) return;
         HeroRegistry::snapshot_for_transition();
-        n.route_anim_elapsed_ = 0.0f;
+        n.route_anim_elapsed_ = n.reduced_motion_ ? kTransitionDuration : 0.0f;
         n.route_anim_dir_ = -1;
         while (!n.stack_.empty() && (!predicate || !predicate(n.stack_.back().name))) {
             n.stack_.pop_back();
@@ -197,7 +203,7 @@ public:
         }
         if (n.stack_.size() > 1) {
             HeroRegistry::snapshot_for_transition();
-            n.route_anim_elapsed_ = 0.0f;
+            n.route_anim_elapsed_ = n.reduced_motion_ ? kTransitionDuration : 0.0f;
             n.route_anim_dir_ = -1;
             auto cb = std::move(n.stack_.back().on_result);
             n.stack_.pop_back();
@@ -284,16 +290,16 @@ public:
     static void push_modal(std::string tag, std::function<Widget()> builder, ResultCallback on_result = {}) {
         auto& n = instance();
         HeroRegistry::snapshot_for_transition();
-        n.modal_anim_elapsed_ = 0.0f;
+        n.modal_anim_elapsed_ = n.reduced_motion_ ? kTransitionDuration : 0.0f;
         n.modals_.push_back(ModalEntry{std::move(tag), std::move(builder), std::move(on_result)});
         n.notify();
     }
 
-    // Trigger a 300ms EaseInOut content transition (e.g. when switching tabs or Now Playing modes!)
+    // Trigger a 260ms ease-out content transition (e.g. when switching tabs or Now Playing modes!)
     static void trigger_tab_transition() {
         auto& n = instance();
         HeroRegistry::snapshot_for_transition();
-        n.route_anim_elapsed_ = 0.0f;
+        n.route_anim_elapsed_ = n.reduced_motion_ ? kTransitionDuration : 0.0f;
         n.route_anim_dir_ = 0; // pure smooth fade + slight upward glide
         n.notify();
     }
@@ -311,7 +317,7 @@ public:
         } else if (n.route_anim_elapsed_ < kTransitionDuration) {
             u = std::clamp(n.route_anim_elapsed_ / kTransitionDuration, 0.0f, 1.0f);
         }
-        return Curves::ease_in_out().transform(u);
+        return Curves::ease_out().transform(u);
     }
 
     static void set_toast(std::function<Widget(float)> builder, float duration_sec = 2.0f, Curve curve = Curves::ease_out_back()) {
@@ -339,7 +345,7 @@ public:
                static_cast<bool>(n.toast_builder_);
     }
 
-    // Advances 300ms Apple EaseInOut route/modal transitions + auto-dismissing toast timer
+    // Advances 260ms ease-out route/modal transitions + auto-dismissing toast timer
     static bool tick(float dt_sec) {
         auto& n = instance();
         float clamped_dt = std::clamp(dt_sec, 0.001f, 0.05f);
@@ -378,7 +384,7 @@ public:
         return 1.0f;
     }
 
-    // Build current active route widget with Apple-style 300ms EaseInOut slide/fade transition
+    // Build current active route widget with 260ms ease-out slide/fade transition
     [[nodiscard]] static Widget build_active_route() {
         auto& n = instance();
         if (n.stack_.empty()) {
@@ -387,21 +393,21 @@ public:
         const auto& top = n.stack_.back();
         Widget w = top.builder(top.args);
         if (n.route_anim_elapsed_ < kTransitionDuration) {
-            float t = Curves::ease_in_out().transform(
+            float t = Curves::ease_out().transform(
                 std::clamp(n.route_anim_elapsed_ / kTransitionDuration, 0.0f, 1.0f));
             if (n.route_anim_dir_ > 0) {
-                w.translate_x += (1.0f - t) * 110.0f;
+                w.translate_x += (1.0f - t) * 32.0f;
             } else if (n.route_anim_dir_ < 0) {
-                w.translate_x -= (1.0f - t) * 60.0f;
+                w.translate_x -= (1.0f - t) * 22.0f;
             } else {
-                w.translate_y += (1.0f - t) * 10.0f;
+                w.translate_y += (1.0f - t) * 6.0f;
             }
-            w.opacity *= (0.35f + 0.65f * t);
+            w.opacity *= (0.58f + 0.42f * t);
         }
         return w;
     }
 
-    // Build active modal overlays & toasts on top of the app chrome (300ms EaseInOut sheet rise!)
+    // Build active modal overlays & toasts on top of the app chrome (260ms ease-out sheet rise!)
     // IMPORTANT: Always keep a stable Stack("navigator_overlay_host") root so showing/dismissing
     // toasts or modals NEVER changes the root WidgetKind and NEVER resets screen scroll/element state!
     [[nodiscard]] static Widget wrap_with_overlays(Widget base) {
@@ -411,14 +417,14 @@ public:
         for (size_t i = 0; i < n.modals_.size(); ++i) {
             Widget mw = n.modals_[i].builder();
             if (i + 1 == n.modals_.size() && n.modal_anim_elapsed_ < kTransitionDuration) {
-                float t = Curves::ease_in_out().transform(
+                float t = Curves::ease_out().transform(
                     std::clamp(n.modal_anim_elapsed_ / kTransitionDuration, 0.0f, 1.0f));
                 mw.opacity *= std::clamp(0.15f + 0.85f * t, 0.0f, 1.0f);
                 // Slide the sheet child smoothly up from bottom while keeping scrim pinned!
                 if (mw.kind == WidgetKind::Stack && mw.children.size() >= 2) {
-                    mw.children.back().translate_y += (1.0f - t) * 320.0f;
+                    mw.children.back().translate_y += (1.0f - t) * 56.0f;
                 } else {
-                    mw.translate_y += (1.0f - t) * 240.0f;
+                    mw.translate_y += (1.0f - t) * 40.0f;
                 }
             }
             layers.push_back(std::move(mw));
@@ -501,7 +507,8 @@ public:
     }
 
 private:
-    static constexpr float kTransitionDuration = 0.30f; // Apple standard 300ms EaseInOut
+    static constexpr float kTransitionDuration = 0.26f;
+    bool reduced_motion_ = false;
 
     void notify() {
         if (rebuild_cb_) rebuild_cb_();

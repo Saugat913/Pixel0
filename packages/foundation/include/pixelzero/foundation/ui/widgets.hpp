@@ -12,6 +12,7 @@
 #include "pixelzero/foundation/ui/layout.hpp"
 #include "pixelzero/foundation/ui/theme.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -105,13 +106,14 @@ struct Widget {
     bool animate_opacity = false;          // Smooth 400ms cubic-bezier opacity & scale transition on keyed widgets
     float slider_value = 0.0f;
     float slider_track_height = 0.0f;              // 0 = default 6dp track
-    float slider_thumb_size = 0.0f;                // 0 = default 26x18 pill; >0 = circular thumb diameter
+    float slider_thumb_size = 0.0f;                // 0 = default 22dp circle; >0 = circular thumb diameter
     bool slider_wavy = false;              // Material 3 Expressive sine-wave progress bar
     bool slider_wave_active = false;       // Animates sine-wave amplitude when playing
     bool icon_spin = false;                // Smooth GPU-rotated VectorIcon (e.g. Lucide loader)
     float sliding_indicator_pos = -1.0f;   // For spring-sliding tab/segment pill in [0, N-1]
     uint32_t sliding_indicator_count = 0;
     Color sliding_active_color = Color::from_rgb(0xFA2D48);
+    Color sliding_inactive_color = Color::from_rgb(0xAEAEB2);
     float karaoke_progress = -1.0f;        // [0..1] live karaoke sweep progress when >= 0
     bool blocks_hit_test = false;          // Z-index modal barrier: stops events reaching lower Stack siblings!
     bool draggable_sheet = false;          // Drag down to dismiss / up to expand sheet!
@@ -119,6 +121,7 @@ struct Widget {
     bool reorderable_list = false;         // DraggableList: enables live drag-and-drop reordering of DraggableListItems
     bool draggable_list_item = false;      // DraggableListItem: marks a child eligible for drag reordering
     bool scroll_horizontal = false;
+    bool scroll_shrink_wrap = false;
     bool scroll_is_refreshing = false;     // Pull-to-refresh active fetch state
     std::function<void()> on_refresh{};    // Pull-to-refresh trigger callback
     bool checked = false;
@@ -235,10 +238,12 @@ struct BottomNavBarProps {
     std::string key{};
     std::vector<BottomNavItem> items{};
     size_t active_index = 0;
-    Color active_color = Color::from_rgb(0xFF9F0A);
-    Color inactive_color = Color::from_rgb(0xC7C7CC);
-    GlassStyle glass = GlassStyle::regular(true);
+    // Alpha zero inherits the corresponding palette role.
+    Color active_color{0, 0, 0, 0};
+    Color inactive_color{0, 0, 0, 0};
+    GlassStyle glass = GlassStyle::none();
     std::function<void(size_t)> on_select{};
+    ControlPalette palette = ControlPalette::for_mode(true);
 };
 
 struct CircularProgressProps {
@@ -355,6 +360,7 @@ struct ScrollProps {
     std::vector<Widget> children{};
     std::function<void(float)> on_scroll{};
     std::function<void()> on_refresh{};
+    bool shrink_wrap = false; // Size to content, up to the available scroll extent.
 };
 
 struct OverlayProps {
@@ -715,8 +721,12 @@ inline Widget CircularProgress(CircularProgressProps p) {
 
 inline Widget GestureDetector(GestureCallbacks cbs, Widget child, std::string key = {});
 
-// iOS 26/27 Floating Liquid Glass Pill BottomNavigationBar
+// Equal tab slots keep drag selection, the indicator and labels aligned.
 inline Widget BottomNavigationBar(BottomNavBarProps p) {
+    if (p.items.empty()) return SizedBox({.height = 0.0f});
+    p.active_index = std::min(p.active_index, p.items.size() - 1);
+    if (!p.active_color.a) p.active_color = p.palette.accent;
+    if (!p.inactive_color.a) p.inactive_color = p.palette.muted;
     std::vector<Widget> tabs;
     tabs.reserve(p.items.size());
     for (size_t i = 0; i < p.items.size(); ++i) {
@@ -730,9 +740,9 @@ inline Widget BottomNavigationBar(BottomNavBarProps p) {
                     GestureCallbacks{.on_tap = [on_select, i]() { if (on_select) on_select(i); }},
                     Container({
                         .key = "nav_tab_" + std::to_string(i),
-                        .height = 54.0f,
+                        .height = 56.0f,
                         .padding = EdgeInsets::symmetric(4.0f, 6.0f),
-                        .corner_radius = 27.0f,
+                        .corner_radius = 16.0f,
                         .children = {
                             Center(Column({
                                 .gap = 3.0f,
@@ -740,7 +750,8 @@ inline Widget BottomNavigationBar(BottomNavBarProps p) {
                                 .cross_axis = CrossAxisAlignment::Center,
                                 .children = {
                                     Icon(p.items[i].icon, {.size = 21.0f, .stroke_width = active ? 2.2f : 1.8f, .color = fg}),
-                                    Text(p.items[i].label, {.font_size = 10.5f, .weight = active ? FontWeight::Bold : FontWeight::Regular, .color = fg})
+                                    Text(p.items[i].label, {.font_size = 12.5f, .weight = active ? FontWeight::Bold : FontWeight::Medium,
+                                          .color = fg, .overflow = TextOverflow::Ellipsis, .max_lines = 1})
                                 }
                             }))
                         }
@@ -750,26 +761,29 @@ inline Widget BottomNavigationBar(BottomNavBarProps p) {
         }));
     }
 
-    float nav_bottom_pad = std::max(14.0f, PlatformInsets::get().bottom + 4.0f);
+    const auto insets = PlatformInsets::get();
     return Padding({
-        .padding = EdgeInsets{.left = 16.0f, .top = 6.0f, .right = 16.0f, .bottom = nav_bottom_pad},
+        .padding = EdgeInsets{.left = insets.left + 12.0f, .top = 8.0f, .right = insets.right + 12.0f,
+                              .bottom = std::max(12.0f, insets.bottom + 4.0f)},
         .children = {
             Widget{
                 .kind = WidgetKind::Container,
                 .key = p.key.empty() ? "bottom_nav_glass" : p.key,
                 .height = 66.0f,
                 .padding = EdgeInsets::symmetric(6.0f, 5.0f),
-                .corner_radius = 33.0f,
+                .corner_radius = 22.0f,
                 .border_width = 1.0f,
                 .sliding_indicator_pos = static_cast<float>(p.active_index),
                 .sliding_indicator_count = static_cast<uint32_t>(p.items.size()),
                 .sliding_active_color = p.active_color,
-                .border_color = Color{255, 255, 255, 68},
+                .sliding_inactive_color = p.inactive_color,
+                .background_color = p.palette.panel,
+                .foreground_color = p.active_color.with_alpha(32),
+                .border_color = p.palette.edge,
                 .glass = p.glass,
                 .on_slide_select = std::move(p.on_select),
                 .children = {
                     Row({
-                        .gap = 2.0f,
                         .main_axis = MainAxisAlignment::SpaceEvenly,
                         .cross_axis = CrossAxisAlignment::Center,
                         .children = std::move(tabs)
@@ -888,9 +902,9 @@ inline Widget TextField(TextFieldProps p) {
         .key = std::move(p.key),
         .text = std::move(p.text),
         .width = p.width,
-        .height = p.multiline ? 88.0f : 46.0f,
+        .height = p.multiline ? 96.0f : 50.0f,
         .padding = EdgeInsets::symmetric(18.0f, 12.0f),
-        .corner_radius = p.multiline ? 20.0f : 23.0f,
+        .corner_radius = 15.0f,
         .border_width = is_focused ? 1.6f : 1.1f,
         .focused = is_focused,
         .secure = p.secure,
@@ -932,12 +946,11 @@ inline Widget Switch(ToggleProps p) {
         .kind = WidgetKind::Switch,
         .key = std::move(p.key),
         .text = std::move(p.label),
-        .width = 58.0f,
+        .width = 50.0f,
         .height = 30.0f,
         .corner_radius = 15.0f,
         .checked = p.value,
         .relayout_boundary = true,
-        .glass = GlassStyle::frosted(12.0f),
         .gestures = GestureCallbacks{.on_tap = std::move(p.on_tap)}
     };
 }
@@ -948,8 +961,8 @@ inline Widget Slider(SliderProps p) {
         .kind = WidgetKind::Slider,
         .key = std::move(p.key),
         .width = p.width,
-        .height = p.height.value_or(34.0f),
-        .slider_value = std::clamp(p.value, 0.0f, 1.0f),
+        .height = p.height.value_or(44.0f),
+        .slider_value = std::isfinite(p.value) ? std::clamp(p.value, 0.0f, 1.0f) : 0.0f,
         .slider_track_height = p.track_height.value_or(0.0f),
         .slider_thumb_size = p.thumb_size.value_or(0.0f),
         .slider_wavy = p.wavy,
@@ -975,6 +988,7 @@ inline Widget ScrollView(ScrollProps p) {
         .scroll_to_child_lead = p.scroll_to_child_lead,
         .scroll_to_child_center = p.scroll_to_child_center,
         .scroll_horizontal = p.horizontal,
+        .scroll_shrink_wrap = p.shrink_wrap,
         .scroll_is_refreshing = p.is_refreshing,
         .on_refresh = std::move(p.on_refresh),
         .cross_axis = p.horizontal ? CrossAxisAlignment::Start : CrossAxisAlignment::Stretch,

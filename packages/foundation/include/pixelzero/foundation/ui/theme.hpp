@@ -2,6 +2,7 @@
 
 #include "pixelzero/foundation/render/glass.hpp"
 
+#include <cmath>
 #include <cstdint>
 
 namespace pixelzero {
@@ -18,7 +19,7 @@ struct ColorScheme {
 
     static constexpr ColorScheme expressive_light() noexcept {
         return ColorScheme{
-            .primary           = Color::from_rgb(0x4F46E5),
+            .primary           = Color::from_rgb(0x5145CD),
             .on_primary        = Color::from_rgb(0xFFFFFF),
             .surface           = Color::from_rgb(0xF8F9FC),
             .surface_container = Color::from_rgb(0xEEF1F8),
@@ -31,7 +32,7 @@ struct ColorScheme {
 
     static constexpr ColorScheme expressive_dark() noexcept {
         return ColorScheme{
-            .primary           = Color::from_rgb(0x818CF8),
+            .primary           = Color::from_rgb(0xB3AEFF),
             .on_primary        = Color::from_rgb(0x0F172A),
             .surface           = Color::from_rgb(0x0B0F19),
             .surface_container = Color::from_rgb(0x161D2F),
@@ -52,6 +53,24 @@ struct ColorScheme {
             .outline           = Color::from_rgb(0x0F172A),
             .error             = Color::from_rgb(0x991B1B),
             .on_error          = Color::from_rgb(0xFFFFFF)
+        };
+    }
+};
+
+// Composite widgets take this by value so separate windows can use distinct
+// palettes. Pass .palette = theme.controls() to share an application accent.
+struct ControlPalette {
+    Color panel, well, text, muted, edge, accent, on_accent;
+
+    static constexpr ControlPalette for_mode(bool dark) noexcept {
+        return dark ? ControlPalette{
+            Color::from_rgb(0x1C2332), Color::from_rgb(0x293347), Color::from_rgb(0xF3F5FE),
+            Color::from_rgb(0xB6C2D6), Color::from_rgb(0x384459), Color::from_rgb(0xB3AEFF),
+            Color::from_rgb(0x171532)
+        } : ControlPalette{
+            Color::from_rgb(0xFFFFFF), Color::from_rgb(0xE9EDF5), Color::from_rgb(0x16223B),
+            Color::from_rgb(0x53627A), Color::from_rgb(0xD7DEEA), Color::from_rgb(0x5145CD),
+            Color::from_rgb(0xFFFFFF)
         };
     }
 };
@@ -111,9 +130,36 @@ struct ExpressiveTheme {
     // Floating control layer defaults to Liquid Glass
     GlassStyle app_bar_glass = GlassStyle::frosted(20.0f);
     GlassStyle tab_bar_glass = GlassStyle::frosted(22.0f);
-    GlassStyle fab_glass = GlassStyle::tinted(Color::from_rgb(0x4F46E5), 0.35f, 18.0f);
+    GlassStyle fab_glass = GlassStyle::tinted(Color::from_rgb(0x5145CD), 0.35f, 18.0f);
     GlassStyle sheet_glass = GlassStyle::frosted(26.0f);
     GlassStyle dialog_glass = GlassStyle::frosted(24.0f);
+
+    [[nodiscard]] bool reduced_motion() const noexcept {
+        return motion.reduce_motion || accessibility.reduce_motion;
+    }
+
+    [[nodiscard]] ControlPalette controls() const noexcept {
+        auto palette = ControlPalette::for_mode(colors.surface.r + colors.surface.g + colors.surface.b < 384);
+        palette.accent = colors.primary;
+        palette.on_accent = colors.on_primary;
+        palette.text = colors.on_surface;
+        palette.edge = colors.outline;
+        return palette;
+    }
+
+    // Choose an opaque brand color with sufficient contrast on the app surface.
+    [[nodiscard]] ExpressiveTheme with_accent(Color accent) const {
+        ExpressiveTheme result = *this;
+        auto linear = [](uint8_t c) {
+            float x = c / 255.0f;
+            return x <= 0.04045f ? x / 12.92f : std::pow((x + 0.055f) / 1.055f, 2.4f);
+        };
+        float y = 0.2126f * linear(accent.r) + 0.7152f * linear(accent.g) + 0.0722f * linear(accent.b);
+        result.colors.primary = accent;
+        result.colors.on_primary = Color::from_rgb(y > 0.17913f ? 0x000000 : 0xFFFFFF);
+        result.fab_glass.tint_color = accent;
+        return result;
+    }
 
     static ExpressiveTheme light() {
         return ExpressiveTheme{};
@@ -124,7 +170,7 @@ struct ExpressiveTheme {
         t.colors = ColorScheme::expressive_dark();
         t.app_bar_glass = GlassStyle::tinted(Color::from_rgb(0x161D2F), 0.32f, 22.0f);
         t.tab_bar_glass = GlassStyle::tinted(Color::from_rgb(0x161D2F), 0.36f, 22.0f);
-        t.fab_glass = GlassStyle::tinted(Color::from_rgb(0x818CF8), 0.38f, 18.0f);
+        t.fab_glass = GlassStyle::tinted(Color::from_rgb(0xB3AEFF), 0.38f, 18.0f);
         return t;
     }
 };
