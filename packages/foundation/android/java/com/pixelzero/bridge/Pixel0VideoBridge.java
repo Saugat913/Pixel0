@@ -33,7 +33,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class Pixel0VideoBridge {
     private static final int MAX_CAPTURE_DIM = 720;
-    private static volatile int sAdaptiveMaxDim = MAX_CAPTURE_DIM;
 
     private static HandlerThread sGlThread;
     private static Handler sGlHandler;
@@ -192,6 +191,12 @@ public final class Pixel0VideoBridge {
                     emitMetrics();
                 });
 
+                mp.setOnSeekCompleteListener(player -> {
+                    if (gen != sSessionGen) return;
+                    sBuffering = false;
+                    emitMetrics();
+                });
+
                 mp.setOnPreparedListener(player -> {
                     if (gen != sSessionGen) return;
                     sPrepared = true;
@@ -260,7 +265,8 @@ public final class Pixel0VideoBridge {
             try {
                 int ms = Math.max(0, Math.round(posSec * 1000.0f));
                 if (Build.VERSION.SDK_INT >= 26) {
-                    sPlayer.seekTo(ms, MediaPlayer.SEEK_CLOSEST);
+                    // SEEK_PREVIOUS_SYNC lands cleanly on an IDR keyframe (prevents P/B-frame green corruption on HLS/H.264)
+                    sPlayer.seekTo(ms, MediaPlayer.SEEK_PREVIOUS_SYNC);
                 } else {
                     sPlayer.seekTo(ms);
                 }
@@ -375,7 +381,6 @@ public final class Pixel0VideoBridge {
         sFramePending.set(false);
         if (sSurfaceTex == null || sEglDisplay == EGL14.EGL_NO_DISPLAY) return;
         try {
-            long t0 = System.nanoTime();
             sSurfaceTex.updateTexImage();
             sSurfaceTex.getTransformMatrix(sTexMtx);
 
@@ -384,11 +389,13 @@ public final class Pixel0VideoBridge {
             int tw = vw;
             int th = vh;
             int maxSide = Math.max(vw, vh);
-            int limit = sAdaptiveMaxDim;
-            if (maxSide > limit) {
-                float scale = (float) limit / (float) maxSide;
-                tw = Math.max(2, (Math.round(vw * scale) & ~1));
-                th = Math.max(2, (Math.round(vh * scale) & ~1));
+            if (maxSide > MAX_CAPTURE_DIM) {
+                float scale = (float) MAX_CAPTURE_DIM / (float) maxSide;
+                tw = Math.max(8, (Math.round(vw * scale) & ~7));
+                th = Math.max(8, (Math.round(vh * scale) & ~7));
+            } else {
+                tw = Math.max(8, (tw & ~7));
+                th = Math.max(8, (th & ~7));
             }
             ensureFbo(tw, th);
             ByteBuffer rb = sReadBufs[sReadBufIdx];
@@ -396,6 +403,7 @@ public final class Pixel0VideoBridge {
 
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, sFbo);
             GLES20.glViewport(0, 0, sCapW, sCapH);
+            GLES20.glPixelStorei(GLES20.GL_PACK_ALIGNMENT, 1);
             GLES20.glUseProgram(sProgram);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, sOesTex);
@@ -413,12 +421,6 @@ public final class Pixel0VideoBridge {
             rb.rewind();
             GLES20.glReadPixels(0, 0, sCapW, sCapH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, rb);
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
-
-            // Adaptive downscale if GPU readback exceeds 14ms so decoder never drops frames
-            long readMs = (System.nanoTime() - t0) / 1_000_000L;
-            if (readMs > 14 && sAdaptiveMaxDim > 480) {
-                sAdaptiveMaxDim = 540;
-            }
 
             sFpsFrameCount++;
             long now = System.nanoTime();

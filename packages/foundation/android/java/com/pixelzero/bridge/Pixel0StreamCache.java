@@ -40,10 +40,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  * - Prefetches upcoming chunks/HLS segments in parallel so playback never stalls on slow origins.
  */
 public final class Pixel0StreamCache {
-    private static final int CHUNK_SIZE = 512 * 1024;          // 512 KB chunks
-    private static final int MAX_RAM_CHUNKS = 16;              // ~8 MB sliding RAM window (~10s of 1080p)
-    private static final int PREFETCH_AHEAD_CHUNKS = 6;        // ~3 MB proactive lookahead
-    private static final long MAX_DISK_CACHE_BYTES = 150L * 1024L * 1024L; // 150 MB disk cap
+    private static final int CHUNK_SIZE = 2 * 1024 * 1024;      // 2 MB chunks (4x fewer TLS handshakes for 1080p60)
+    private static final int MAX_RAM_CHUNKS = 12;              // ~24 MB sliding RAM window (~10-15s of 1080p60)
+    private static final int PREFETCH_AHEAD_CHUNKS = 8;        // 16 MB proactive lookahead across 4 workers
+    private static final long MAX_DISK_CACHE_BYTES = 300L * 1024L * 1024L; // 300 MB persistent LRU disk cap
 
     private static final Pixel0StreamCache INSTANCE = new Pixel0StreamCache();
 
@@ -51,9 +51,10 @@ public final class Pixel0StreamCache {
     private int port = 0;
     private File cacheRoot;
     private final ExecutorService clientPool = Executors.newCachedThreadPool();
-    private final ExecutorService prefetchPool = Executors.newFixedThreadPool(3);
+    private final ExecutorService prefetchPool = Executors.newFixedThreadPool(4);
     private final ConcurrentHashMap<String, StreamMeta> streams = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Object> inFlightLocks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, List<String>> hlsNextSegments = new ConcurrentHashMap<>();
     private final AtomicInteger tokenGen = new AtomicInteger(1);
 
     // Bounded sliding-window RAM cache (evicts oldest chunks automatically)
@@ -350,7 +351,13 @@ public final class Pixel0StreamCache {
             return;
         }
 
-        // HLS media segment (.ts / .aac / .m4s): serve via sliding RAM window + disk cache!
+        // HLS media segment (.ts / .aac / .m4s): prefetch next 3 segments on-the-fly as playhead moves or seeks!
+        List<String> nextSegs = hlsNextSegments.get(remoteUrl);
+        if (nextSegs != null) {
+            for (final String nextUrl : nextSegs) {
+                prefetchPool.submit(() -> fetchOrLoadHlsSegment(nextUrl));
+            }
+        }
         byte[] seg = fetchOrLoadHlsSegment(remoteUrl);
         if (seg == null) {
             writeSimpleError(out, 502, "Segment fetch failed");
@@ -399,6 +406,14 @@ public final class Pixel0StreamCache {
                     sb.append(line).append('\n');
                 }
             }
+        }
+        // Map each segment -> next 3 segments so continuous playback & seeking both stay prefetched!
+        for (int i = 0; i < segmentUrls.size(); i++) {
+            List<String> ahead = new ArrayList<>(3);
+            for (int j = 1; j <= 3 && (i + j) < segmentUrls.size(); j++) {
+                ahead.add(segmentUrls.get(i + j));
+            }
+            if (!ahead.isEmpty()) hlsNextSegments.put(segmentUrls.get(i), ahead);
         }
         // Proactively prefetch first 3 HLS segments so playback begins immediately with zero stall
         for (int i = 0; i < Math.min(3, segmentUrls.size()); i++) {
