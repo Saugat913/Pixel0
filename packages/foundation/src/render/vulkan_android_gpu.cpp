@@ -170,9 +170,22 @@ struct VulkanAndroidGpu::Impl {
     std::unordered_map<GpuGlyphKey, GpuGlyphInfo, GpuGlyphKeyHash> glyph_cache;
     std::unordered_map<std::string, GpuImageTex> image_cache;
     std::unordered_map<std::string, GpuImageTex> complex_text_cache;
-    GpuImageTex video_tex{};
+    struct PendingVideoUpload {
+        bool valid = false;
+        VkBuffer staging_buf = VK_NULL_HANDLE;
+        VkImage dst_img = VK_NULL_HANDLE;
+        uint32_t width = 0;
+        uint32_t height = 0;
+    };
+    std::array<GpuImageTex, kMaxFrames> video_tex{};
+    std::array<VkBuffer, kMaxFrames> video_staging{};
+    std::array<VkDeviceMemory, kMaxFrames> video_staging_mem{};
+    std::array<void*, kMaxFrames> video_staging_mapped{};
+    std::array<VkDeviceSize, kMaxFrames> video_staging_cap{};
+    size_t last_video_slot = 0;
     uint64_t video_tex_seq = 0;
     std::vector<uint8_t> video_scratch_rgba;
+    PendingVideoUpload pending_video_upload{};
     std::vector<PendingUpload> pending_uploads;
     uint32_t uploads_this_frame = 0;
     uint64_t frame_counter = 0;
@@ -965,46 +978,62 @@ struct VulkanAndroidGpu::Impl {
             uint64_t new_seq = 0;
             uint32_t vw = 0, vh = 0;
             if (VideoPlayer::instance().copy_frame_if_newer(video_tex_seq, new_seq, vw, vh, video_scratch_rgba)) {
-                if (video_tex.img == VK_NULL_HANDLE || video_tex.width != vw || video_tex.height != vh) {
-                    if (video_tex.img != VK_NULL_HANDLE) {
-                        retire_texture(video_tex);
-                        video_tex = GpuImageTex{};
+                // Upload into the current fenced frame-in-flight slot so we NEVER overwrite a VkImage
+                // that an earlier frame in flight is still sampling on the GPU!
+                const size_t slot = frame_idx;
+                auto& vt = video_tex[slot];
+                if (vt.img == VK_NULL_HANDLE || vt.width != vw || vt.height != vh) {
+                    if (vt.img != VK_NULL_HANDLE) {
+                        retire_texture(vt);
+                        vt = GpuImageTex{};
                     }
-                    video_tex.width = vw;
-                    video_tex.height = vh;
-                    video_tex.crop_u0 = 0.0f; video_tex.crop_v0 = 0.0f;
-                    video_tex.crop_u1 = 1.0f; video_tex.crop_v1 = 1.0f;
+                    vt.width = vw;
+                    vt.height = vh;
+                    vt.crop_u0 = 0.0f; vt.crop_v0 = 0.0f;
+                    vt.crop_u1 = 1.0f; vt.crop_v1 = 1.0f;
                     if (!create_image_2d(vw, vh, VK_FORMAT_R8G8B8A8_UNORM,
                                          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                                         video_tex.img, video_tex.mem, video_tex.view)) {
-                        video_tex = GpuImageTex{};
-                        return nullptr;
+                                         vt.img, vt.mem, vt.view)) {
+                        vt = GpuImageTex{};
+                        return (video_tex[last_video_slot].desc != VK_NULL_HANDLE) ? &video_tex[last_video_slot] : nullptr;
                     }
-                    video_tex.desc = alloc_texture_desc(video_tex.view);
-                    if (video_tex.desc == VK_NULL_HANDLE) {
-                        vkDestroyImageView(device, video_tex.view, nullptr);
-                        vkDestroyImage(device, video_tex.img, nullptr);
-                        vkFreeMemory(device, video_tex.mem, nullptr);
-                        video_tex = GpuImageTex{};
-                        return nullptr;
+                    vt.desc = alloc_texture_desc(vt.view);
+                    if (vt.desc == VK_NULL_HANDLE) {
+                        vkDestroyImageView(device, vt.view, nullptr);
+                        vkDestroyImage(device, vt.img, nullptr);
+                        vkFreeMemory(device, vt.mem, nullptr);
+                        vt = GpuImageTex{};
+                        return (video_tex[last_video_slot].desc != VK_NULL_HANDLE) ? &video_tex[last_video_slot] : nullptr;
                     }
                 }
                 VkDeviceSize sz = static_cast<VkDeviceSize>(vw) * vh * 4;
-                VkBuffer sbuf = VK_NULL_HANDLE;
-                VkDeviceMemory smem = VK_NULL_HANDLE;
-                if (create_buffer(sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                                  sbuf, smem)) {
-                    void* ptr = nullptr;
-                    vkMapMemory(device, smem, 0, sz, 0, &ptr);
-                    std::memcpy(ptr, video_scratch_rgba.data(), static_cast<size_t>(sz));
-                    vkUnmapMemory(device, smem);
-                    pending_uploads.push_back(PendingUpload{sbuf, smem, video_tex.img, vw, vh});
+                if (video_staging_cap[slot] < sz || video_staging[slot] == VK_NULL_HANDLE) {
+                    if (video_staging_mapped[slot]) {
+                        vkUnmapMemory(device, video_staging_mem[slot]);
+                        video_staging_mapped[slot] = nullptr;
+                    }
+                    if (video_staging[slot]) frames[slot].retired_buffers.push_back(video_staging[slot]);
+                    if (video_staging_mem[slot]) frames[slot].retired_memories.push_back(video_staging_mem[slot]);
+                    video_staging[slot] = VK_NULL_HANDLE;
+                    video_staging_mem[slot] = VK_NULL_HANDLE;
+                    video_staging_cap[slot] = 0;
+                    if (create_buffer(sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                      video_staging[slot], video_staging_mem[slot])) {
+                        vkMapMemory(device, video_staging_mem[slot], 0, sz, 0, &video_staging_mapped[slot]);
+                        video_staging_cap[slot] = sz;
+                    }
+                }
+                if (video_staging_mapped[slot] && video_staging[slot] != VK_NULL_HANDLE) {
+                    std::memcpy(video_staging_mapped[slot], video_scratch_rgba.data(), static_cast<size_t>(sz));
+                    pending_video_upload = PendingVideoUpload{true, video_staging[slot], vt.img, vw, vh};
                     video_tex_seq = new_seq;
+                    last_video_slot = slot;
                 }
             }
-            video_tex.last_used_frame = frame_counter;
-            return (video_tex.desc != VK_NULL_HANDLE) ? &video_tex : nullptr;
+            auto& active = video_tex[last_video_slot];
+            active.last_used_frame = frame_counter;
+            return (active.desc != VK_NULL_HANDLE) ? &active : nullptr;
         }
         if (auto it = image_cache.find(path); it != image_cache.end()) {
             it->second.last_used_frame = frame_counter;
@@ -1703,6 +1732,13 @@ bool VulkanAndroidGpu::render_snapshot(const FrameSnapshot& snapshot) {
     VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(f.cmd, &cbbi);
+
+    // Record persistent-staged video upload inline (zero per-frame allocation, zero GPU read/write hazard)
+    if (d.pending_video_upload.valid) {
+        d.record_upload_image(f.cmd, d.pending_video_upload.staging_buf, d.pending_video_upload.dst_img,
+                              d.pending_video_upload.width, d.pending_video_upload.height);
+        d.pending_video_upload.valid = false;
+    }
 
     // Record all async pending image / complex-text uploads into this frame's command buffer (ZERO vkQueueWaitIdle!)
     if (!d.pending_uploads.empty()) {

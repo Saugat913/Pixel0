@@ -153,8 +153,10 @@ public:
                 clamped = std::min(clamped, state_.duration_sec);
             }
             state_.position_sec = clamped;
+            state_.is_buffering = true;
             fn = backend_.seek;
         }
+        seek_epoch_.fetch_add(1, std::memory_order_acq_rel);
         if (fn) fn(clamped);
         notify_listeners();
     }
@@ -312,9 +314,16 @@ public:
         return state_;
     }
 
+    [[nodiscard]] uint64_t seek_epoch() const noexcept {
+        return seek_epoch_.load(std::memory_order_acquire);
+    }
+
     // --- Called by platform backends when a decoded RGBA8 video frame is ready ---
-    void push_frame_rgba(const uint8_t* rgba, uint32_t w, uint32_t h) {
+    void push_frame_rgba(const uint8_t* rgba, uint32_t w, uint32_t h, uint64_t epoch = 0) {
         if (!rgba || w == 0 || h == 0) return;
+        if (epoch != 0 && epoch != seek_epoch_.load(std::memory_order_acquire)) {
+            return; // Drop stale frame from an older seek/load generation
+        }
         std::function<void()> wake_fn;
         {
             std::lock_guard<std::mutex> lk(frame_mu_);
@@ -389,6 +398,7 @@ public:
 
 private:
     void load_internal(const std::string& uri, VideoSourceKind kind, bool autoplay) {
+        seek_epoch_.fetch_add(1, std::memory_order_acq_rel);
         std::function<void(const std::string&, VideoSourceKind, bool)> fn;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -454,6 +464,7 @@ private:
     uint32_t frame_w_ = 0;
     uint32_t frame_h_ = 0;
     std::atomic<uint64_t> frame_seq_{0};
+    std::atomic<uint64_t> seek_epoch_{1};
 };
 
 } // namespace pixelzero

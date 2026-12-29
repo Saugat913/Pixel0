@@ -898,8 +898,21 @@ private:
             playing_.load(), false, dur_sec <= 0.0f, 0.0f, dur_sec, dur_sec, vw, vh, fps);
 
         std::vector<uint8_t> rgba;
-        auto last_frame_tp = std::chrono::steady_clock::now();
+        auto base_wall_tp = std::chrono::steady_clock::now();
+        double base_pts_sec = -1.0;
+        float last_rate = rate_.load(std::memory_order_acquire);
         float last_pos = 0.0f;
+        float seek_target_sec = -1.0f;
+
+        // Query default stride (may be padded or negative for bottom-up RGB32!)
+        LONG default_stride = static_cast<LONG>(vw * 4);
+        if (SUCCEEDED(reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &cur_type)) && cur_type) {
+            UINT32 raw_stride = 0;
+            if (SUCCEEDED(cur_type->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride)) && raw_stride != 0) {
+                default_stride = static_cast<LONG>(raw_stride);
+            }
+            cur_type->Release();
+        }
 
         while (!stop_flag_.load(std::memory_order_acquire) && gen == gen_.load(std::memory_order_acquire)) {
             float req_seek = seek_req_.exchange(-1.0f, std::memory_order_acq_rel);
@@ -908,14 +921,17 @@ private:
                 spv.vt = VT_I8;
                 spv.hVal.QuadPart = static_cast<LONGLONG>(req_seek * 1e7);
                 reader->SetCurrentPosition(GUID_NULL, spv);
+                seek_target_sec = req_seek;
                 last_pos = req_seek;
-                last_frame_tp = std::chrono::steady_clock::now();
+                base_pts_sec = -1.0;
+                base_wall_tp = std::chrono::steady_clock::now();
             }
 
             if (!playing_.load(std::memory_order_acquire)) {
                 VideoPlayer::instance().update_playback_metrics(false, false, dur_sec <= 0.0f, last_pos, dur_sec, dur_sec, vw, vh, fps);
                 std::this_thread::sleep_for(std::chrono::milliseconds(30));
-                last_frame_tp = std::chrono::steady_clock::now();
+                base_pts_sec = -1.0;
+                base_wall_tp = std::chrono::steady_clock::now();
                 continue;
             }
 
@@ -932,6 +948,7 @@ private:
                     spv.hVal.QuadPart = 0;
                     reader->SetCurrentPosition(GUID_NULL, spv);
                     last_pos = 0.0f;
+                    base_pts_sec = -1.0;
                     continue;
                 }
                 playing_.store(false, std::memory_order_release);
@@ -940,37 +957,85 @@ private:
             }
             if (!sample) continue;
 
+            double pts_sec = std::max(0.0, static_cast<double>(ts) / 1e7);
+            // After a keyframe seek, decode forward and drop pre-target frames until reaching seek_target_sec
+            if (seek_target_sec >= 0.0f) {
+                if (pts_sec + 0.04 < static_cast<double>(seek_target_sec)) {
+                    sample->Release();
+                    continue;
+                }
+                seek_target_sec = -1.0f;
+                base_pts_sec = pts_sec;
+                base_wall_tp = std::chrono::steady_clock::now();
+            }
+
+            // PTS-based presentation scheduling (re-anchors cleanly on rate change or discontinuity)
+            float cur_rate = std::max(0.25f, rate_.load(std::memory_order_acquire));
+            if (base_pts_sec < 0.0 || std::abs(cur_rate - last_rate) > 0.01f || std::abs(pts_sec - base_pts_sec) > 5.0) {
+                base_pts_sec = pts_sec;
+                base_wall_tp = std::chrono::steady_clock::now();
+                last_rate = cur_rate;
+            } else {
+                double target_wall_sec = (pts_sec - base_pts_sec) / static_cast<double>(cur_rate);
+                if (target_wall_sec > 0.0 && target_wall_sec < 2.0) {
+                    auto target_tp = base_wall_tp + std::chrono::microseconds(static_cast<int64_t>(target_wall_sec * 1e6));
+                    auto now = std::chrono::steady_clock::now();
+                    if (target_tp > now) std::this_thread::sleep_until(target_tp);
+                }
+            }
+
             IMFMediaBuffer* buf = nullptr;
             if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
-                BYTE* src = nullptr;
+                IMF2DBuffer* buf2d = nullptr;
+                BYTE* scan0 = nullptr;
+                LONG pitch = default_stride;
+                bool locked2d = false;
                 DWORD cur_len = 0;
-                if (SUCCEEDED(buf->Lock(&src, nullptr, &cur_len)) && src && vw > 0 && vh > 0) {
-                    const size_t need = static_cast<size_t>(vw) * static_cast<size_t>(vh) * 4u;
-                    if (cur_len >= need) {
-                        rgba.resize(need);
-                        for (size_t i = 0; i < need; i += 4) {
-                            rgba[i + 0] = src[i + 2];
-                            rgba[i + 1] = src[i + 1];
-                            rgba[i + 2] = src[i + 0];
-                            rgba[i + 3] = 255;
-                        }
-                        VideoPlayer::instance().push_frame_rgba(rgba.data(), vw, vh);
+                if (SUCCEEDED(buf->QueryInterface(IID_PPV_ARGS(&buf2d))) && buf2d) {
+                    if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch)) && scan0) {
+                        locked2d = true;
+                    } else {
+                        buf2d->Release();
+                        buf2d = nullptr;
                     }
+                }
+                if (!locked2d) {
+                    if (SUCCEEDED(buf->Lock(&scan0, nullptr, &cur_len)) && scan0) {
+                        if (pitch < 0) {
+                            // Bottom-up buffer starts at last row when using Lock()
+                            scan0 += static_cast<size_t>(vh - 1) * static_cast<size_t>(-pitch);
+                        }
+                    } else {
+                        scan0 = nullptr;
+                    }
+                }
+                if (scan0 && vw > 0 && vh > 0) {
+                    const size_t need = static_cast<size_t>(vw) * static_cast<size_t>(vh) * 4u;
+                    rgba.resize(need);
+                    for (uint32_t y = 0; y < vh; ++y) {
+                        const uint8_t* row = reinterpret_cast<const uint8_t*>(scan0 + static_cast<intptr_t>(y) * static_cast<intptr_t>(pitch));
+                        uint8_t* dst = rgba.data() + static_cast<size_t>(y) * vw * 4u;
+                        for (uint32_t x = 0; x < vw; ++x) {
+                            dst[x * 4 + 0] = row[x * 4 + 2];
+                            dst[x * 4 + 1] = row[x * 4 + 1];
+                            dst[x * 4 + 2] = row[x * 4 + 0];
+                            dst[x * 4 + 3] = 255;
+                        }
+                    }
+                    VideoPlayer::instance().push_frame_rgba(rgba.data(), vw, vh);
+                }
+                if (locked2d && buf2d) {
+                    buf2d->Unlock2D();
+                    buf2d->Release();
+                } else if (scan0) {
                     buf->Unlock();
                 }
                 buf->Release();
             }
             sample->Release();
 
-            last_pos = std::max(0.0f, static_cast<float>(ts) / 1e7f);
+            last_pos = static_cast<float>(pts_sec);
             VideoPlayer::instance().update_playback_metrics(true, false, dur_sec <= 0.0f, last_pos, dur_sec, dur_sec, vw, vh, fps);
-
-            float eff_fps = std::max(1.0f, fps * rate_.load(std::memory_order_acquire));
-            auto frame_dur = std::chrono::microseconds(static_cast<int64_t>(1e6 / eff_fps));
-            auto next_tp = last_frame_tp + frame_dur;
-            auto now = std::chrono::steady_clock::now();
-            if (next_tp > now) std::this_thread::sleep_until(next_tp);
-            last_frame_tp = std::chrono::steady_clock::now();
         }
 
         reader->Release();

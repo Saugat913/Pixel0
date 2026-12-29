@@ -1133,15 +1133,15 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
                     .fill_color = txt_c,
                     .opacity = w.opacity,
                     .text = shown,
-                    .font_size = 15.5f,
+                    .font_size = 15.0f,
                     .glyphs = shaped.value()->quads
                 });
             }
         }
-        if (is_focused) {
+        if (is_focused && (SoftKeyboard::has_selection() || SoftKeyboard::cursor_blink_visible())) {
             float caret_offset = measure_prefix(SoftKeyboard::cursor_pos());
-            float cx = text_left - scroll_x + caret_offset + 1.0f;
-            float ch = std::max(16.0f, line_h - 2.0f);
+            float cx = text_left - scroll_x + caret_offset;
+            float ch = std::max(16.0f, line_h - 1.0f);
             float cy = (w.kind == WidgetKind::TextField)
                 ? (ty + (line_h - ch) * 0.5f)
                 : (draw_rect.y + w.padding.top + 1.0f);
@@ -2912,6 +2912,7 @@ bool UiPipeline::step_animations(float dt_sec) {
 
 bool UiPipeline::has_active_animations() const noexcept {
     if (active_reorder_id_.is_valid()) return true;
+    if (SoftKeyboard::is_active()) return true;
     for (ElementId id : animated_candidates_) {
         auto res = elements_.get(id);
         if (!res.has_value()) continue;

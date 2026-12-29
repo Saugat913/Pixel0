@@ -849,27 +849,32 @@ private:
             uint64_t new_seq = 0;
             uint32_t vw = 0, vh = 0;
             if (VideoPlayer::instance().copy_frame_if_newer(video_tex_seq_, new_seq, vw, vh, video_scratch_rgba_)) {
-                if (!video_tex_.tex || video_tex_.width != vw || video_tex_.height != vh) {
+                // Triple-buffered MTLTexture ring: never overwrite a texture while a previous command buffer is sampling it
+                video_ring_idx_ = (video_ring_idx_ + 1) % 3;
+                auto& vt = video_tex_[video_ring_idx_];
+                if (!vt.tex || vt.width != vw || vt.height != vh) {
                     MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                                                   width:vw
                                                                                                  height:vh
                                                                                               mipmapped:NO];
                     td.usage = MTLTextureUsageShaderRead;
-                    video_tex_.tex = [device_ newTextureWithDescriptor:td];
-                    video_tex_.width = vw;
-                    video_tex_.height = vh;
-                    video_tex_.crop_u0 = 0.0f; video_tex_.crop_v0 = 0.0f;
-                    video_tex_.crop_u1 = 1.0f; video_tex_.crop_v1 = 1.0f;
+                    td.storageMode = [device_ hasUnifiedMemory] ? MTLStorageModeShared : MTLStorageModeManaged;
+                    vt.tex = [device_ newTextureWithDescriptor:td];
+                    vt.width = vw;
+                    vt.height = vh;
+                    vt.crop_u0 = 0.0f; vt.crop_v0 = 0.0f;
+                    vt.crop_u1 = 1.0f; vt.crop_v1 = 1.0f;
                 }
-                if (video_tex_.tex) {
-                    [video_tex_.tex replaceRegion:MTLRegionMake2D(0, 0, vw, vh)
-                                      mipmapLevel:0
-                                        withBytes:video_scratch_rgba_.data()
-                                      bytesPerRow:vw * 4];
+                if (vt.tex) {
+                    [vt.tex replaceRegion:MTLRegionMake2D(0, 0, vw, vh)
+                              mipmapLevel:0
+                                withBytes:video_scratch_rgba_.data()
+                              bytesPerRow:vw * 4];
                     video_tex_seq_ = new_seq;
                 }
             }
-            return video_tex_.tex ? &video_tex_ : nullptr;
+            const auto& active = video_tex_[video_ring_idx_];
+            return active.tex ? &active : nullptr;
         }
         if (auto it = image_cache_.find(path); it != image_cache_.end()) return &it->second;
         if (uploads_this_frame_ >= 4) return nullptr;
@@ -915,7 +920,8 @@ private:
     uint32_t shelf_x_ = 2, shelf_y_ = 2, shelf_row_h_ = 0;
     std::unordered_map<GpuGlyphKey, GpuGlyphInfo, GpuGlyphKeyHash> glyph_cache_;
     std::unordered_map<std::string, MetalTexEntry> image_cache_;
-    MetalTexEntry video_tex_{};
+    MetalTexEntry video_tex_[3]{};
+    uint32_t video_ring_idx_ = 0;
     uint64_t video_tex_seq_ = 0;
     std::vector<uint8_t> video_scratch_rgba_;
     std::vector<MetalUiVertex> verts_;

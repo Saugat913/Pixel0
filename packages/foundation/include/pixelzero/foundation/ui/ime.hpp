@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -202,6 +203,7 @@ public:
                 s.cursor_pos = s.text.size();
                 s.selection_anchor = s.cursor_pos;
                 s.active = true;
+                s.cursor_activity_tp = std::chrono::steady_clock::now();
                 enter_cb = std::move(on_focus_enter);
                 show_fn_copy = s.show_fn;
             }
@@ -244,6 +246,7 @@ public:
         size_t b = utf16_to_utf8_index(s.text, static_cast<size_t>(std::max(0, u16_end)));
         s.selection_anchor = std::min(a, s.text.size());
         s.cursor_pos = std::min(b, s.text.size());
+        s.cursor_activity_tp = std::chrono::steady_clock::now();
     }
 
     static void select_word_at(size_t byte_pos) {
@@ -273,6 +276,7 @@ public:
             }
             s.selection_anchor = start;
             s.cursor_pos = end;
+            s.cursor_activity_tp = std::chrono::steady_clock::now();
             u16_s = utf8_to_utf16_index(s.text, start);
             u16_e = utf8_to_utf16_index(s.text, end);
             sfn = s.selection_fn;
@@ -280,6 +284,16 @@ public:
         }
         if (sfn) sfn(u16_s, u16_e);
         else if (cfn) cfn(u16_e);
+    }
+
+    static bool cursor_blink_visible() noexcept {
+        std::lock_guard<std::mutex> lk(mu());
+        const auto& s = state();
+        if (!s.active) return false;
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - s.cursor_activity_tp).count();
+        if (ms < 0) return true;
+        return ((ms / 530) % 2) == 0;
     }
 
     static bool is_active() noexcept {
@@ -360,6 +374,7 @@ public:
                 ++clamped;
             }
             s.cursor_pos = clamped;
+            s.cursor_activity_tp = std::chrono::steady_clock::now();
             if (!extend_selection) s.selection_anchor = clamped;
             if (notify_platform) {
                 size_t a = std::min(s.selection_anchor, s.cursor_pos);
@@ -494,6 +509,7 @@ public:
             s.text.replace(sel_a, sel_b - sel_a, filtered);
             s.cursor_pos = sel_a + filtered.size();
             s.selection_anchor = s.cursor_pos;
+            s.cursor_activity_tp = std::chrono::steady_clock::now();
             txt = s.text;
             u16_pos = utf8_to_utf16_index(s.text, s.cursor_pos);
             cb = s.on_changed;
@@ -638,6 +654,7 @@ private:
         std::string text{};
         size_t cursor_pos = 0;
         size_t selection_anchor = 0;
+        std::chrono::steady_clock::time_point cursor_activity_tp = std::chrono::steady_clock::now();
         TextInputConfig config{};
         TextCallback on_changed{};
         TextCallback on_submit{};

@@ -66,11 +66,16 @@ public final class Pixel0VideoBridge {
     private static volatile float sRate = 1.0f;
     private static volatile int sVideoW = 0;
     private static volatile int sVideoH = 0;
+    private static int sBoundOesW = 0;
+    private static int sBoundOesH = 0;
+    private static volatile boolean sNeedOesRebind = false;
     private static volatile int sBufferPercent = 0;
     private static volatile long sFpsWindowStartNs = 0;
     private static volatile int sFpsFrameCount = 0;
     private static volatile float sMeasuredFps = 0.0f;
     private static volatile long sSessionGen = 0;
+    private static volatile long sSeekEpoch = 0;
+    private static volatile boolean sSeeking = false;
     private static volatile String sCurrentUrl = null;
 
     static {
@@ -156,6 +161,11 @@ public final class Pixel0VideoBridge {
                 mp.setOnVideoSizeChangedListener((player, width, height) -> {
                     if (gen != sSessionGen) return;
                     if (width > 0 && height > 0) {
+                        if (sVideoW != 0 && (width != sVideoW || height != sVideoH)) {
+                            // Force fresh GL_TEXTURE_EXTERNAL_OES EGLImage binding on HLS ABR resolution switch
+                            // so Android's GLES/Gralloc driver never samples the new NV12/YV12 buffer with the old stride!
+                            sNeedOesRebind = true;
+                        }
                         sVideoW = width;
                         sVideoH = height;
                         emitMetrics();
@@ -195,7 +205,10 @@ public final class Pixel0VideoBridge {
 
                 mp.setOnSeekCompleteListener(player -> {
                     if (gen != sSessionGen) return;
+                    sSeeking = false;
                     sBuffering = false;
+                    // Rebind OES texture after seek so post-flush YUV buffers always get a fresh EGLImage descriptor
+                    sNeedOesRebind = true;
                     // Re-apply playback speed after seek (Android NuPlayer HLS resets rate to 1.0x on seek!)
                     applyPlaybackRateLocked(player, player.isPlaying());
                     emitMetrics();
@@ -280,9 +293,12 @@ public final class Pixel0VideoBridge {
 
     public static void seek(final float posSec) {
         ensureGlThread();
+        final long epoch = ++sSeekEpoch;
+        sSeeking = true;
         sGlHandler.post(() -> {
-            if (sPlayer == null || !sPrepared) return;
+            if (sPlayer == null || !sPrepared || epoch != sSeekEpoch) return;
             try {
+                sBuffering = true;
                 int ms = Math.max(0, Math.round(posSec * 1000.0f));
                 if (Build.VERSION.SDK_INT >= 26) {
                     // SEEK_PREVIOUS_SYNC lands cleanly on an IDR keyframe (prevents P/B-frame green corruption on HLS/H.264)
@@ -291,7 +307,9 @@ public final class Pixel0VideoBridge {
                     sPlayer.seekTo(ms);
                 }
                 emitMetrics();
-            } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {
+                sSeeking = false;
+            }
         });
     }
 
@@ -377,6 +395,10 @@ public final class Pixel0VideoBridge {
         if (sGlHandler != null) sGlHandler.removeCallbacks(sMetricsTick);
         sPrepared = false;
         sBuffering = false;
+        sSeeking = false;
+        sBoundOesW = 0;
+        sBoundOesH = 0;
+        sNeedOesRebind = false;
         if (sPlayer != null) {
             try { sPlayer.stop(); } catch (Throwable ignored) {}
             try { sPlayer.release(); } catch (Throwable ignored) {}
@@ -420,11 +442,43 @@ public final class Pixel0VideoBridge {
         try { nativeOnVideoError(msg != null ? msg : "Video error"); } catch (Throwable ignored) {}
     }
 
+    private static void rebindOesTextureLocked() {
+        if (sSurfaceTex == null || sEglDisplay == EGL14.EGL_NO_DISPLAY) return;
+        try {
+            sSurfaceTex.detachFromGLContext();
+            if (sOesTex != 0) {
+                int[] del = new int[] { sOesTex };
+                GLES20.glDeleteTextures(1, del, 0);
+                sOesTex = 0;
+            }
+            int[] tex = new int[1];
+            GLES20.glGenTextures(1, tex, 0);
+            sOesTex = tex[0];
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, sOesTex);
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+            sSurfaceTex.attachToGLContext(sOesTex);
+            sBoundOesW = sVideoW;
+            sBoundOesH = sVideoH;
+        } catch (Throwable ignored) {}
+    }
+
     private static void drainFrame() {
         sFramePending.set(false);
         if (sSurfaceTex == null || sEglDisplay == EGL14.EGL_NO_DISPLAY) return;
         try {
+            if (sNeedOesRebind || (sVideoW > 0 && sBoundOesW > 0 && (sVideoW != sBoundOesW || sVideoH != sBoundOesH))) {
+                sNeedOesRebind = false;
+                rebindOesTextureLocked();
+            } else if (sBoundOesW == 0 && sVideoW > 0) {
+                sBoundOesW = sVideoW;
+                sBoundOesH = sVideoH;
+            }
             sSurfaceTex.updateTexImage();
+            // Always drain SurfaceTexture buffer to prevent decoder stall, but discard stale pre-seek frames
+            if (sSeeking || !sPrepared) return;
             sSurfaceTex.getTransformMatrix(sTexMtx);
 
             int vw = sVideoW > 0 ? sVideoW : 640;

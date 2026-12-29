@@ -762,7 +762,8 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
     bool _atlasDirty;
     std::unordered_map<GpuGlyphKey, GpuGlyphInfo, GpuGlyphKeyHash> _glyphCache;
     std::unordered_map<std::string, MetalTexEntry> _imageCache;
-    MetalTexEntry _videoTex{};
+    MetalTexEntry _videoTex[3]{};
+    uint32_t _videoRingIdx;
     uint64_t _videoTexSeq;
     std::vector<uint8_t> _videoScratchRgba;
     std::unordered_map<std::string, MetalTexEntry> _complexTextCache;
@@ -1106,6 +1107,7 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
     static AVPlayerItemVideoOutput* g_ios_vid_output = nil;
     static dispatch_source_t g_ios_vid_timer = nil;
     static std::atomic<bool> g_ios_vid_looping{false};
+    static std::atomic<bool> g_ios_vid_seeking{false};
     static std::atomic<float> g_ios_vid_rate{1.0f};
     static std::vector<uint8_t> g_ios_vid_rgba;
 
@@ -1154,7 +1156,8 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
                             AVPlayerItem* cur = g_ios_vid_player.currentItem;
                             if (!cur) return;
                             CMTime t = [g_ios_vid_output itemTimeForHostTime:CACurrentMediaTime()];
-                            if ([g_ios_vid_output hasNewPixelBufferForItemTime:t]) {
+                            if (!g_ios_vid_seeking.load(std::memory_order_acquire) &&
+                                [g_ios_vid_output hasNewPixelBufferForItemTime:t]) {
                                 CVPixelBufferRef pb = [g_ios_vid_output copyPixelBufferForItemTime:t itemTimeForDisplay:nil];
                                 if (pb) {
                                     CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
@@ -1208,8 +1211,18 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
             });
         },
         .seek = [](float sec) {
+            g_ios_vid_seeking.store(true, std::memory_order_release);
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (g_ios_vid_player) [g_ios_vid_player seekToTime:CMTimeMakeWithSeconds(sec, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+                if (g_ios_vid_player) {
+                    [g_ios_vid_player seekToTime:CMTimeMakeWithSeconds(sec, 600)
+                                 toleranceBefore:kCMTimeZero
+                                  toleranceAfter:kCMTimeZero
+                               completionHandler:^(BOOL) {
+                                   g_ios_vid_seeking.store(false, std::memory_order_release);
+                               }];
+                } else {
+                    g_ios_vid_seeking.store(false, std::memory_order_release);
+                }
             });
         },
         .set_volume = [](float v) { dispatch_async(dispatch_get_main_queue(), ^{ if (g_ios_vid_player) g_ios_vid_player.volume = v; }); },
@@ -1773,27 +1786,32 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
         uint64_t newSeq = 0;
         uint32_t vw = 0, vh = 0;
         if (VideoPlayer::instance().copy_frame_if_newer(_videoTexSeq, newSeq, vw, vh, _videoScratchRgba)) {
-            if (!_videoTex.tex || _videoTex.width != vw || _videoTex.height != vh) {
+            // Triple-buffered MTLTexture ring: prevents CPU replaceRegion from overwriting an in-flight GPU texture
+            _videoRingIdx = (_videoRingIdx + 1) % 3;
+            auto& vt = _videoTex[_videoRingIdx];
+            if (!vt.tex || vt.width != vw || vt.height != vh) {
                 MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                                               width:vw
                                                                                              height:vh
                                                                                           mipmapped:NO];
                 td.usage = MTLTextureUsageShaderRead;
-                _videoTex.tex = [_device newTextureWithDescriptor:td];
-                _videoTex.width = vw;
-                _videoTex.height = vh;
-                _videoTex.crop_u0 = 0.0f; _videoTex.crop_v0 = 0.0f;
-                _videoTex.crop_u1 = 1.0f; _videoTex.crop_v1 = 1.0f;
+                td.storageMode = MTLStorageModeShared;
+                vt.tex = [_device newTextureWithDescriptor:td];
+                vt.width = vw;
+                vt.height = vh;
+                vt.crop_u0 = 0.0f; vt.crop_v0 = 0.0f;
+                vt.crop_u1 = 1.0f; vt.crop_v1 = 1.0f;
             }
-            if (_videoTex.tex) {
-                [_videoTex.tex replaceRegion:MTLRegionMake2D(0, 0, vw, vh)
-                                 mipmapLevel:0
-                                   withBytes:_videoScratchRgba.data()
-                                 bytesPerRow:vw * 4];
+            if (vt.tex) {
+                [vt.tex replaceRegion:MTLRegionMake2D(0, 0, vw, vh)
+                          mipmapLevel:0
+                            withBytes:_videoScratchRgba.data()
+                          bytesPerRow:vw * 4];
                 _videoTexSeq = newSeq;
             }
         }
-        return _videoTex.tex ? &_videoTex : nullptr;
+        const auto& active = _videoTex[_videoRingIdx];
+        return active.tex ? &active : nullptr;
     }
     if (auto it = _imageCache.find(path); it != _imageCache.end()) return &it->second;
     if (_uploadsThisFrame >= 3) return nullptr;

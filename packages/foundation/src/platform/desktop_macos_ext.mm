@@ -423,6 +423,7 @@ static void init_macos_native_bridges_once() {
     static AVPlayerItemVideoOutput* g_mac_vid_output = nil;
     static dispatch_source_t g_mac_vid_timer = nil;
     static std::atomic<bool> g_mac_vid_looping{false};
+    static std::atomic<bool> g_mac_vid_seeking{false};
     static std::atomic<float> g_mac_vid_rate{1.0f};
     static std::vector<uint8_t> g_mac_vid_rgba;
 
@@ -464,7 +465,8 @@ static void init_macos_native_bridges_once() {
                             AVPlayerItem* cur = g_mac_vid_player.currentItem;
                             if (!cur) return;
                             CMTime t = [g_mac_vid_output itemTimeForHostTime:CACurrentMediaTime()];
-                            if ([g_mac_vid_output hasNewPixelBufferForItemTime:t]) {
+                            if (!g_mac_vid_seeking.load(std::memory_order_acquire) &&
+                                [g_mac_vid_output hasNewPixelBufferForItemTime:t]) {
                                 CVPixelBufferRef pb = [g_mac_vid_output copyPixelBufferForItemTime:t itemTimeForDisplay:nil];
                                 if (pb) {
                                     CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
@@ -518,8 +520,18 @@ static void init_macos_native_bridges_once() {
             });
         },
         .seek = [](float sec) {
+            g_mac_vid_seeking.store(true, std::memory_order_release);
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (g_mac_vid_player) [g_mac_vid_player seekToTime:CMTimeMakeWithSeconds(sec, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+                if (g_mac_vid_player) {
+                    [g_mac_vid_player seekToTime:CMTimeMakeWithSeconds(sec, 600)
+                                 toleranceBefore:kCMTimeZero
+                                  toleranceAfter:kCMTimeZero
+                               completionHandler:^(BOOL) {
+                                   g_mac_vid_seeking.store(false, std::memory_order_release);
+                               }];
+                } else {
+                    g_mac_vid_seeking.store(false, std::memory_order_release);
+                }
             });
         },
         .set_volume = [](float v) { dispatch_async(dispatch_get_main_queue(), ^{ if (g_mac_vid_player) g_mac_vid_player.volume = v; }); },
