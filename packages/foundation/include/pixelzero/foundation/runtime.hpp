@@ -9,6 +9,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -36,6 +37,8 @@ public:
     WorkerPool& operator=(const WorkerPool&) = delete;
 
     void enqueue(std::function<void()> task);
+    // Returns false when shutdown has stopped accepting work.
+    [[nodiscard]] bool try_enqueue(std::function<void()> task);
     [[nodiscard]] size_t worker_count() const noexcept { return workers_.size(); }
     void shutdown();
 
@@ -102,18 +105,33 @@ public:
     // Runs work on Worker Pool and marshals Result<T> completion back to the UI thread
     template <typename T, typename Fn>
     Promise<T> run_async(Fn&& work, CancellationToken cancel = {}) {
-        PromiseSource<T> source([this](std::function<void()> fn) {
-            post_to_ui(std::move(fn));
+        // A promise may outlive its Runtime. Keep the result available to wait()
+        // but never dispatch late UI callbacks through a destroyed runtime.
+        PromiseSource<T> source([queue = std::weak_ptr{ui_completions_}](std::function<void()> fn) {
+            if (auto ui = queue.lock()) ui->push(std::move(fn));
         }, cancel);
         Promise<T> promise = source.promise();
 
-        workers_.enqueue([src = std::move(source), fn = std::forward<Fn>(work), cancel]() mutable {
+        auto task = [src = source, fn = std::forward<Fn>(work), cancel]() mutable {
             if (cancel.is_cancelled()) {
                 src.reject(Status::Cancelled());
                 return;
             }
+#if defined(__cpp_exceptions)
+            try {
+                src.complete(fn());
+            } catch (const std::exception& e) {
+                src.reject(Status::Internal(e.what()));
+            } catch (...) {
+                src.reject(Status::Internal("Async task threw an exception"));
+            }
+#else
             src.complete(fn());
-        });
+#endif
+        };
+        if (!workers_.try_enqueue(std::move(task))) {
+            source.reject(Status::Cancelled("Worker pool stopped"));
+        }
         return promise;
     }
 
@@ -128,7 +146,8 @@ public:
 private:
     std::thread::id ui_thread_id_;
     FrameArena frame_arena_;
-    MpscQueue<std::function<void()>> ui_completions_;
+    using UiQueue = MpscQueue<std::function<void()>>;
+    std::shared_ptr<UiQueue> ui_completions_ = std::make_shared<UiQueue>();
     WorkerPool workers_;
     RenderInstance render_;
 };
