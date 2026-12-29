@@ -40,3 +40,7 @@ else()
   target_link_libraries(test_m7_desktop_platform PRIVATE pixelzero::foundation)
 endif()
 add_test(NAME M7_DesktopPlatform COMMAND test_m7_desktop_platform)
+
+add_executable(test_storage_transactions test_storage_transactions.cpp)
+target_link_libraries(test_storage_transactions PRIVATE pixelzero::vendor::sqlite)
+add_test(NAME StorageTransactions COMMAND test_storage_transactions)

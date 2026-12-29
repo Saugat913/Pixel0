@@ -89,6 +89,7 @@ struct sqlite3 {
     std::string path;
     std::map<std::string, Table> tables;
     std::map<std::string, Table> tx_snapshot;
+    int64_t tx_user_version = 0;
     bool in_tx = false;
     int64_t user_version = 0;
     std::string last_error;
@@ -178,11 +179,20 @@ static int execute_single(sqlite3* db, const std::string& raw_sql,
     size_t bind_cursor = 0;
 
     if (up.rfind("BEGIN", 0) == 0) {
+        if (db->in_tx) {
+            db->last_error = "transaction already active";
+            return SQLITE_ERROR;
+        }
         db->tx_snapshot = db->tables;
+        db->tx_user_version = db->user_version;
         db->in_tx = true;
         return SQLITE_OK;
     }
     if (up.rfind("COMMIT", 0) == 0) {
+        if (!db->in_tx) {
+            db->last_error = "no active transaction";
+            return SQLITE_ERROR;
+        }
         db->in_tx = false;
         db->tx_snapshot.clear();
         db->save_if_file();
@@ -191,6 +201,7 @@ static int execute_single(sqlite3* db, const std::string& raw_sql,
     if (up.rfind("ROLLBACK", 0) == 0) {
         if (db->in_tx) {
             db->tables = std::move(db->tx_snapshot);
+            db->user_version = db->tx_user_version;
             db->in_tx = false;
         }
         return SQLITE_OK;
@@ -397,10 +408,9 @@ int sqlite3_open(const char* filename, sqlite3** ppDb) {
 }
 
 int sqlite3_close(sqlite3* db) {
-    if (db) {
-        db->save_if_file();
-        delete db;
-    }
+    // Autocommit mutations and COMMIT already persist their changes.
+    // A close must never flush a pending transaction or a stale reader.
+    delete db;
     return SQLITE_OK;
 }
 
