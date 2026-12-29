@@ -248,6 +248,9 @@ std::string FileSystem::app_name() {
     return g_fs_app_name;
 }
 std::string FileSystem::app_data_dir() {
+    // Desktop caches may be siblings of other applications' caches.
+    // Preserve the app-scoped mobile sandbox convention, including custom hosts.
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
     std::string c = CacheManager::instance().cache_dir();
     if (!c.empty()) {
         std::error_code ec;
@@ -255,6 +258,7 @@ std::string FileSystem::app_data_dir() {
         fs::create_directories(p, ec);
         return p.generic_string();
     }
+#endif
     std::string app_dir = app_name();
     std::error_code ec;
 #if defined(_WIN32)

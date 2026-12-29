@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 
 // PixelZero Native Audio Playback & OS MediaSession (Android MediaSession + Persistent Notification,
 // iOS AVPlayer + MPNowPlayingInfoCenter / MPRemoteCommandCenter)
@@ -147,10 +148,11 @@ public:
     }
 
     bool set_output_device(const std::string& device_id) {
+        if (device_id.empty()) return false;
+        if (on_set_device_ ? !on_set_device_(device_id) : device_id != "default") return false;
         active_device_id_ = device_id;
-        bool ok = on_set_device_ ? on_set_device_(device_id) : true;
         if (on_state_changed_) on_state_changed_();
-        return ok;
+        return true;
     }
 
     [[nodiscard]] const std::string& active_output_device_id() const noexcept { return active_device_id_; }

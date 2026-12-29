@@ -629,9 +629,9 @@ static void init_macos_native_bridges_once() {
 
     AudioPlayer::instance().set_device_bridge(
         []() -> std::vector<AudioOutputDevice> {
-            return {AudioOutputDevice{.id = "default", .name = "macOS Default Output", .is_default = true}};
+            return {AudioOutputDevice{.id = "default", .name = "macOS Default Output", .is_default = true, .is_active = true}};
         },
-        [](const std::string&) -> bool { return true; },
+        [](const std::string& id) -> bool { return id == "default"; },
         [](float vol) {
             float v = std::clamp(vol, 0.0f, 1.0f);
             dispatch_async(dispatch_get_main_queue(), ^{
