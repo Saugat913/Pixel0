@@ -10,6 +10,10 @@ add_executable(test_m3_ui_layout_testing test_m3_ui_layout_testing.cpp)
 target_link_libraries(test_m3_ui_layout_testing PRIVATE pixelzero::testing)
 add_test(NAME M3_UiLayoutTesting COMMAND test_m3_ui_layout_testing)
 
+add_executable(test_ui_components test_ui_components.cpp)
+target_link_libraries(test_ui_components PRIVATE pixelzero::testing)
+add_test(NAME UiComponents COMMAND test_ui_components)
+
 add_executable(test_m4_native_connector test_m4_native_connector.cpp)
 target_link_libraries(test_m4_native_connector PRIVATE pixelzero::native)
 add_test(NAME M4_NativeConnector COMMAND test_m4_native_connector)
