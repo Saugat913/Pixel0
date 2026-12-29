@@ -95,6 +95,27 @@ int main() {
     assert(decoded.has_value());
     assert(serialization::to_json(*decoded) == serialization::to_json(*parsed));
 
+    // Interoperability with JSON encoders that emit escaped Unicode.
+    using namespace serialization;
+    auto unicode = parse_json(R"("\u0915\ud83d\ude42\b\f")");
+    assert(unicode && unicode->as_string().value() == "क🙂\b\f");
+    for (auto invalid : {"-", "01", "1.", "1e+", "1e999", "9223372036854775808",
+                         R"("\q")", R"("\uDC00")", R"("\uD800\u0041")", "\"raw\nline\""}) {
+        assert(!parse_json(invalid));
+    }
+    std::string controls;
+    for (int i = 0; i < 32; ++i) controls.push_back(static_cast<char>(i));
+    auto escaped = to_json(Value(controls));
+    auto control_result = parse_json(escaped);
+    assert(control_result && control_result->as_string().value() == controls);
+    for (double d : {1.0, -0.25, 1.23456789012345, 1e100}) {
+        auto number = parse_json(to_json(Value(d)));
+        assert(number && number->is_double() && number->as_double().value() == d);
+    }
+    assert(!Value(1e100).as_int());
+    bin.push_back(0);
+    assert(!decode_binary(bin));
+
     // 5) Storage: Async SQLite migrations + query + EncryptedKvStore
     storage::Database db;
     assert(db.open(":memory:").ok());
