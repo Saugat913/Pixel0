@@ -104,6 +104,8 @@ struct Widget {
     bool scroll_to_child_center = false;   // When true, centers child[index] vertically inside ScrollView viewport
     bool animate_opacity = false;          // Smooth 400ms cubic-bezier opacity & scale transition on keyed widgets
     float slider_value = 0.0f;
+    float slider_track_height = 0.0f;              // 0 = default 6dp track
+    float slider_thumb_size = 0.0f;                // 0 = default 26x18 pill; >0 = circular thumb diameter
     bool slider_wavy = false;              // Material 3 Expressive sine-wave progress bar
     bool slider_wave_active = false;       // Animates sine-wave amplitude when playing
     bool icon_spin = false;                // Smooth GPU-rotated VectorIcon (e.g. Lucide loader)
@@ -312,6 +314,9 @@ struct SliderProps {
     std::string key{};
     float value = 0.5f;
     std::optional<float> width{};
+    std::optional<float> height{};
+    std::optional<float> track_height{};
+    std::optional<float> thumb_size{};
     std::optional<Color> active_color{};
     bool wavy = false;
     bool wave_active = false;
@@ -943,8 +948,10 @@ inline Widget Slider(SliderProps p) {
         .kind = WidgetKind::Slider,
         .key = std::move(p.key),
         .width = p.width,
-        .height = 34.0f,
+        .height = p.height.value_or(34.0f),
         .slider_value = std::clamp(p.value, 0.0f, 1.0f),
+        .slider_track_height = p.track_height.value_or(0.0f),
+        .slider_thumb_size = p.thumb_size.value_or(0.0f),
         .slider_wavy = p.wavy,
         .slider_wave_active = p.wave_active,
         .relayout_boundary = true,
@@ -1216,6 +1223,12 @@ struct ElementNode {
     uint64_t ptr_cooldown_until_ms = 0;
     bool hero_ever_painted = false;
     bool hero_flight_active = false;
+    Rect hero_from_rect{};
+    float hero_from_radius = 0.0f;
+    Rect hero_last_rect{};
+    float hero_last_radius = 0.0f;
+    float hero_morph_t = 1.0f;
+    bool hero_has_last = false;
     // Live DraggableList per-item smooth Y displacement spring
     SpringSimulation reorder_offset_spring{0.0f, 0.0f, 0.0f, 420.0f, 32.0f};
 };

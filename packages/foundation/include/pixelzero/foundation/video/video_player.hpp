@@ -7,6 +7,8 @@
 // - macOS / iOS: AVPlayer + AVPlayerItemVideoOutput (HTTP, native HLS, File, Asset)
 // - Linux: Native desktop video backend hook
 
+#include "pixelzero/foundation/platform/system_chrome.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -50,6 +52,8 @@ struct VideoPlaybackState {
     float buffered_sec = 0.0f;
     float volume = 1.0f;
     float playback_rate = 1.0f;
+    VideoFit fit = VideoFit::Contain;
+    float custom_aspect_ratio = 0.0f; // 0 = auto (source aspect)
     uint32_t video_width = 0;
     uint32_t video_height = 0;
     float fps = 0.0f;
@@ -59,9 +63,20 @@ struct VideoPlaybackState {
     std::string error_message{};
 
     [[nodiscard]] float aspect_ratio() const noexcept {
+        if (custom_aspect_ratio > 0.05f) return custom_aspect_ratio;
         return (video_width > 0 && video_height > 0)
             ? (static_cast<float>(video_width) / static_cast<float>(video_height))
             : (16.0f / 9.0f);
+    }
+
+    [[nodiscard]] float progress() const noexcept {
+        if (is_live || duration_sec <= 0.01f) return 0.0f;
+        return std::clamp(position_sec / duration_sec, 0.0f, 1.0f);
+    }
+
+    [[nodiscard]] float remaining_sec() const noexcept {
+        if (is_live || duration_sec <= 0.0f) return 0.0f;
+        return std::max(0.0f, duration_sec - position_sec);
     }
 
     [[nodiscard]] bool has_video_frame() const noexcept {
@@ -176,6 +191,64 @@ public:
         seek(cur + delta_sec);
     }
 
+    void seek_progress(float normalized_0_1) {
+        float dur = 0.0f;
+        bool live = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            dur = state_.duration_sec;
+            live = state_.is_live;
+        }
+        if (!live && dur > 0.01f) {
+            seek(std::clamp(normalized_0_1, 0.0f, 1.0f) * dur);
+        }
+    }
+
+    void toggle_mute() {
+        bool target = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            target = !state_.muted;
+        }
+        set_muted(target);
+    }
+
+    void set_fit(VideoFit fit) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_.fit = fit;
+        }
+        notify_listeners();
+    }
+
+    void set_aspect_ratio(float ar) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_.custom_aspect_ratio = (ar > 0.05f) ? ar : 0.0f;
+        }
+        notify_listeners();
+    }
+
+    [[nodiscard]] float position_sec() const { std::lock_guard<std::mutex> lk(mu_); return state_.position_sec; }
+    [[nodiscard]] float duration_sec() const { std::lock_guard<std::mutex> lk(mu_); return state_.duration_sec; }
+    [[nodiscard]] float remaining_sec() const { std::lock_guard<std::mutex> lk(mu_); return state_.remaining_sec(); }
+    [[nodiscard]] float progress() const { std::lock_guard<std::mutex> lk(mu_); return state_.progress(); }
+    [[nodiscard]] float buffered_sec() const { std::lock_guard<std::mutex> lk(mu_); return state_.buffered_sec; }
+    [[nodiscard]] float volume() const { std::lock_guard<std::mutex> lk(mu_); return state_.volume; }
+    [[nodiscard]] float playback_rate() const { std::lock_guard<std::mutex> lk(mu_); return state_.playback_rate; }
+    [[nodiscard]] float fps() const { std::lock_guard<std::mutex> lk(mu_); return state_.fps; }
+    [[nodiscard]] float aspect_ratio() const { std::lock_guard<std::mutex> lk(mu_); return state_.aspect_ratio(); }
+    [[nodiscard]] VideoFit fit() const { std::lock_guard<std::mutex> lk(mu_); return state_.fit; }
+    [[nodiscard]] uint32_t video_width() const { std::lock_guard<std::mutex> lk(mu_); return state_.video_width; }
+    [[nodiscard]] uint32_t video_height() const { std::lock_guard<std::mutex> lk(mu_); return state_.video_height; }
+    [[nodiscard]] bool is_playing() const { std::lock_guard<std::mutex> lk(mu_); return state_.is_playing; }
+    [[nodiscard]] bool is_loading() const { std::lock_guard<std::mutex> lk(mu_); return state_.is_loading; }
+    [[nodiscard]] bool is_buffering() const { std::lock_guard<std::mutex> lk(mu_); return state_.is_buffering; }
+    [[nodiscard]] bool is_live() const { std::lock_guard<std::mutex> lk(mu_); return state_.is_live; }
+    [[nodiscard]] bool is_muted() const { std::lock_guard<std::mutex> lk(mu_); return state_.muted; }
+    [[nodiscard]] bool is_looping() const { std::lock_guard<std::mutex> lk(mu_); return state_.looping; }
+    [[nodiscard]] bool has_video_frame() const { std::lock_guard<std::mutex> lk(mu_); return state_.has_video_frame(); }
+
     void set_volume(float vol) {
         float clamped = std::clamp(vol, 0.0f, 1.0f);
         std::function<void(float)> fn;
@@ -240,8 +313,13 @@ public:
     // Gracefully unhooks video playback, clears URL disk cache, and releases frame memory
     void dispose() {
         std::function<void()> fn;
+        std::optional<SystemChromeConfig> restore_chrome;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            if (state_.fullscreen && saved_chrome_.has_value()) {
+                restore_chrome = *saved_chrome_;
+                saved_chrome_.reset();
+            }
             state_.is_playing = false;
             state_.is_loading = false;
             state_.is_buffering = false;
@@ -265,14 +343,36 @@ public:
             frame_seq_.store(0, std::memory_order_release);
             gpu_frame_seq_.store(0, std::memory_order_release);
         }
+        if (restore_chrome.has_value()) {
+            SystemChrome::apply_config(*restore_chrome);
+        }
         if (fn) fn();
         notify_listeners();
     }
 
     void set_fullscreen(bool fs) {
+        std::optional<SystemChromeConfig> chrome_to_apply;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            state_.fullscreen = fs;
+            if (state_.fullscreen != fs) {
+                state_.fullscreen = fs;
+                if (fs) {
+                    if (!saved_chrome_.has_value()) {
+                        saved_chrome_ = SystemChrome::active_config();
+                    }
+                    SystemChromeConfig fs_cfg = *saved_chrome_;
+                    fs_cfg.ui_mode = SystemUiMode::ImmersiveSticky;
+                    fs_cfg.overlays.clear();
+                    fs_cfg.keep_screen_on = true;
+                    chrome_to_apply = std::move(fs_cfg);
+                } else if (saved_chrome_.has_value()) {
+                    chrome_to_apply = *saved_chrome_;
+                    saved_chrome_.reset();
+                }
+            }
+        }
+        if (chrome_to_apply.has_value()) {
+            SystemChrome::apply_config(*chrome_to_apply);
         }
         touch_hud();
         notify_listeners();
@@ -299,7 +399,20 @@ public:
         hud_last_touch_ = std::chrono::steady_clock::now();
     }
 
-    void toggle_hud(bool auto_hide, float auto_hide_sec) {
+    void show_hud() {
+        touch_hud();
+        notify_listeners();
+    }
+
+    void hide_hud() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            hud_manually_hidden_ = true;
+        }
+        notify_listeners();
+    }
+
+    void toggle_hud(bool auto_hide = true, float auto_hide_sec = 2.0f) {
         {
             std::lock_guard<std::mutex> lk(mu_);
             bool currently_vis = compute_hud_visible_locked(auto_hide, auto_hide_sec);
@@ -313,7 +426,7 @@ public:
         notify_listeners();
     }
 
-    [[nodiscard]] bool is_hud_visible(bool auto_hide, float auto_hide_sec) const {
+    [[nodiscard]] bool is_hud_visible(bool auto_hide = true, float auto_hide_sec = 2.0f) const {
         std::lock_guard<std::mutex> lk(mu_);
         return compute_hud_visible_locked(auto_hide, auto_hide_sec);
     }
@@ -533,6 +646,7 @@ private:
     }
 
     bool compute_hud_visible_locked(bool auto_hide, float auto_hide_sec) const {
+        if (!state_.has_video_frame()) return false;
         if (hud_manually_hidden_) return false;
         if (!auto_hide) return true;
         // Always keep HUD visible while paused, loading, buffering, or on error
@@ -547,6 +661,7 @@ private:
     mutable std::mutex mu_;
     Backend backend_{};
     VideoPlaybackState state_{};
+    std::optional<SystemChromeConfig> saved_chrome_{};
     bool hud_manually_hidden_ = false;
     std::chrono::steady_clock::time_point hud_last_touch_ = std::chrono::steady_clock::now();
     std::vector<std::function<void()>> listeners_{};
@@ -565,5 +680,7 @@ private:
     std::atomic<uint64_t> gpu_frame_seq_{0};
     std::atomic<uint64_t> seek_epoch_{1};
 };
+
+using VideoController = VideoPlayer;
 
 } // namespace pixelzero

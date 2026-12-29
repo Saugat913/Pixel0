@@ -1,5 +1,6 @@
 #include "pixelzero/foundation/platform/desktop_platform.hpp"
 #include "pixelzero/foundation/platform/native_modules.hpp"
+#include "pixelzero/foundation/video/video_player.hpp"
 #include "pixelzero/foundation/assets/cache_manager.hpp"
 
 #if defined(PIXELZERO_HAS_GLFW)
@@ -522,8 +523,18 @@ private:
         glfwSetKeyCallback(win_, [](GLFWwindow* w, int key, int scancode, int action, int mods) {
             auto* self = static_cast<GLFWDesktopWindow*>(glfwGetWindowUserPointer(w));
             if (!self) return;
-            // Ensure Cmd+Q (macOS) and Alt+F4 (Windows/Linux) always close cleanly even with custom titlebars
+            // Ensure Cmd+Q (macOS), Alt+F4 (Windows/Linux), and Escape (fullscreen exit) work cleanly
             if (action == GLFW_PRESS) {
+                if (key == GLFW_KEY_ESCAPE) {
+                    if (VideoPlayer::instance().is_fullscreen()) {
+                        VideoPlayer::instance().set_fullscreen(false);
+                        return;
+                    }
+                    if (self->mode_ != WindowMode::Windowed) {
+                        (void)self->exit_fullscreen();
+                        return;
+                    }
+                }
 #if defined(__APPLE__)
                 if (key == GLFW_KEY_Q && (mods & GLFW_MOD_SUPER)) {
                     glfwSetWindowShouldClose(w, GLFW_TRUE);

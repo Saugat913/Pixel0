@@ -118,6 +118,8 @@ struct SystemIcons {
     static constexpr IconData more_horizontal{L::MoreHorizontal,"more-horizontal"};
     static constexpr IconData maximize       {L::Maximize,      "maximize"};
     static constexpr IconData minimize       {L::Minimize,      "minimize"};
+    static constexpr IconData maximize_2     {L::Maximize2,     "maximize-2"};
+    static constexpr IconData minimize_2     {L::Minimize2,     "minimize-2"};
     static constexpr IconData volume_x       {L::VolumeX,       "volume-x"};
     static constexpr IconData rewind         {L::Rewind,        "rewind"};
     static constexpr IconData fast_forward   {L::FastForward,   "fast-forward"};
@@ -136,7 +138,7 @@ struct SystemIcons {
             sliders, layers, shield, bluetooth, volume, palette,
             music, disc, skip_back, skip_forward, shuffle, repeat,
             radio, mic, compass, list_music, lyrics, mic_vocal, loader,
-            more_horizontal, maximize, minimize, volume_x, rewind, fast_forward
+            more_horizontal, maximize, minimize, maximize_2, minimize_2, volume_x, rewind, fast_forward
         };
         for (const auto& icon : kAll) {
             if (icon.name == n) return icon;

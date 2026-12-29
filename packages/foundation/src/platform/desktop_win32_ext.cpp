@@ -18,6 +18,7 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mmdeviceapi.h>
+#include <mmsystem.h>
 #include <objbase.h>
 #include <propvarutil.h>
 #include <shellapi.h>
@@ -25,6 +26,10 @@
 #include <wincodec.h>
 #include <windows.h>
 #include <winhttp.h>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <sstream>
 
 #include "pixelzero/foundation/assets/cache_manager.hpp"
 #include "pixelzero/foundation/audio/audio_player.hpp"
@@ -812,7 +817,121 @@ static std::string wide_to_utf8(const std::wstring& w) {
     return out;
 }
 
-// Native Win32 Media Foundation Video Engine (HTTP/HTTPS MP4 & local files -> RGBA8 GPU stream)
+// Native Win32 Media Foundation Video Engine (HTTP/HTTPS MP4, HLS .m3u8 & local files -> BGRA8 GPU + waveOut audio)
+struct Win32HlsSegment {
+    std::string url{};
+    float start_sec = 0.0f;
+    float duration_sec = 0.0f;
+};
+
+static bool is_hls_uri(const std::string& uri) {
+    std::string low = uri;
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return low.find(".m3u8") != std::string::npos;
+}
+
+static std::string resolve_hls_url(const std::string& base, const std::string& rel) {
+    if (rel.rfind("http://", 0) == 0 || rel.rfind("https://", 0) == 0) return rel;
+    if (!rel.empty() && rel[0] == '/') {
+        size_t scheme = base.find("://");
+        if (scheme != std::string::npos) {
+            size_t slash = base.find('/', scheme + 3);
+            std::string origin = (slash != std::string::npos) ? base.substr(0, slash) : base;
+            return origin + rel;
+        }
+    }
+    size_t q = base.find('?');
+    std::string clean = (q != std::string::npos) ? base.substr(0, q) : base;
+    size_t last_slash = clean.rfind('/');
+    if (last_slash != std::string::npos) {
+        return clean.substr(0, last_slash + 1) + rel;
+    }
+    return rel;
+}
+
+static bool parse_win32_hls(const std::string& playlist_url,
+                            std::vector<Win32HlsSegment>& out_segs,
+                            std::string& out_init_url,
+                            float& out_total_dur,
+                            bool& out_is_live,
+                            int depth = 0) {
+    if (depth > 3) return false;
+    auto resp = win32_http_request(playlist_url, {}, nullptr, 15);
+    if (resp.status < 200 || resp.status >= 300 || resp.body.empty()) return false;
+
+    std::istringstream iss(resp.body);
+    std::string line;
+    bool is_master = false;
+    long best_bw = -1;
+    std::string best_variant{};
+    long pending_bw = -1;
+    float pending_dur = -1.0f;
+    bool has_endlist = false;
+    float accum = 0.0f;
+
+    while (std::getline(iss, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+        if (line.empty()) continue;
+        if (line.rfind("#EXT-X-STREAM-INF:", 0) == 0) {
+            is_master = true;
+            pending_bw = 0;
+            size_t pos = line.find("BANDWIDTH=");
+            if (pos != std::string::npos) {
+                pending_bw = std::strtol(line.c_str() + pos + 10, nullptr, 10);
+            }
+            continue;
+        }
+        if (is_master && pending_bw >= 0 && line[0] != '#') {
+            // Prefer highest variant up to 6 Mbps (smooth 1080p) or highest available
+            if (best_variant.empty() ||
+                (pending_bw > best_bw && pending_bw <= 6000000) ||
+                (best_bw > 6000000 && pending_bw < best_bw)) {
+                best_bw = pending_bw;
+                best_variant = resolve_hls_url(playlist_url, line);
+            }
+            pending_bw = -1;
+            continue;
+        }
+        if (line.rfind("#EXT-X-MAP:", 0) == 0) {
+            size_t u = line.find("URI=\"");
+            if (u != std::string::npos) {
+                size_t e = line.find('"', u + 5);
+                if (e != std::string::npos) {
+                    out_init_url = resolve_hls_url(playlist_url, line.substr(u + 5, e - (u + 5)));
+                }
+            }
+            continue;
+        }
+        if (line.rfind("#EXTINF:", 0) == 0) {
+            pending_dur = std::strtof(line.c_str() + 8, nullptr);
+            if (pending_dur < 0.0f) pending_dur = 0.0f;
+            continue;
+        }
+        if (line.rfind("#EXT-X-ENDLIST", 0) == 0) {
+            has_endlist = true;
+            continue;
+        }
+        if (line[0] != '#' && pending_dur >= 0.0f) {
+            out_segs.push_back(Win32HlsSegment{
+                .url = resolve_hls_url(playlist_url, line),
+                .start_sec = accum,
+                .duration_sec = pending_dur
+            });
+            accum += pending_dur;
+            pending_dur = -1.0f;
+        }
+    }
+
+    if (is_master && !best_variant.empty()) {
+        out_segs.clear();
+        out_init_url.clear();
+        return parse_win32_hls(best_variant, out_segs, out_init_url, out_total_dur, out_is_live, depth + 1);
+    }
+    out_total_dur = accum;
+    out_is_live = !has_endlist;
+    return !out_segs.empty();
+}
+
 class Win32VideoEngine {
 public:
     static Win32VideoEngine& instance() {
@@ -849,6 +968,13 @@ private:
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_LITE);
 
+        if (is_hls_uri(uri)) {
+            worker_loop_hls(uri, gen);
+            MFShutdown();
+            CoUninitialize();
+            return;
+        }
+
         IMFAttributes* attrs = nullptr;
         IMFSourceReader* reader = nullptr;
         std::wstring wuri = utf8_to_wide(uri);
@@ -864,28 +990,140 @@ private:
             return;
         }
 
+        // Discover actual video & audio stream indices so ReadSample(ANY_STREAM) can feed both cleanly
+        DWORD video_stream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+        DWORD audio_stream = UINT32_MAX;
+        for (DWORD s = 0; s < 16; ++s) {
+            IMFMediaType* nmt = nullptr;
+            HRESULT nhr = reader->GetNativeMediaType(s, 0, &nmt);
+            if (FAILED(nhr) || !nmt) {
+                if (nhr == static_cast<HRESULT>(0xC00D36B3L)) break;
+                continue;
+            }
+            GUID major{};
+            if (SUCCEEDED(nmt->GetGUID(MF_MT_MAJOR_TYPE, &major))) {
+                if (major == MFMediaType_Video && video_stream == static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM)) {
+                    video_stream = s;
+                } else if (major == MFMediaType_Audio && audio_stream == UINT32_MAX) {
+                    audio_stream = s;
+                }
+            }
+            nmt->Release();
+        }
+
+        reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+        reader->SetStreamSelection(video_stream, TRUE);
+
         IMFMediaType* out_type = nullptr;
         if (SUCCEEDED(MFCreateMediaType(&out_type)) && out_type) {
             out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
             out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-            reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, out_type);
+            reader->SetCurrentMediaType(video_stream, nullptr, out_type);
             out_type->Release();
         }
-        reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
-        reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE);
+
+        // Configure audio stream -> 16-bit PCM + native Win32 waveOut audio output
+        HWAVEOUT hwo = nullptr;
+        struct WaveSlot {
+            WAVEHDR hdr{};
+            std::vector<uint8_t> pcm{};
+            bool prepared = false;
+        };
+        std::vector<WaveSlot> wave_slots(24);
+        auto flush_waveout = [&]() {
+            if (!hwo) return;
+            waveOutReset(hwo);
+            for (auto& sl : wave_slots) {
+                if (sl.prepared) {
+                    waveOutUnprepareHeader(hwo, &sl.hdr, sizeof(WAVEHDR));
+                    sl.prepared = false;
+                }
+            }
+        };
+
+        if (audio_stream != UINT32_MAX) {
+            IMFMediaType* aout = nullptr;
+            bool audio_ok = false;
+            if (SUCCEEDED(MFCreateMediaType(&aout)) && aout) {
+                aout->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+                aout->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+                aout->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+                if (SUCCEEDED(reader->SetCurrentMediaType(audio_stream, nullptr, aout))) {
+                    reader->SetStreamSelection(audio_stream, TRUE);
+                    IMFMediaType* act = nullptr;
+                    if (SUCCEEDED(reader->GetCurrentMediaType(audio_stream, &act)) && act) {
+                        UINT32 ch = 2, sr = 48000, bps = 16;
+                        act->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
+                        act->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr);
+                        act->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bps);
+                        act->Release();
+                        if (ch >= 1 && ch <= 8 && sr >= 8000 && sr <= 192000 && bps == 16) {
+                            WAVEFORMATEX wfx{};
+                            wfx.wFormatTag = WAVE_FORMAT_PCM;
+                            wfx.nChannels = static_cast<WORD>(ch);
+                            wfx.nSamplesPerSec = sr;
+                            wfx.wBitsPerSample = 16;
+                            wfx.nBlockAlign = static_cast<WORD>(ch * 2u);
+                            wfx.nAvgBytesPerSec = sr * wfx.nBlockAlign;
+                            if (waveOutOpen(&hwo, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR) {
+                                audio_ok = true;
+                            } else {
+                                hwo = nullptr;
+                            }
+                        }
+                    }
+                }
+                aout->Release();
+            }
+            if (!audio_ok) {
+                reader->SetStreamSelection(audio_stream, FALSE);
+                audio_stream = UINT32_MAX;
+            }
+        }
 
         uint32_t vw = 0, vh = 0;
+        uint32_t coded_w = 0, coded_h = 0;
         float fps = 30.0f;
         float dur_sec = 0.0f;
-        IMFMediaType* cur_type = nullptr;
-        if (SUCCEEDED(reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &cur_type)) && cur_type) {
-            MFGetAttributeSize(cur_type, MF_MT_FRAME_SIZE, &vw, &vh);
-            UINT32 fn = 30, fd = 1;
-            if (SUCCEEDED(MFGetAttributeRatio(cur_type, MF_MT_FRAME_RATE, &fn, &fd)) && fd > 0 && fn > 0) {
-                fps = static_cast<float>(fn) / static_cast<float>(fd);
+        LONG default_stride = 0;
+        bool is_nv12 = false;
+
+        auto refresh_media_type = [&]() {
+            IMFMediaType* ct = nullptr;
+            if (SUCCEEDED(reader->GetCurrentMediaType(video_stream, &ct)) && ct) {
+                UINT32 fw = 0, fh = 0;
+                if (SUCCEEDED(MFGetAttributeSize(ct, MF_MT_FRAME_SIZE, &fw, &fh)) && fw > 0 && fh > 0) {
+                    coded_w = fw;
+                    coded_h = fh;
+                    vw = fw;
+                    vh = fh;
+                }
+                MFVideoArea area{};
+                UINT32 area_sz = 0;
+                if (SUCCEEDED(ct->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&area), sizeof(area), &area_sz)) &&
+                    area_sz == sizeof(area) && area.Area.cx > 0 && area.Area.cy > 0) {
+                    vw = static_cast<uint32_t>(area.Area.cx);
+                    vh = static_cast<uint32_t>(area.Area.cy);
+                }
+                UINT32 fn = 30, fd = 1;
+                if (SUCCEEDED(MFGetAttributeRatio(ct, MF_MT_FRAME_RATE, &fn, &fd)) && fd > 0 && fn > 0) {
+                    fps = static_cast<float>(fn) / static_cast<float>(fd);
+                }
+                GUID subtype{};
+                if (SUCCEEDED(ct->GetGUID(MF_MT_SUBTYPE, &subtype))) {
+                    is_nv12 = (subtype == MFVideoFormat_NV12);
+                }
+                UINT32 raw_stride = 0;
+                if (SUCCEEDED(ct->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride)) && raw_stride != 0) {
+                    default_stride = static_cast<LONG>(raw_stride);
+                } else {
+                    default_stride = is_nv12 ? static_cast<LONG>(coded_w) : static_cast<LONG>(coded_w * 4u);
+                }
+                ct->Release();
             }
-            cur_type->Release();
-        }
+        };
+        refresh_media_type();
+
         PROPVARIANT pv{};
         PropVariantInit(&pv);
         if (SUCCEEDED(reader->GetPresentationAttribute(static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE), MF_PD_DURATION, &pv))) {
@@ -897,26 +1135,18 @@ private:
         VideoPlayer::instance().update_playback_metrics(
             playing_.load(), false, dur_sec <= 0.0f, 0.0f, dur_sec, dur_sec, vw, vh, fps);
 
-        std::vector<uint8_t> rgba;
         auto base_wall_tp = std::chrono::steady_clock::now();
         double base_pts_sec = -1.0;
+        double last_video_pts = -1.0;
         float last_rate = rate_.load(std::memory_order_acquire);
         float last_pos = 0.0f;
         float seek_target_sec = -1.0f;
-
-        // Query default stride (may be padded or negative for bottom-up RGB32!)
-        LONG default_stride = static_cast<LONG>(vw * 4);
-        if (SUCCEEDED(reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &cur_type)) && cur_type) {
-            UINT32 raw_stride = 0;
-            if (SUCCEEDED(cur_type->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride)) && raw_stride != 0) {
-                default_stride = static_cast<LONG>(raw_stride);
-            }
-            cur_type->Release();
-        }
+        bool wave_paused = false;
 
         while (!stop_flag_.load(std::memory_order_acquire) && gen == gen_.load(std::memory_order_acquire)) {
             float req_seek = seek_req_.exchange(-1.0f, std::memory_order_acq_rel);
             if (req_seek >= 0.0f) {
+                flush_waveout();
                 PROPVARIANT spv{};
                 spv.vt = VT_I8;
                 spv.hVal.QuadPart = static_cast<LONGLONG>(req_seek * 1e7);
@@ -924,40 +1154,122 @@ private:
                 seek_target_sec = req_seek;
                 last_pos = req_seek;
                 base_pts_sec = -1.0;
+                last_video_pts = -1.0;
                 base_wall_tp = std::chrono::steady_clock::now();
             }
 
             if (!playing_.load(std::memory_order_acquire)) {
+                if (hwo && !wave_paused) {
+                    waveOutPause(hwo);
+                    wave_paused = true;
+                }
                 VideoPlayer::instance().update_playback_metrics(false, false, dur_sec <= 0.0f, last_pos, dur_sec, dur_sec, vw, vh, fps);
-                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
                 base_pts_sec = -1.0;
                 base_wall_tp = std::chrono::steady_clock::now();
                 continue;
             }
+            if (hwo && wave_paused) {
+                waveOutRestart(hwo);
+                wave_paused = false;
+            }
 
+            DWORD actual_stream = 0;
             DWORD flags = 0;
             LONGLONG ts = 0;
             IMFSample* sample = nullptr;
-            hr = reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, nullptr, &flags, &ts, &sample);
+            const DWORD read_stream = (audio_stream != UINT32_MAX)
+                ? static_cast<DWORD>(MF_SOURCE_READER_ANY_STREAM)
+                : video_stream;
+            hr = reader->ReadSample(read_stream, 0, &actual_stream, &flags, &ts, &sample);
             if (FAILED(hr)) break;
+            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+                if (actual_stream == video_stream) refresh_media_type();
+            }
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
                 if (sample) sample->Release();
-                if (looping_.load(std::memory_order_acquire)) {
-                    PROPVARIANT spv{};
-                    spv.vt = VT_I8;
-                    spv.hVal.QuadPart = 0;
-                    reader->SetCurrentPosition(GUID_NULL, spv);
-                    last_pos = 0.0f;
-                    base_pts_sec = -1.0;
-                    continue;
+                if (actual_stream == video_stream || audio_stream == UINT32_MAX) {
+                    if (looping_.load(std::memory_order_acquire)) {
+                        flush_waveout();
+                        PROPVARIANT spv{};
+                        spv.vt = VT_I8;
+                        spv.hVal.QuadPart = 0;
+                        reader->SetCurrentPosition(GUID_NULL, spv);
+                        last_pos = 0.0f;
+                        base_pts_sec = -1.0;
+                        last_video_pts = -1.0;
+                        continue;
+                    }
+                    playing_.store(false, std::memory_order_release);
+                    VideoPlayer::instance().update_playback_metrics(false, false, dur_sec <= 0.0f, dur_sec, dur_sec, dur_sec, vw, vh, fps);
                 }
-                playing_.store(false, std::memory_order_release);
-                VideoPlayer::instance().update_playback_metrics(false, false, dur_sec <= 0.0f, dur_sec, dur_sec, dur_sec, vw, vh, fps);
                 continue;
             }
             if (!sample) continue;
 
             double pts_sec = std::max(0.0, static_cast<double>(ts) / 1e7);
+
+            // Handle decoded PCM audio samples -> submit to Win32 waveOut immediately
+            if (audio_stream != UINT32_MAX && actual_stream == audio_stream) {
+                if (seek_target_sec >= 0.0f && pts_sec + 0.04 < static_cast<double>(seek_target_sec)) {
+                    sample->Release();
+                    continue;
+                }
+                if (hwo) {
+                    IMFMediaBuffer* abuf = nullptr;
+                    if (SUCCEEDED(sample->ConvertToContiguousBuffer(&abuf)) && abuf) {
+                        BYTE* ap = nullptr;
+                        DWORD alen = 0;
+                        if (SUCCEEDED(abuf->Lock(&ap, nullptr, &alen)) && ap && alen > 0) {
+                            // Reclaim any finished slots and find a free slot
+                            WaveSlot* chosen = nullptr;
+                            for (int attempt = 0; attempt < 40 && !chosen && !stop_flag_.load(std::memory_order_acquire); ++attempt) {
+                                for (auto& sl : wave_slots) {
+                                    if (sl.prepared && (sl.hdr.dwFlags & WHDR_DONE)) {
+                                        waveOutUnprepareHeader(hwo, &sl.hdr, sizeof(WAVEHDR));
+                                        sl.prepared = false;
+                                    }
+                                    if (!sl.prepared && !chosen) chosen = &sl;
+                                }
+                                if (!chosen) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                            }
+                            if (chosen) {
+                                chosen->pcm.resize(alen);
+                                std::memcpy(chosen->pcm.data(), ap, alen);
+                                float gain = muted_.load(std::memory_order_acquire)
+                                    ? 0.0f
+                                    : volume_.load(std::memory_order_acquire);
+                                if (gain <= 0.001f) {
+                                    std::memset(chosen->pcm.data(), 0, alen);
+                                } else if (gain < 0.999f) {
+                                    auto* s16 = reinterpret_cast<int16_t*>(chosen->pcm.data());
+                                    size_t n = alen / 2u;
+                                    for (size_t i = 0; i < n; ++i) {
+                                        s16[i] = static_cast<int16_t>(static_cast<float>(s16[i]) * gain);
+                                    }
+                                }
+                                std::memset(&chosen->hdr, 0, sizeof(WAVEHDR));
+                                chosen->hdr.lpData = reinterpret_cast<LPSTR>(chosen->pcm.data());
+                                chosen->hdr.dwBufferLength = alen;
+                                if (waveOutPrepareHeader(hwo, &chosen->hdr, sizeof(WAVEHDR)) == MMSYSERR_NOERROR) {
+                                    chosen->prepared = true;
+                                    waveOutWrite(hwo, &chosen->hdr, sizeof(WAVEHDR));
+                                }
+                            }
+                            abuf->Unlock();
+                        }
+                        abuf->Release();
+                    }
+                }
+                sample->Release();
+                continue;
+            }
+
+            if (actual_stream != video_stream) {
+                sample->Release();
+                continue;
+            }
+
             // After a keyframe seek, decode forward and drop pre-target frames until reaching seek_target_sec
             if (seek_target_sec >= 0.0f) {
                 if (pts_sec + 0.04 < static_cast<double>(seek_target_sec)) {
@@ -966,23 +1278,43 @@ private:
                 }
                 seek_target_sec = -1.0f;
                 base_pts_sec = pts_sec;
+                last_video_pts = pts_sec;
                 base_wall_tp = std::chrono::steady_clock::now();
             }
 
-            // PTS-based presentation scheduling (re-anchors cleanly on rate change or discontinuity)
+            // Smooth PTS-based presentation pacing (no 2s cutoff bug, no burst catch-up!)
             float cur_rate = std::max(0.25f, rate_.load(std::memory_order_acquire));
-            if (base_pts_sec < 0.0 || std::abs(cur_rate - last_rate) > 0.01f || std::abs(pts_sec - base_pts_sec) > 5.0) {
+            bool discontinuity = (last_video_pts >= 0.0 && std::abs(pts_sec - last_video_pts) > 1.5);
+            if (base_pts_sec < 0.0 || std::abs(cur_rate - last_rate) > 0.01f || discontinuity) {
                 base_pts_sec = pts_sec;
                 base_wall_tp = std::chrono::steady_clock::now();
                 last_rate = cur_rate;
             } else {
                 double target_wall_sec = (pts_sec - base_pts_sec) / static_cast<double>(cur_rate);
-                if (target_wall_sec > 0.0 && target_wall_sec < 2.0) {
-                    auto target_tp = base_wall_tp + std::chrono::microseconds(static_cast<int64_t>(target_wall_sec * 1e6));
-                    auto now = std::chrono::steady_clock::now();
-                    if (target_tp > now) std::this_thread::sleep_until(target_tp);
+                auto target_tp = base_wall_tp + std::chrono::microseconds(static_cast<int64_t>(target_wall_sec * 1e6));
+                auto now = std::chrono::steady_clock::now();
+                double delta_sec = std::chrono::duration<double>(target_tp - now).count();
+                if (delta_sec < -0.35) {
+                    // Network or decode stall: re-anchor cleanly so playback never bursts fast-forward!
+                    base_pts_sec = pts_sec;
+                    base_wall_tp = now;
+                } else if (delta_sec > 0.0 && delta_sec < 1.5) {
+                    while (std::chrono::steady_clock::now() < target_tp) {
+                        if (stop_flag_.load(std::memory_order_acquire) ||
+                            !playing_.load(std::memory_order_acquire) ||
+                            seek_req_.load(std::memory_order_acquire) >= 0.0f) {
+                            break;
+                        }
+                        auto rem = target_tp - std::chrono::steady_clock::now();
+                        if (rem > std::chrono::milliseconds(8)) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(6));
+                        } else if (rem > std::chrono::microseconds(0)) {
+                            std::this_thread::sleep_for(rem);
+                        }
+                    }
                 }
             }
+            last_video_pts = pts_sec;
 
             IMFMediaBuffer* buf = nullptr;
             if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
@@ -1001,21 +1333,49 @@ private:
                 }
                 if (!locked2d) {
                     if (SUCCEEDED(buf->Lock(&scan0, nullptr, &cur_len)) && scan0) {
+                        if (!is_nv12 && coded_h > 0 && cur_len > 0) {
+                            LONG inferred = static_cast<LONG>(cur_len / coded_h);
+                            if (inferred >= static_cast<LONG>(vw * 4u) &&
+                                static_cast<size_t>(std::abs(pitch)) * coded_h != cur_len) {
+                                pitch = (pitch < 0) ? -inferred : inferred;
+                            }
+                        }
                         if (pitch < 0) {
                             // Bottom-up buffer starts at last row when using Lock()
-                            scan0 += static_cast<size_t>(vh - 1) * static_cast<size_t>(-pitch);
+                            scan0 += static_cast<size_t>(coded_h - 1) * static_cast<size_t>(-pitch);
                         }
                     } else {
                         scan0 = nullptr;
                     }
                 }
                 if (scan0 && vw > 0 && vh > 0) {
-                    // Direct BGRA8 handoff (zero scalar BGRA->RGBA swizzle, zero extra VideoPlayer memcpy;
-                    // Vulkan samples VK_FORMAT_B8G8R8A8_UNORM directly on the GPU!)
                     const size_t row_bytes = static_cast<size_t>(vw) * 4u;
                     const size_t need = row_bytes * static_cast<size_t>(vh);
                     auto frame_buf = std::make_shared<std::vector<uint8_t>>(need);
-                    if (pitch == static_cast<LONG>(row_bytes)) {
+                    if (is_nv12) {
+                        const intptr_t y_stride = (pitch != 0) ? static_cast<intptr_t>(std::abs(pitch)) : static_cast<intptr_t>(coded_w);
+                        const uint8_t* y_plane = reinterpret_cast<const uint8_t*>(scan0);
+                        const uint8_t* uv_plane = y_plane + static_cast<size_t>(y_stride) * coded_h;
+                        uint8_t* dst = frame_buf->data();
+                        for (uint32_t y = 0; y < vh; ++y) {
+                            const uint8_t* yr = y_plane + static_cast<size_t>(y) * y_stride;
+                            const uint8_t* uvr = uv_plane + static_cast<size_t>(y >> 1) * y_stride;
+                            uint8_t* dr = dst + static_cast<size_t>(y) * row_bytes;
+                            for (uint32_t x = 0; x < vw; ++x) {
+                                int Y = static_cast<int>(yr[x]) - 16;
+                                int U = static_cast<int>(uvr[(x & ~1u)]) - 128;
+                                int V = static_cast<int>(uvr[(x & ~1u) + 1u]) - 128;
+                                int C = Y * 298;
+                                int R = (C + 409 * V + 128) >> 8;
+                                int G = (C - 100 * U - 208 * V + 128) >> 8;
+                                int B = (C + 516 * U + 128) >> 8;
+                                dr[x * 4u + 0u] = static_cast<uint8_t>(std::clamp(B, 0, 255));
+                                dr[x * 4u + 1u] = static_cast<uint8_t>(std::clamp(G, 0, 255));
+                                dr[x * 4u + 2u] = static_cast<uint8_t>(std::clamp(R, 0, 255));
+                                dr[x * 4u + 3u] = 255;
+                            }
+                        }
+                    } else if (pitch == static_cast<LONG>(row_bytes)) {
                         std::memcpy(frame_buf->data(), scan0, need);
                     } else {
                         for (uint32_t y = 0; y < vh; ++y) {
@@ -1040,9 +1400,464 @@ private:
             VideoPlayer::instance().update_playback_metrics(true, false, dur_sec <= 0.0f, last_pos, dur_sec, dur_sec, vw, vh, fps);
         }
 
+        flush_waveout();
+        if (hwo) {
+            waveOutClose(hwo);
+            hwo = nullptr;
+        }
         reader->Release();
         MFShutdown();
         CoUninitialize();
+    }
+
+    void worker_loop_hls(const std::string& uri, uint64_t gen) {
+        std::vector<Win32HlsSegment> segs;
+        std::string init_url;
+        float total_dur = 0.0f;
+        bool is_live = false;
+        if (!parse_win32_hls(uri, segs, init_url, total_dur, is_live) || segs.empty()) {
+            VideoPlayer::instance().report_error("Could not load HLS playlist");
+            return;
+        }
+
+        std::string init_bytes;
+        if (!init_url.empty()) {
+            auto r = win32_http_request(init_url, {}, nullptr, 15);
+            if (r.status >= 200 && r.status < 300) init_bytes = std::move(r.body);
+        }
+
+        std::error_code ec;
+        std::filesystem::path tmp_dir = std::filesystem::temp_directory_path(ec) /
+            ("pixelzero_hls_" + std::to_string(gen));
+        std::filesystem::create_directories(tmp_dir, ec);
+
+        auto download_seg = [tmp_dir, init_bytes](size_t idx, const std::string& seg_url) -> std::string {
+            auto r = win32_http_request(seg_url, {}, nullptr, 15);
+            if (r.status < 200 || r.status >= 300 || r.body.empty()) return {};
+            std::string ext = ".ts";
+            if (!init_bytes.empty() || seg_url.find(".m4s") != std::string::npos || seg_url.find(".mp4") != std::string::npos) {
+                ext = ".mp4";
+            }
+            auto p = tmp_dir / ("seg_" + std::to_string(idx) + ext);
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            if (!ofs) return {};
+            if (!init_bytes.empty()) ofs.write(init_bytes.data(), static_cast<std::streamsize>(init_bytes.size()));
+            ofs.write(r.body.data(), static_cast<std::streamsize>(r.body.size()));
+            ofs.close();
+            return p.string();
+        };
+
+        HWAVEOUT hwo = nullptr;
+        UINT32 hwo_ch = 0, hwo_sr = 0;
+        struct WaveSlot {
+            WAVEHDR hdr{};
+            std::vector<uint8_t> pcm{};
+            bool prepared = false;
+        };
+        std::vector<WaveSlot> wave_slots(24);
+        auto flush_waveout = [&]() {
+            if (!hwo) return;
+            waveOutReset(hwo);
+            for (auto& sl : wave_slots) {
+                if (sl.prepared) {
+                    waveOutUnprepareHeader(hwo, &sl.hdr, sizeof(WAVEHDR));
+                    sl.prepared = false;
+                }
+            }
+        };
+
+        size_t seg_idx = 0;
+        float pending_local_seek = -1.0f;
+        uint32_t vw = 0, vh = 0;
+        float fps = 30.0f;
+        float last_global_pos = 0.0f;
+        bool wave_paused = false;
+
+        std::future<std::string> prefetch_fut;
+        size_t prefetch_idx = SIZE_MAX;
+
+        VideoPlayer::instance().update_playback_metrics(
+            playing_.load(), true, is_live, 0.0f, total_dur, 0.0f, 0, 0, 30.0f);
+
+        while (!stop_flag_.load(std::memory_order_acquire) && gen == gen_.load(std::memory_order_acquire)) {
+            if (seg_idx >= segs.size()) {
+                if (looping_.load(std::memory_order_acquire)) {
+                    flush_waveout();
+                    seg_idx = 0;
+                    pending_local_seek = -1.0f;
+                    continue;
+                }
+                playing_.store(false, std::memory_order_release);
+                VideoPlayer::instance().update_playback_metrics(false, false, is_live, total_dur, total_dur, total_dur, vw, vh, fps);
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                float req = seek_req_.exchange(-1.0f, std::memory_order_acq_rel);
+                if (req >= 0.0f) {
+                    flush_waveout();
+                    seg_idx = 0;
+                    for (size_t i = 0; i < segs.size(); ++i) {
+                        if (req >= segs[i].start_sec) seg_idx = i;
+                    }
+                    pending_local_seek = std::max(0.0f, req - segs[seg_idx].start_sec);
+                    playing_.store(true, std::memory_order_release);
+                }
+                continue;
+            }
+
+            std::string seg_path;
+            if (prefetch_idx == seg_idx && prefetch_fut.valid()) {
+                seg_path = prefetch_fut.get();
+                prefetch_idx = SIZE_MAX;
+            } else {
+                seg_path = download_seg(seg_idx, segs[seg_idx].url);
+            }
+            if (stop_flag_.load(std::memory_order_acquire) || gen != gen_.load(std::memory_order_acquire)) break;
+            if (seg_path.empty()) {
+                ++seg_idx;
+                continue;
+            }
+
+            // Prefetch next segment in background while decoding current segment
+            if (seg_idx + 1 < segs.size() && prefetch_idx != seg_idx + 1) {
+                prefetch_idx = seg_idx + 1;
+                prefetch_fut = std::async(std::launch::async, download_seg, seg_idx + 1, segs[seg_idx + 1].url);
+            }
+
+            IMFAttributes* attrs = nullptr;
+            IMFSourceReader* reader = nullptr;
+            if (SUCCEEDED(MFCreateAttributes(&attrs, 1)) && attrs) {
+                attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+            }
+            std::wstring wpath = utf8_to_wide(seg_path);
+            HRESULT hr = MFCreateSourceReaderFromURL(wpath.c_str(), attrs, &reader);
+            if (attrs) attrs->Release();
+            if (FAILED(hr) || !reader) {
+                std::filesystem::remove(seg_path, ec);
+                ++seg_idx;
+                continue;
+            }
+
+            DWORD video_stream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+            DWORD audio_stream = UINT32_MAX;
+            for (DWORD s = 0; s < 16; ++s) {
+                IMFMediaType* nmt = nullptr;
+                HRESULT nhr = reader->GetNativeMediaType(s, 0, &nmt);
+                if (FAILED(nhr) || !nmt) {
+                    if (nhr == static_cast<HRESULT>(0xC00D36B3L)) break;
+                    continue;
+                }
+                GUID major{};
+                if (SUCCEEDED(nmt->GetGUID(MF_MT_MAJOR_TYPE, &major))) {
+                    if (major == MFMediaType_Video && video_stream == static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM)) {
+                        video_stream = s;
+                    } else if (major == MFMediaType_Audio && audio_stream == UINT32_MAX) {
+                        audio_stream = s;
+                    }
+                }
+                nmt->Release();
+            }
+
+            reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+            reader->SetStreamSelection(video_stream, TRUE);
+            IMFMediaType* out_type = nullptr;
+            if (SUCCEEDED(MFCreateMediaType(&out_type)) && out_type) {
+                out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+                reader->SetCurrentMediaType(video_stream, nullptr, out_type);
+                out_type->Release();
+            }
+
+            if (audio_stream != UINT32_MAX) {
+                IMFMediaType* aout = nullptr;
+                bool aok = false;
+                if (SUCCEEDED(MFCreateMediaType(&aout)) && aout) {
+                    aout->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+                    aout->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+                    aout->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+                    if (SUCCEEDED(reader->SetCurrentMediaType(audio_stream, nullptr, aout))) {
+                        reader->SetStreamSelection(audio_stream, TRUE);
+                        IMFMediaType* act = nullptr;
+                        if (SUCCEEDED(reader->GetCurrentMediaType(audio_stream, &act)) && act) {
+                            UINT32 ch = 2, sr = 48000, bps = 16;
+                            act->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
+                            act->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr);
+                            act->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bps);
+                            act->Release();
+                            if (ch >= 1 && ch <= 8 && sr >= 8000 && sr <= 192000 && bps == 16) {
+                                if (!hwo || hwo_ch != ch || hwo_sr != sr) {
+                                    flush_waveout();
+                                    if (hwo) { waveOutClose(hwo); hwo = nullptr; }
+                                    WAVEFORMATEX wfx{};
+                                    wfx.wFormatTag = WAVE_FORMAT_PCM;
+                                    wfx.nChannels = static_cast<WORD>(ch);
+                                    wfx.nSamplesPerSec = sr;
+                                    wfx.wBitsPerSample = 16;
+                                    wfx.nBlockAlign = static_cast<WORD>(ch * 2u);
+                                    wfx.nAvgBytesPerSec = sr * wfx.nBlockAlign;
+                                    if (waveOutOpen(&hwo, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR) {
+                                        hwo_ch = ch; hwo_sr = sr; aok = true;
+                                    }
+                                } else {
+                                    aok = true;
+                                }
+                            }
+                        }
+                    }
+                    aout->Release();
+                }
+                if (!aok) {
+                    reader->SetStreamSelection(audio_stream, FALSE);
+                    audio_stream = UINT32_MAX;
+                }
+            }
+
+            uint32_t coded_w = 0, coded_h = 0;
+            LONG default_stride = 0;
+            bool is_nv12 = false;
+            auto refresh_mt = [&]() {
+                IMFMediaType* ct = nullptr;
+                if (SUCCEEDED(reader->GetCurrentMediaType(video_stream, &ct)) && ct) {
+                    UINT32 fw = 0, fh = 0;
+                    if (SUCCEEDED(MFGetAttributeSize(ct, MF_MT_FRAME_SIZE, &fw, &fh)) && fw > 0 && fh > 0) {
+                        coded_w = fw; coded_h = fh; vw = fw; vh = fh;
+                    }
+                    MFVideoArea area{}; UINT32 asz = 0;
+                    if (SUCCEEDED(ct->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&area), sizeof(area), &asz)) &&
+                        asz == sizeof(area) && area.Area.cx > 0 && area.Area.cy > 0) {
+                        vw = static_cast<uint32_t>(area.Area.cx);
+                        vh = static_cast<uint32_t>(area.Area.cy);
+                    }
+                    UINT32 fn = 30, fd = 1;
+                    if (SUCCEEDED(MFGetAttributeRatio(ct, MF_MT_FRAME_RATE, &fn, &fd)) && fd > 0 && fn > 0) {
+                        fps = static_cast<float>(fn) / static_cast<float>(fd);
+                    }
+                    GUID sub{};
+                    if (SUCCEEDED(ct->GetGUID(MF_MT_SUBTYPE, &sub))) is_nv12 = (sub == MFVideoFormat_NV12);
+                    UINT32 rs = 0;
+                    if (SUCCEEDED(ct->GetUINT32(MF_MT_DEFAULT_STRIDE, &rs)) && rs != 0) default_stride = static_cast<LONG>(rs);
+                    else default_stride = is_nv12 ? static_cast<LONG>(coded_w) : static_cast<LONG>(coded_w * 4u);
+                    ct->Release();
+                }
+            };
+            refresh_mt();
+
+            double seg_base_pts = -1.0;
+            double base_pts_sec = -1.0;
+            double last_video_pts = -1.0;
+            auto base_wall_tp = std::chrono::steady_clock::now();
+            float last_rate = rate_.load(std::memory_order_acquire);
+            bool jumped = false;
+
+            while (!stop_flag_.load(std::memory_order_acquire) && gen == gen_.load(std::memory_order_acquire)) {
+                float req_seek = seek_req_.exchange(-1.0f, std::memory_order_acq_rel);
+                if (req_seek >= 0.0f) {
+                    flush_waveout();
+                    size_t target_seg = 0;
+                    for (size_t i = 0; i < segs.size(); ++i) {
+                        if (req_seek >= segs[i].start_sec) target_seg = i;
+                    }
+                    seg_idx = target_seg;
+                    pending_local_seek = std::max(0.0f, req_seek - segs[target_seg].start_sec);
+                    jumped = true;
+                    break;
+                }
+
+                if (!playing_.load(std::memory_order_acquire)) {
+                    if (hwo && !wave_paused) { waveOutPause(hwo); wave_paused = true; }
+                    VideoPlayer::instance().update_playback_metrics(false, false, is_live, last_global_pos, total_dur,
+                        std::min(total_dur, segs[seg_idx].start_sec + segs[seg_idx].duration_sec), vw, vh, fps);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    base_pts_sec = -1.0;
+                    base_wall_tp = std::chrono::steady_clock::now();
+                    continue;
+                }
+                if (hwo && wave_paused) { waveOutRestart(hwo); wave_paused = false; }
+
+                DWORD actual_stream = 0, flags = 0;
+                LONGLONG ts = 0;
+                IMFSample* sample = nullptr;
+                const DWORD rstream = (audio_stream != UINT32_MAX)
+                    ? static_cast<DWORD>(MF_SOURCE_READER_ANY_STREAM) : video_stream;
+                hr = reader->ReadSample(rstream, 0, &actual_stream, &flags, &ts, &sample);
+                if (FAILED(hr)) break;
+                if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+                    if (actual_stream == video_stream) refresh_mt();
+                }
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+                    if (sample) sample->Release();
+                    if (actual_stream == video_stream || audio_stream == UINT32_MAX) break;
+                    continue;
+                }
+                if (!sample) continue;
+
+                double raw_pts = std::max(0.0, static_cast<double>(ts) / 1e7);
+                if (seg_base_pts < 0.0) seg_base_pts = raw_pts;
+                double local_pts = std::max(0.0, raw_pts - seg_base_pts);
+
+                if (audio_stream != UINT32_MAX && actual_stream == audio_stream) {
+                    if (pending_local_seek >= 0.0f && local_pts + 0.04 < static_cast<double>(pending_local_seek)) {
+                        sample->Release(); continue;
+                    }
+                    if (hwo) {
+                        IMFMediaBuffer* abuf = nullptr;
+                        if (SUCCEEDED(sample->ConvertToContiguousBuffer(&abuf)) && abuf) {
+                            BYTE* ap = nullptr; DWORD alen = 0;
+                            if (SUCCEEDED(abuf->Lock(&ap, nullptr, &alen)) && ap && alen > 0) {
+                                WaveSlot* chosen = nullptr;
+                                for (int att = 0; att < 40 && !chosen && !stop_flag_.load(std::memory_order_acquire); ++att) {
+                                    for (auto& sl : wave_slots) {
+                                        if (sl.prepared && (sl.hdr.dwFlags & WHDR_DONE)) {
+                                            waveOutUnprepareHeader(hwo, &sl.hdr, sizeof(WAVEHDR));
+                                            sl.prepared = false;
+                                        }
+                                        if (!sl.prepared && !chosen) chosen = &sl;
+                                    }
+                                    if (!chosen) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                                }
+                                if (chosen) {
+                                    chosen->pcm.resize(alen);
+                                    std::memcpy(chosen->pcm.data(), ap, alen);
+                                    float gain = muted_.load(std::memory_order_acquire) ? 0.0f : volume_.load(std::memory_order_acquire);
+                                    if (gain <= 0.001f) std::memset(chosen->pcm.data(), 0, alen);
+                                    else if (gain < 0.999f) {
+                                        auto* s16 = reinterpret_cast<int16_t*>(chosen->pcm.data());
+                                        for (size_t i = 0; i < alen / 2u; ++i) s16[i] = static_cast<int16_t>(static_cast<float>(s16[i]) * gain);
+                                    }
+                                    std::memset(&chosen->hdr, 0, sizeof(WAVEHDR));
+                                    chosen->hdr.lpData = reinterpret_cast<LPSTR>(chosen->pcm.data());
+                                    chosen->hdr.dwBufferLength = alen;
+                                    if (waveOutPrepareHeader(hwo, &chosen->hdr, sizeof(WAVEHDR)) == MMSYSERR_NOERROR) {
+                                        chosen->prepared = true;
+                                        waveOutWrite(hwo, &chosen->hdr, sizeof(WAVEHDR));
+                                    }
+                                }
+                                abuf->Unlock();
+                            }
+                            abuf->Release();
+                        }
+                    }
+                    sample->Release();
+                    continue;
+                }
+
+                if (actual_stream != video_stream) { sample->Release(); continue; }
+                if (pending_local_seek >= 0.0f) {
+                    if (local_pts + 0.04 < static_cast<double>(pending_local_seek)) {
+                        sample->Release(); continue;
+                    }
+                    pending_local_seek = -1.0f;
+                    base_pts_sec = local_pts;
+                    last_video_pts = local_pts;
+                    base_wall_tp = std::chrono::steady_clock::now();
+                }
+
+                float cur_rate = std::max(0.25f, rate_.load(std::memory_order_acquire));
+                bool disc = (last_video_pts >= 0.0 && std::abs(local_pts - last_video_pts) > 1.5);
+                if (base_pts_sec < 0.0 || std::abs(cur_rate - last_rate) > 0.01f || disc) {
+                    base_pts_sec = local_pts;
+                    base_wall_tp = std::chrono::steady_clock::now();
+                    last_rate = cur_rate;
+                } else {
+                    double target_wall = (local_pts - base_pts_sec) / static_cast<double>(cur_rate);
+                    auto target_tp = base_wall_tp + std::chrono::microseconds(static_cast<int64_t>(target_wall * 1e6));
+                    auto now = std::chrono::steady_clock::now();
+                    double delta = std::chrono::duration<double>(target_tp - now).count();
+                    if (delta < -0.35) {
+                        base_pts_sec = local_pts;
+                        base_wall_tp = now;
+                    } else if (delta > 0.0 && delta < 1.5) {
+                        while (std::chrono::steady_clock::now() < target_tp) {
+                            if (stop_flag_.load(std::memory_order_acquire) || !playing_.load(std::memory_order_acquire) ||
+                                seek_req_.load(std::memory_order_acquire) >= 0.0f) break;
+                            auto rem = target_tp - std::chrono::steady_clock::now();
+                            if (rem > std::chrono::milliseconds(8)) std::this_thread::sleep_for(std::chrono::milliseconds(6));
+                            else if (rem > std::chrono::microseconds(0)) std::this_thread::sleep_for(rem);
+                        }
+                    }
+                }
+                last_video_pts = local_pts;
+
+                IMFMediaBuffer* buf = nullptr;
+                if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
+                    IMF2DBuffer* buf2d = nullptr;
+                    BYTE* scan0 = nullptr;
+                    LONG pitch = default_stride;
+                    bool locked2d = false;
+                    DWORD cur_len = 0;
+                    if (SUCCEEDED(buf->QueryInterface(IID_PPV_ARGS(&buf2d))) && buf2d) {
+                        if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch)) && scan0) locked2d = true;
+                        else { buf2d->Release(); buf2d = nullptr; }
+                    }
+                    if (!locked2d) {
+                        if (SUCCEEDED(buf->Lock(&scan0, nullptr, &cur_len)) && scan0) {
+                            if (!is_nv12 && coded_h > 0 && cur_len > 0) {
+                                LONG inf = static_cast<LONG>(cur_len / coded_h);
+                                if (inf >= static_cast<LONG>(vw * 4u) && static_cast<size_t>(std::abs(pitch)) * coded_h != cur_len) {
+                                    pitch = (pitch < 0) ? -inf : inf;
+                                }
+                            }
+                            if (pitch < 0) scan0 += static_cast<size_t>(coded_h - 1) * static_cast<size_t>(-pitch);
+                        } else scan0 = nullptr;
+                    }
+                    if (scan0 && vw > 0 && vh > 0) {
+                        const size_t row_bytes = static_cast<size_t>(vw) * 4u;
+                        const size_t need = row_bytes * static_cast<size_t>(vh);
+                        auto frame_buf = std::make_shared<std::vector<uint8_t>>(need);
+                        if (is_nv12) {
+                            const intptr_t ys = (pitch != 0) ? static_cast<intptr_t>(std::abs(pitch)) : static_cast<intptr_t>(coded_w);
+                            const uint8_t* yp = reinterpret_cast<const uint8_t*>(scan0);
+                            const uint8_t* uvp = yp + static_cast<size_t>(ys) * coded_h;
+                            uint8_t* dst = frame_buf->data();
+                            for (uint32_t y = 0; y < vh; ++y) {
+                                const uint8_t* yr = yp + static_cast<size_t>(y) * ys;
+                                const uint8_t* uvr = uvp + static_cast<size_t>(y >> 1) * ys;
+                                uint8_t* dr = dst + static_cast<size_t>(y) * row_bytes;
+                                for (uint32_t x = 0; x < vw; ++x) {
+                                    int Y = static_cast<int>(yr[x]) - 16;
+                                    int U = static_cast<int>(uvr[(x & ~1u)]) - 128;
+                                    int V = static_cast<int>(uvr[(x & ~1u) + 1u]) - 128;
+                                    int C = Y * 298;
+                                    dr[x * 4u + 0u] = static_cast<uint8_t>(std::clamp((C + 516 * U + 128) >> 8, 0, 255));
+                                    dr[x * 4u + 1u] = static_cast<uint8_t>(std::clamp((C - 100 * U - 208 * V + 128) >> 8, 0, 255));
+                                    dr[x * 4u + 2u] = static_cast<uint8_t>(std::clamp((C + 409 * V + 128) >> 8, 0, 255));
+                                    dr[x * 4u + 3u] = 255;
+                                }
+                            }
+                        } else if (pitch == static_cast<LONG>(row_bytes)) {
+                            std::memcpy(frame_buf->data(), scan0, need);
+                        } else {
+                            for (uint32_t y = 0; y < vh; ++y) {
+                                const uint8_t* row = reinterpret_cast<const uint8_t*>(scan0 + static_cast<intptr_t>(y) * static_cast<intptr_t>(pitch));
+                                std::memcpy(frame_buf->data() + static_cast<size_t>(y) * row_bytes, row, row_bytes);
+                            }
+                        }
+                        VideoPlayer::instance().push_frame_shared(std::move(frame_buf), vw, vh, VideoPixelFormat::BGRA8);
+                    }
+                    if (locked2d && buf2d) { buf2d->Unlock2D(); buf2d->Release(); }
+                    else if (scan0) buf->Unlock();
+                    buf->Release();
+                }
+                sample->Release();
+
+                last_global_pos = std::min(total_dur, segs[seg_idx].start_sec + static_cast<float>(local_pts));
+                VideoPlayer::instance().update_playback_metrics(
+                    playing_.load(std::memory_order_acquire), false, is_live,
+                    last_global_pos, total_dur,
+                    std::min(total_dur, segs[seg_idx].start_sec + segs[seg_idx].duration_sec),
+                    vw, vh, fps);
+            }
+
+            reader->Release();
+            std::filesystem::remove(seg_path, ec);
+            if (!jumped) ++seg_idx;
+        }
+
+        if (prefetch_fut.valid()) {
+            std::string p = prefetch_fut.get();
+            if (!p.empty()) std::filesystem::remove(p, ec);
+        }
+        flush_waveout();
+        if (hwo) { waveOutClose(hwo); hwo = nullptr; }
+        std::filesystem::remove_all(tmp_dir, ec);
     }
 
     std::atomic<uint64_t> gen_{0};
@@ -1495,20 +2310,48 @@ namespace {
 WNDPROC g_orig_wndproc = nullptr;
 bool g_borderless_resizable = false;
 
+bool is_borderless_fullscreen(HWND hwnd) {
+    RECT rc{};
+    if (!GetWindowRect(hwnd, &rc)) return false;
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
+    return rc.left <= mi.rcMonitor.left && rc.top <= mi.rcMonitor.top &&
+           rc.right >= mi.rcMonitor.right && rc.bottom >= mi.rcMonitor.bottom;
+}
+
 LRESULT CALLBACK pz_borderless_resize_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_NCHITTEST && g_borderless_resizable && !IsZoomed(hwnd)) {
+    if (msg == WM_NCCALCSIZE && wp == TRUE && g_borderless_resizable) {
+        // Keep full client area with zero white OS border while preserving native WS_THICKFRAME 8-way resize!
+        if (IsZoomed(hwnd)) {
+            auto* ncp = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
+            int pad = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+            ncp->rgrc[0].left   += pad;
+            ncp->rgrc[0].top    += pad;
+            ncp->rgrc[0].right  -= pad;
+            ncp->rgrc[0].bottom -= pad;
+        }
+        return 0;
+    }
+    if (msg == WM_NCHITTEST && g_borderless_resizable && !IsZoomed(hwnd) && !is_borderless_fullscreen(hwnd)) {
         POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
         RECT rc{};
         GetWindowRect(hwnd, &rc);
-        constexpr LONG kGrip = 7;
-        const bool left   = (pt.x >= rc.left   && pt.x < rc.left + kGrip);
-        const bool right  = (pt.x <= rc.right  && pt.x > rc.right - kGrip);
-        const bool top    = (pt.y >= rc.top    && pt.y < rc.top + kGrip);
-        const bool bottom = (pt.y <= rc.bottom && pt.y > rc.bottom - kGrip);
-        if (top && left)     return HTTOPLEFT;
-        if (top && right)    return HTTOPRIGHT;
-        if (bottom && left)  return HTBOTTOMLEFT;
-        if (bottom && right) return HTBOTTOMRIGHT;
+        constexpr LONG kEdge = 8;
+        constexpr LONG kCorner = 14;
+        const bool left   = (pt.x >= rc.left   && pt.x < rc.left + kEdge);
+        const bool right  = (pt.x <= rc.right  && pt.x > rc.right - kEdge);
+        const bool top    = (pt.y >= rc.top    && pt.y < rc.top + kEdge);
+        const bool bottom = (pt.y <= rc.bottom && pt.y > rc.bottom - kEdge);
+        const bool c_left   = (pt.x >= rc.left   && pt.x < rc.left + kCorner);
+        const bool c_right  = (pt.x <= rc.right  && pt.x > rc.right - kCorner);
+        const bool c_top    = (pt.y >= rc.top    && pt.y < rc.top + kCorner);
+        const bool c_bottom = (pt.y <= rc.bottom && pt.y > rc.bottom - kCorner);
+        if ((top && c_left)   || (left && c_top))     return HTTOPLEFT;
+        if ((top && c_right)  || (right && c_top))    return HTTOPRIGHT;
+        if ((bottom && c_left)|| (left && c_bottom))  return HTBOTTOMLEFT;
+        if ((bottom && c_right)||(right && c_bottom)) return HTBOTTOMRIGHT;
         if (left)            return HTLEFT;
         if (right)           return HTRIGHT;
         if (top)             return HTTOP;
@@ -1538,9 +2381,16 @@ void apply_native_window_decorations(GLFWwindow* win, bool dark_titlebar) {
     const bool is_decorated = (glfwGetWindowAttrib(win, GLFW_DECORATED) == GLFW_TRUE);
     const bool is_resizable = (glfwGetWindowAttrib(win, GLFW_RESIZABLE) == GLFW_TRUE);
     g_borderless_resizable = (!is_decorated && is_resizable);
-    if (g_borderless_resizable && !g_orig_wndproc) {
-        g_orig_wndproc = reinterpret_cast<WNDPROC>(
-            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&pz_borderless_resize_wndproc)));
+    if (g_borderless_resizable) {
+        if (!g_orig_wndproc) {
+            g_orig_wndproc = reinterpret_cast<WNDPROC>(
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&pz_borderless_resize_wndproc)));
+        }
+        LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        style |= (WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 

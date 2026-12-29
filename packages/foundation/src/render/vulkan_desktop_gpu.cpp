@@ -887,6 +887,13 @@ private:
                     VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
                     ivci.image = vt.img; ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
                     ivci.format = vk_fmt;
+                    // Force alpha=1.0 in GPU hardware so BGRX/RGB32 frames (where X=0x00 on Win32 Media Foundation) render opaque!
+                    ivci.components = {
+                        VK_COMPONENT_SWIZZLE_IDENTITY,
+                        VK_COMPONENT_SWIZZLE_IDENTITY,
+                        VK_COMPONENT_SWIZZLE_IDENTITY,
+                        VK_COMPONENT_SWIZZLE_ONE
+                    };
                     ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                     vkCreateImageView(device_, &ivci, nullptr, &vt.view);
                     if (vt.desc == VK_NULL_HANDLE) {

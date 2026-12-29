@@ -534,7 +534,12 @@ void DesktopApplication::force_quit() {
 }
 
 Widget DesktopApplication::wrap_with_title_bar(Widget content) {
-    if (active_title_bar_ == TitleBarStyle::NativeOS) {
+    const auto ui_mode = SystemChrome::active_config().ui_mode.value_or(SystemUiMode::EdgeToEdge);
+    const bool immersive_fs = (ui_mode == SystemUiMode::ImmersiveSticky ||
+                               ui_mode == SystemUiMode::Immersive ||
+                               ui_mode == SystemUiMode::LeanBack);
+    if (active_title_bar_ == TitleBarStyle::NativeOS || immersive_fs ||
+        (window_ && window_->mode() != WindowMode::Windowed)) {
         return content;
     }
 
@@ -720,6 +725,25 @@ Status DesktopApplication::initialize(App& app, const WindowConfig& window_cfg) 
     // Wake desktop event loop whenever CacheManager or VideoPlayer delivers new content
     CacheManager::instance().set_on_cache_updated(mark_active);
     VideoPlayer::instance().set_on_frame_ready(mark_active);
+
+    // Wire SystemChrome fullscreen / restore to the native GLFW desktop window
+    SystemChrome::set_platform_handler([this, mark_active](const SystemChromeConfig& cfg) {
+        if (!window_) return;
+        const auto mode = cfg.ui_mode.value_or(SystemUiMode::EdgeToEdge);
+        const bool want_fs = (mode == SystemUiMode::ImmersiveSticky ||
+                              mode == SystemUiMode::Immersive ||
+                              mode == SystemUiMode::LeanBack);
+        if (want_fs) {
+            if (window_->mode() == WindowMode::Windowed) {
+                (void)window_->set_fullscreen(WindowMode::BorderlessFullscreen, 0);
+            }
+        } else {
+            if (window_->mode() != WindowMode::Windowed) {
+                (void)window_->exit_fullscreen();
+            }
+        }
+        mark_active();
+    });
 
     // Configure persistent user-mode cache directory cleanly (never %TEMP%!)
     {

@@ -2028,6 +2028,49 @@ struct AndroidHost {
                 if (ctx_cls) env->DeleteLocalRef(ctx_cls);
             });
 
+        SystemChrome::set_platform_handler([this](const SystemChromeConfig& cfg) {
+            if (!activity || !activity->vm || !activity->clazz) return;
+            ScopedJniEnv jni(activity->vm);
+            JNIEnv* env = jni.env;
+            if (!env) return;
+            jclass act_cls = env->GetObjectClass(activity->clazz);
+            jmethodID get_cl = act_cls ? env->GetMethodID(act_cls, "getClassLoader", "()Ljava/lang/ClassLoader;") : nullptr;
+            jobject cl = get_cl ? env->CallObjectMethod(activity->clazz, get_cl) : nullptr;
+            jclass cl_cls = cl ? env->GetObjectClass(cl) : nullptr;
+            jmethodID load_cls = cl_cls ? env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") : nullptr;
+            jclass bridge = nullptr;
+            if (load_cls) {
+                jstring cname = env->NewStringUTF("com.pixelzero.bridge.Pixel0NativeBridge");
+                bridge = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, cname));
+                env->DeleteLocalRef(cname);
+            }
+            if (bridge && !env->ExceptionCheck()) {
+                jmethodID m = env->GetStaticMethodID(bridge, "applySystemChrome", "(Landroid/content/Context;IZZZ)V");
+                if (m) {
+                    int mode = static_cast<int>(cfg.ui_mode.value_or(SystemUiMode::EdgeToEdge));
+                    bool show_top = false;
+                    bool show_bot = false;
+                    for (auto ov : cfg.overlays) {
+                        if (ov == SystemUiOverlay::Top) show_top = true;
+                        if (ov == SystemUiOverlay::Bottom) show_bot = true;
+                    }
+                    bool keep_on = cfg.keep_screen_on.value_or(false);
+                    env->CallStaticVoidMethod(bridge, m, activity->clazz,
+                                              static_cast<jint>(mode),
+                                              static_cast<jboolean>(show_top ? JNI_TRUE : JNI_FALSE),
+                                              static_cast<jboolean>(show_bot ? JNI_TRUE : JNI_FALSE),
+                                              static_cast<jboolean>(keep_on ? JNI_TRUE : JNI_FALSE));
+                }
+            }
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            if (bridge) env->DeleteLocalRef(bridge);
+            if (cl_cls) env->DeleteLocalRef(cl_cls);
+            if (cl) env->DeleteLocalRef(cl);
+            if (act_cls) env->DeleteLocalRef(act_cls);
+            widget_tree_dirty.store(true, std::memory_order_release);
+            wake_from_any_thread();
+        });
+
         VideoPlayer::instance().set_platform_bridge({
             .load = [this](const std::string& uri, VideoSourceKind kind, bool autoplay) {
                 call_android_video_load(activity, uri, kind, autoplay);

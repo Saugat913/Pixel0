@@ -745,6 +745,8 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
 
 @implementation PixelZeroMetalViewController {
     MTKView* _mtkView;
+    BOOL _statusBarHidden;
+    BOOL _homeIndicatorHidden;
     id<MTLDevice> _device;
     id<MTLCommandQueue> _cmdQueue;
     id<MTLRenderPipelineState> _uiPipe;
@@ -1114,6 +1116,35 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
     static std::vector<uint8_t> g_ios_vid_rgba;
 
     __weak PixelZeroMetalViewController* weakVidSelf = self;
+    SystemChrome::set_platform_handler([weakVidSelf](const SystemChromeConfig& cfg) {
+        const auto mode = cfg.ui_mode.value_or(SystemUiMode::EdgeToEdge);
+        bool hide_top = (mode == SystemUiMode::ImmersiveSticky ||
+                         mode == SystemUiMode::Immersive ||
+                         mode == SystemUiMode::LeanBack);
+        bool hide_bot = hide_top;
+        if (mode == SystemUiMode::Manual) {
+            hide_top = true;
+            hide_bot = true;
+            for (auto ov : cfg.overlays) {
+                if (ov == SystemUiOverlay::Top) hide_top = false;
+                if (ov == SystemUiOverlay::Bottom) hide_bot = false;
+            }
+        }
+        const bool keep_on = cfg.keep_screen_on.value_or(false);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PixelZeroMetalViewController* s = weakVidSelf;
+            if (!s) return;
+            s->_statusBarHidden = hide_top ? YES : NO;
+            s->_homeIndicatorHidden = hide_bot ? YES : NO;
+            [UIApplication sharedApplication].idleTimerDisabled = keep_on ? YES : NO;
+            [s setNeedsStatusBarAppearanceUpdate];
+            if (@available(iOS 11.0, *)) {
+                [s setNeedsUpdateOfHomeIndicatorAutoHidden];
+            }
+            s->_dirty = true;
+        });
+    });
+
     VideoPlayer::instance().set_on_frame_ready([weakVidSelf]() {
         dispatch_async(dispatch_get_main_queue(), ^{
             PixelZeroMetalViewController* s = weakVidSelf;
@@ -1709,6 +1740,9 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
 }
 
 - (UIStatusBarStyle)preferredStatusBarStyle { return UIStatusBarStyleLightContent; }
+- (BOOL)prefersStatusBarHidden { return _statusBarHidden; }
+- (UIStatusBarAnimation)preferredStatusBarUpdateAnimation { return UIStatusBarAnimationFade; }
+- (BOOL)prefersHomeIndicatorAutoHidden { return _homeIndicatorHidden; }
 
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     (void)event; UITouch* t = [touches anyObject]; if (!t || !_ui) return;

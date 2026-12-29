@@ -91,7 +91,7 @@ ElementId UiPipeline::reconcile(ElementId existing, ElementId parent, const Widg
             node->slide_spring.target = w.sliding_indicator_pos;
         }
     }
-    if (w.animate_opacity || w.icon_spin || w.draggable_sheet ||
+    if (w.animate_opacity || w.icon_spin || w.draggable_sheet || !w.hero_tag.empty() ||
         w.reorderable_list || w.draggable_list_item ||
         w.kind == WidgetKind::ScrollView || w.kind == WidgetKind::ListView ||
         w.kind == WidgetKind::Switch || w.sliding_indicator_count > 1 ||
@@ -861,7 +861,45 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
             }
         } else {
             node->hero_flight_active = false;
+            const Rect target_rect = draw_rect;
+            const float target_radius = draw_radius;
+            if (!theme_.accessibility.reduce_motion) {
+                if (!node->hero_ever_painted) {
+                    if (auto src = HeroRegistry::source(w.hero_tag); src.has_value()) {
+                        float dist = std::abs(src->bounds.x - target_rect.x) + std::abs(src->bounds.y - target_rect.y) +
+                                     std::abs(src->bounds.w - target_rect.w) + std::abs(src->bounds.h - target_rect.h);
+                        if (dist > 12.0f) {
+                            node->hero_from_rect = src->bounds;
+                            node->hero_from_radius = src->corner_radius;
+                            node->hero_morph_t = 0.0f;
+                        }
+                    }
+                } else if (node->hero_has_last) {
+                    float dist = std::abs(node->hero_last_rect.x - target_rect.x) + std::abs(node->hero_last_rect.y - target_rect.y) +
+                                 std::abs(node->hero_last_rect.w - target_rect.w) + std::abs(node->hero_last_rect.h - target_rect.h);
+                    if (dist > 12.0f) {
+                        node->hero_from_rect = node->hero_last_rect;
+                        node->hero_from_radius = node->hero_last_radius;
+                        node->hero_morph_t = 0.0f;
+                    }
+                }
+            }
+            if (node->hero_morph_t < 1.0f) {
+                float t = std::clamp(node->hero_morph_t, 0.0f, 1.0f);
+                // Smooth Apple-style cubic ease-in-out Hero flight curve
+                float e = (t < 0.5f)
+                    ? (4.0f * t * t * t)
+                    : (1.0f - std::pow(-2.0f * t + 2.0f, 3.0f) * 0.5f);
+                draw_rect.x = node->hero_from_rect.x + (target_rect.x - node->hero_from_rect.x) * e;
+                draw_rect.y = node->hero_from_rect.y + (target_rect.y - node->hero_from_rect.y) * e;
+                draw_rect.w = node->hero_from_rect.w + (target_rect.w - node->hero_from_rect.w) * e;
+                draw_rect.h = node->hero_from_rect.h + (target_rect.h - node->hero_from_rect.h) * e;
+                draw_radius = node->hero_from_radius + (target_radius - node->hero_from_radius) * e;
+            }
             HeroRegistry::record(w.hero_tag, draw_rect, draw_radius);
+            node->hero_last_rect = target_rect;
+            node->hero_last_radius = target_radius;
+            node->hero_has_last = true;
         }
         node->hero_ever_painted = true;
     }
@@ -962,9 +1000,10 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
             .opacity = eff_opacity
         });
     } else if (w.kind == WidgetKind::Slider) {
-        // Apple iOS 26/27 UIKit LiquidSlider: 6dp track + 26x18dp pill thumb that morphs into Liquid Glass on drag!
-        float track_h = 6.0f;
-        float thumb_pad = 14.0f;
+        // Apple iOS 26/27 UIKit LiquidSlider (or compact circular-thumb media slider when slider_thumb_size > 0)
+        const bool compact_thumb = w.slider_thumb_size > 0.0f;
+        float track_h = (w.slider_track_height > 0.0f) ? w.slider_track_height : 6.0f;
+        float thumb_pad = compact_thumb ? (w.slider_thumb_size * 0.5f + 2.0f) : 14.0f;
         float track_y = draw_rect.y + (draw_rect.h - track_h) * 0.5f;
         float usable_w = std::max(1.0f, draw_rect.w - thumb_pad * 2.0f);
         float norm = std::clamp(w.slider_value, 0.0f, 1.0f);
@@ -976,8 +1015,8 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
             .type = DrawCommandType::RoundedRect,
             .bounds = Rect{draw_rect.x + 2.0f, track_y, std::max(4.0f, draw_rect.w - 4.0f), track_h},
             .radii = CornerRadii::all(track_h * 0.5f),
-            .fill_color = dark_ui ? Color{255, 255, 255, 48} : Color{0, 0, 0, 32},
-            .opacity = w.opacity
+            .fill_color = dark_ui ? Color{255, 255, 255, 56} : Color{0, 0, 0, 32},
+            .opacity = eff_opacity
         });
         // Active filled left track
         float fill_w = std::max(track_h, thumb_cx - (draw_rect.x + 2.0f));
@@ -986,15 +1025,15 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
             .bounds = Rect{draw_rect.x + 2.0f, track_y, fill_w, track_h},
             .radii = CornerRadii::all(track_h * 0.5f),
             .fill_color = active_c,
-            .opacity = w.opacity
+            .opacity = eff_opacity
         });
 
-        // Thumb: opaque crisp white pill at rest -> scales 1.32x and morphs into Clear optical LiquidGlass on drag!
+        // Thumb: compact circular white knob when slider_thumb_size > 0, or classic LiquidSlider pill
         float ks = node->knob_spring.value;
-        float tw = 26.0f * ks;
-        float th = 18.0f * ks;
+        float tw = compact_thumb ? (w.slider_thumb_size * ks) : (26.0f * ks);
+        float th = compact_thumb ? (w.slider_thumb_size * ks) : (18.0f * ks);
         Rect thumb_r{thumb_cx - tw * 0.5f, draw_rect.y + (draw_rect.h - th) * 0.5f, tw, th};
-        if (ks > 1.06f && GlassSystemConfig::enabled()) {
+        if (!compact_thumb && ks > 1.06f && GlassSystemConfig::enabled()) {
             GlassStyle lens = GlassStyle::clear(dark_ui);
             lens.refraction.refraction_strength = 0.95f;
             lens.lighting.specular_intensity = 0.85f;
@@ -2088,7 +2127,9 @@ void UiPipeline::dispatch_pointer(const PointerEvent& ev) {
     };
 
     auto scrub_slider = [&](ElementNode* sn, float px) {
-        float pad = 14.0f;
+        float pad = (sn->widget.slider_thumb_size > 0.0f)
+            ? (sn->widget.slider_thumb_size * 0.5f + 2.0f)
+            : 14.0f;
         float uw = std::max(1.0f, sn->layout_rect.w - pad * 2.0f);
         float norm = std::clamp((px - (sn->layout_rect.x + pad)) / uw, 0.0f, 1.0f);
         sn->widget.slider_value = norm;
@@ -2769,6 +2810,11 @@ bool UiPipeline::step_animations(float dt_sec) {
         if (n->scale_spring.step(dt_sec)) any_active = true;
         if (n->glow_spring.step(dt_sec)) any_active = true;
         if (n->switch_spring.step(dt_sec)) any_active = true;
+        if (n->hero_morph_t < 1.0f) {
+            n->hero_morph_t = std::min(1.0f, n->hero_morph_t + dt_sec / 0.42f);
+            n->dirty |= DirtyNeedsPaint;
+            any_active = true;
+        }
         if (n->slide_spring.step(dt_sec)) any_active = true;
         if (n->knob_spring.step(dt_sec)) any_active = true;
         if (n->reorder_offset_spring.step(dt_sec)) {
@@ -2952,6 +2998,9 @@ bool UiPipeline::has_active_animations() const noexcept {
             return true;
         }
         if (n->widget.animate_opacity && (n->anim_opacity_elapsed < 0.48f || n->anim_scale_elapsed < 0.48f)) {
+            return true;
+        }
+        if (n->hero_morph_t < 1.0f) {
             return true;
         }
         if (n->widget.kind == WidgetKind::Slider && n->widget.slider_wavy &&

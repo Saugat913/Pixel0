@@ -1538,8 +1538,10 @@ struct VideoViewProps {
     Color background_color = Color::from_rgb(0x000000);
     bool fullscreen = false;
     bool auto_hide_hud = true;
-    float auto_hide_sec = 5.0f;
-    bool show_top_bar = false; // Automatically shown in fullscreen; set true to also show in inline mode
+    float auto_hide_sec = 2.0f;
+    bool show_top_bar = false;            // Show header bar in inline mode
+    bool show_fullscreen_top_bar = false; // Show header bar in fullscreen mode (off by default)
+    bool hero_transition = true;          // Smooth Hero flight on the video frame surface when toggling fullscreen
 
     // Pluggable Widget slots (user controls every single control widget!)
     std::optional<Widget> top_left{};
@@ -1574,9 +1576,14 @@ inline Widget VideoView(VideoViewProps p) {
     const float box_h = p.height.has_value() ? std::max(1.0f, *p.height) : (box_w / box_ar);
     const float eff_radius = is_fs ? 0.0f : p.corner_radius;
     const auto sys_insets = MediaQuery::of().insets();
-    const float top_pad = is_fs ? std::max(16.0f, sys_insets.top + 6.0f) : 8.0f;
-    const float bot_pad = is_fs ? std::max(16.0f, sys_insets.bottom + 8.0f) : 6.0f;
-    const float side_pad = is_fs ? 18.0f : 10.0f;
+    const auto ui_mode = SystemChrome::active_config().ui_mode.value_or(SystemUiMode::EdgeToEdge);
+    const bool immersive_fs = is_fs && (ui_mode == SystemUiMode::ImmersiveSticky ||
+                                        ui_mode == SystemUiMode::Immersive ||
+                                        ui_mode == SystemUiMode::LeanBack);
+    const float top_pad = is_fs ? (immersive_fs ? 14.0f : std::max(16.0f, sys_insets.top + 6.0f)) : 8.0f;
+    const float bot_pad = is_fs ? (immersive_fs ? 12.0f : std::max(16.0f, sys_insets.bottom + 8.0f)) : 6.0f;
+    const float left_pad  = is_fs ? std::max(18.0f, sys_insets.left + 8.0f) : 10.0f;
+    const float right_pad = is_fs ? std::max(18.0f, sys_insets.right + 8.0f) : 10.0f;
 
     std::vector<Widget> layers;
 
@@ -1600,6 +1607,7 @@ inline Widget VideoView(VideoViewProps p) {
             .width = img_w,
             .height = img_h,
             .corner_radius = eff_radius,
+            .hero_tag = p.hero_transition ? (p.key + "_video_hero") : std::string{},
             .image_path = VideoPlayer::texture_uri()
         };
         layers.push_back(Positioned({
@@ -1611,24 +1619,8 @@ inline Widget VideoView(VideoViewProps p) {
             .left = 0.0f, .top = 0.0f, .right = 0.0f, .bottom = 0.0f,
             .children = { std::move(*p.placeholder) }
         }));
-    } else {
-        layers.push_back(Positioned({
-            .left = 0.0f, .top = 0.0f, .right = 0.0f, .bottom = 0.0f,
-            .children = {
-                Center(Column({
-                    .gap = 10.0f,
-                    .cross_axis = CrossAxisAlignment::Center,
-                    .children = {
-                        Icon(Icons.play, {.size = 34.0f, .color = Color::from_rgb(0x8E8E93)}),
-                        Text(st.is_loading ? "Loading video..." : "Ready to play", {
-                            .font_size = 14.0f,
-                            .color = Color::from_rgb(0xAEAEB2)
-                        })
-                    }
-                }))
-            }
-        }));
     }
+    // When not loaded or disposed (no placeholder supplied), keep pure clean black screen only.
 
     // --- Layer 1: 3-Zone Gesture Layer (Left 33% | Center 34% | Right 33%) ---
     const bool ah = p.auto_hide_hud;
@@ -1705,8 +1697,9 @@ inline Widget VideoView(VideoViewProps p) {
         }
     }));
 
-    // --- Layer 2: Auto-Hiding Pluggable Widget HUD Layer (strictly full viewport via Positioned!) ---
-    const bool hud_vis = VideoPlayer::instance().is_hud_visible(p.auto_hide_hud, p.auto_hide_sec);
+    // --- Layer 2: Auto-Hiding Pluggable Widget HUD Layer (only when a video frame is loaded) ---
+    const bool hud_vis = st.has_video_frame() &&
+                         VideoPlayer::instance().is_hud_visible(p.auto_hide_hud, p.auto_hide_sec);
     const bool has_slots = p.top_left.has_value() || p.top_right.has_value() ||
                            p.center_control.has_value() || p.scrubber.has_value() ||
                            p.bottom_left.has_value() || p.bottom_center.has_value() ||
@@ -1728,21 +1721,26 @@ inline Widget VideoView(VideoViewProps p) {
     } else if (hud_vis && has_slots) {
         std::vector<Widget> hud_layers;
 
-        // Top Bar (shown in fullscreen or when show_top_bar is enabled)
-        if ((is_fs || p.show_top_bar) && (p.top_left.has_value() || p.top_right.has_value())) {
+        // Top Bar (controlled independently for inline and fullscreen via show_top_bar / show_fullscreen_top_bar)
+        const bool render_top_bar = is_fs ? p.show_fullscreen_top_bar : p.show_top_bar;
+        if (render_top_bar && (p.top_left.has_value() || p.top_right.has_value())) {
             std::vector<Widget> top_kids;
-            if (p.top_left.has_value()) top_kids.push_back(std::move(*p.top_left));
-            top_kids.push_back(Spacer());
+            if (p.top_left.has_value()) {
+                top_kids.push_back(Expanded({.children = {std::move(*p.top_left)}}));
+            } else {
+                top_kids.push_back(Spacer());
+            }
             if (p.top_right.has_value()) top_kids.push_back(std::move(*p.top_right));
             hud_layers.push_back(Positioned({
                 .left = 0.0f, .top = 0.0f, .right = 0.0f,
                 .children = {
                     Container({
                         .width = box_w,
-                        .padding = EdgeInsets{side_pad, top_pad, side_pad, 14.0f},
-                        .color = Color{0, 0, 0, 125},
+                        .padding = EdgeInsets{left_pad, top_pad, right_pad, 14.0f},
+                        .corner_radius = eff_radius,
+                        .color = Color{0, 0, 0, 150},
                         .gradient_end = Color{0, 0, 0, 0},
-                        .gradient_angle_deg = 180.0f,
+                        .gradient_angle_deg = 90.0f,
                         .children = {
                             Row({
                                 .gap = 10.0f,
@@ -1787,10 +1785,11 @@ inline Widget VideoView(VideoViewProps p) {
                 .children = {
                     Container({
                         .width = box_w,
-                        .padding = EdgeInsets{side_pad, is_fs ? 14.0f : 8.0f, side_pad, bot_pad},
+                        .padding = EdgeInsets{left_pad, is_fs ? 14.0f : 10.0f, right_pad, bot_pad},
+                        .corner_radius = eff_radius,
                         .color = Color{0, 0, 0, 0},
-                        .gradient_end = Color{0, 0, 0, 175},
-                        .gradient_angle_deg = 180.0f,
+                        .gradient_end = Color{0, 0, 0, 195},
+                        .gradient_angle_deg = 90.0f,
                         .children = {
                             Column({
                                 .gap = is_fs ? 6.0f : 2.0f,

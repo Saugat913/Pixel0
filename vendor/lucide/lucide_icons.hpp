@@ -115,6 +115,8 @@ enum class LucideId : uint16_t {
     MoreHorizontal,
     Maximize,
     Minimize,
+    Maximize2,
+    Minimize2,
     VolumeX,
     Rewind,
     FastForward,
@@ -492,6 +494,16 @@ inline std::span<const StrokePrimitive> get_primitives(LucideId id) noexcept {
         P::line(4, 15, 9, 15), P::line(9, 15, 9, 20),
         P::line(15, 20, 15, 15), P::line(15, 15, 20, 15)
     };
+    static constexpr P kMaximize2[] = {
+        // Lucide maximize-2: diagonal outward arrows
+        P::line(15, 3, 21, 3), P::line(21, 3, 21, 9), P::line(21, 3, 14, 10),
+        P::line(9, 21, 3, 21), P::line(3, 21, 3, 15), P::line(3, 21, 10, 14)
+    };
+    static constexpr P kMinimize2[] = {
+        // Lucide minimize-2: diagonal inward arrows
+        P::line(14, 4, 14, 10), P::line(14, 10, 20, 10), P::line(21, 3, 14, 10),
+        P::line(4, 14, 10, 14), P::line(10, 14, 10, 20), P::line(3, 21, 10, 14)
+    };
     static constexpr P kVolumeX[] = {
         // Speaker cone + crisp X (muted)
         P::line(11, 5, 6, 9), P::line(6, 9, 2, 9), P::line(2, 9, 2, 15), P::line(2, 15, 6, 15),
@@ -590,6 +602,8 @@ inline std::span<const StrokePrimitive> get_primitives(LucideId id) noexcept {
         case LucideId::MoreHorizontal: return kMoreHorizontal;
         case LucideId::Maximize:       return kMaximize;
         case LucideId::Minimize:       return kMinimize;
+        case LucideId::Maximize2:      return kMaximize2;
+        case LucideId::Minimize2:      return kMinimize2;
         case LucideId::VolumeX:        return kVolumeX;
         case LucideId::Rewind:         return kRewind;
         case LucideId::FastForward:    return kFastForward;
