@@ -1,6 +1,10 @@
 #include "pixelzero/serialization/serialization.hpp"
 
-#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <iomanip>
+#include <limits>
+#include <locale>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
@@ -13,7 +17,8 @@ Result<bool> Value::as_bool() const {
 }
 Result<int64_t> Value::as_int() const {
     if (auto* p = std::get_if<int64_t>(&data)) return *p;
-    if (auto* d = std::get_if<double>(&data)) return static_cast<int64_t>(*d);
+    if (auto* d = std::get_if<double>(&data); d && *d >= -0x1p63 && *d < 0x1p63)
+        return static_cast<int64_t>(*d);
     return Err<int64_t>(Status::Error(ErrorDomain::Serialization, 2, "Expected int"));
 }
 Result<double> Value::as_double() const {
@@ -53,7 +58,7 @@ public:
 
 private:
     void skip_ws() {
-        while (pos_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        while (pos_ < s_.size() && std::string_view(" \t\r\n").find(s_[pos_]) != std::string_view::npos) ++pos_;
     }
 
     Result<Value> parse_value() {
@@ -84,6 +89,46 @@ private:
         return Err<Value>(Status::Error(ErrorDomain::Serialization, 14, "Invalid bool literal"));
     }
 
+    bool read_hex_unit(uint32_t& unit) {
+        if (s_.size() - pos_ < 4) return false;
+        const char* first = s_.data() + pos_;
+        const auto parsed = std::from_chars(first, first + 4, unit, 16);
+        if (parsed.ec != std::errc{} || parsed.ptr != first + 4) return false;
+        pos_ += 4;
+        return true;
+    }
+
+    bool append_unicode(std::string& out) {
+        uint32_t cp;
+        if (!read_hex_unit(cp)) return false;
+        if (cp >= 0xD800 && cp <= 0xDBFF) {
+            if (s_.substr(pos_, 2) != "\\u") return false;
+            pos_ += 2;
+            uint32_t low;
+            if (!read_hex_unit(low) || low < 0xDC00 || low > 0xDFFF) return false;
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+            return false;
+        }
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else {
+            if (cp < 0x800) {
+                out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            } else {
+                if (cp < 0x10000) {
+                    out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                } else {
+                    out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                    out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 63)));
+                }
+                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 63)));
+            }
+            out.push_back(static_cast<char>(0x80 | (cp & 63)));
+        }
+        return true;
+    }
+
     Result<std::string> parse_string() {
         ++pos_; // skip '"'
         std::string out;
@@ -100,9 +145,17 @@ private:
                     case 'n': out.push_back('\n'); break;
                     case 'r': out.push_back('\r'); break;
                     case 't': out.push_back('\t'); break;
-                    default: out.push_back(esc); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'u':
+                        if (!append_unicode(out))
+                            return Err<std::string>(ErrorDomain::Serialization, 20, "Invalid Unicode escape");
+                        break;
+                    default: return Err<std::string>(ErrorDomain::Serialization, 21, "Unknown escape");
                 }
             } else {
+                if (static_cast<unsigned char>(c) < 32)
+                    return Err<std::string>(ErrorDomain::Serialization, 22, "Unescaped control character");
                 out.push_back(c);
             }
         }
@@ -110,22 +163,40 @@ private:
     }
 
     Result<Value> parse_number() {
-        size_t start = pos_;
-        bool is_float = false;
-        if (s_[pos_] == '-') ++pos_;
-        while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
-        if (pos_ < s_.size() && s_[pos_] == '.') {
-            is_float = true; ++pos_;
-            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        const size_t start = pos_;
+        auto take = [&](char c) {
+            if (pos_ >= s_.size() || s_[pos_] != c) return false;
+            ++pos_;
+            return true;
+        };
+        auto digits = [&] {
+            const size_t begin = pos_;
+            while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+            return pos_ != begin;
+        };
+        auto invalid = [] { return Err<Value>(ErrorDomain::Serialization, 23, "Invalid or out-of-range number"); };
+        take('-');
+        if (!take('0') && !digits()) return invalid();
+        bool fractional = take('.');
+        if (fractional && !digits()) return invalid();
+        if (take('e') || take('E')) {
+            fractional = true;
+            if (!take('-')) take('+');
+            if (!digits()) return invalid();
         }
-        if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
-            is_float = true; ++pos_;
-            if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
-            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        const auto token = s_.substr(start, pos_ - start);
+        if (!fractional) {
+            int64_t value;
+            const auto result = std::from_chars(token.data(), token.data() + token.size(), value);
+            if (result.ec != std::errc{} || result.ptr != token.data() + token.size()) return invalid();
+            return Value(value);
         }
-        std::string tok(s_.substr(start, pos_ - start));
-        if (is_float) return Value(std::strtod(tok.c_str(), nullptr));
-        return Value(static_cast<int64_t>(std::strtoll(tok.c_str(), nullptr, 10)));
+        // Floating point from_chars is unavailable on some supported libc++ versions.
+        std::istringstream input{std::string(token)};
+        input.imbue(std::locale::classic());
+        double value;
+        if (!(input >> value) || !std::isfinite(value)) return invalid();
+        return Value(value);
     }
 
     Result<Value> parse_array() {
@@ -179,14 +250,26 @@ void write_json(const Value& v, std::ostringstream& out) {
     if (v.is_null()) { out << "null"; }
     else if (v.is_bool()) { out << (std::get<bool>(v.data) ? "true" : "false"); }
     else if (v.is_int()) { out << std::get<int64_t>(v.data); }
-    else if (v.is_double()) { out << std::get<double>(v.data); }
+    else if (v.is_double()) {
+        const auto d = std::get<double>(v.data);
+        if (!std::isfinite(d)) { out << "null"; return; }
+        std::ostringstream number;
+        number.imbue(std::locale::classic());
+        number << std::setprecision(std::numeric_limits<double>::max_digits10) << d;
+        const auto text = number.str();
+        out << text;
+        if (text.find_first_of(".eE") == std::string::npos) out << ".0";
+    }
     else if (v.is_string()) {
         out << '"';
         for (char c : std::get<std::string>(v.data)) {
             if (c == '"') out << "\\\"";
             else if (c == '\\') out << "\\\\";
             else if (c == '\n') out << "\\n";
-            else out << c;
+            else if (static_cast<unsigned char>(c) < 32) {
+                constexpr char hex[] = "0123456789abcdef";
+                out << "\\u00" << hex[c >> 4] << hex[c & 15];
+            } else out << c;
         }
         out << '"';
     } else if (v.is_array()) {
@@ -259,7 +342,7 @@ void encode_bin_rec(const Value& v, std::vector<uint8_t>& out) {
 }
 
 Result<Value> decode_bin_rec(std::span<const uint8_t> bytes, size_t& pos) {
-    auto need = [&](size_t n) -> bool { return pos + n <= bytes.size(); };
+    auto need = [&](size_t n) -> bool { return n <= bytes.size() - pos; };
     auto rd32 = [&]() -> uint32_t {
         uint32_t v = 0;
         for (int i = 0; i < 4; ++i) v |= (static_cast<uint32_t>(bytes[pos++]) << (i * 8));
@@ -298,6 +381,7 @@ Result<Value> decode_bin_rec(std::span<const uint8_t> bytes, size_t& pos) {
         case TagArray: {
             if (!need(4)) return Err<Value>(Status::Error(ErrorDomain::Serialization, 35, "Truncated array len"));
             uint32_t n = rd32();
+            if (!need(n)) return Err<Value>(ErrorDomain::Serialization, 35, "Truncated array");
             Array a; a.reserve(n);
             for (uint32_t i = 0; i < n; ++i) {
                 auto v = decode_bin_rec(bytes, pos);
@@ -335,6 +419,7 @@ Result<Value> parse_json(std::string_view text) {
 
 std::string to_json(const Value& value) {
     std::ostringstream oss;
+    oss.imbue(std::locale::classic());
     write_json(value, oss);
     return oss.str();
 }
@@ -347,7 +432,10 @@ std::vector<uint8_t> encode_binary(const Value& value) {
 
 Result<Value> decode_binary(std::span<const uint8_t> bytes) {
     size_t pos = 0;
-    return decode_bin_rec(bytes, pos);
+    auto value = decode_bin_rec(bytes, pos);
+    if (value && pos != bytes.size())
+        return Err<Value>(ErrorDomain::Serialization, 40, "Trailing bytes after binary value");
+    return value;
 }
 
 } // namespace pixelzero::serialization
