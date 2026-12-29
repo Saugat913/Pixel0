@@ -36,11 +36,14 @@ std::string Localizer::tr_plural(std::string_view key, int64_t count) const {
     std::string tpl = (count == 0 && !pf->zero.empty()) ? pf->zero
                     : (count == 1 && !pf->one.empty())  ? pf->one
                                                         : pf->other;
-    // Replace "{count}" placeholder
-    auto pos = tpl.find("{count}");
-    if (pos != std::string::npos) {
-        tpl.replace(pos, 7, std::to_string(count));
-    }
+    constexpr std::string_view token = "{count}";
+    auto pos = tpl.find(token);
+    if (pos == std::string::npos) return tpl;
+    const auto number = std::to_string(count);
+    do {
+        tpl.replace(pos, token.size(), number);
+        pos = tpl.find(token, pos + number.size());
+    } while (pos != std::string::npos);
     return tpl;
 }
 
