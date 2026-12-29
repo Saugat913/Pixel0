@@ -95,6 +95,38 @@ int main() {
     ime.on_backspace();
     assert(ime.text() == "Hi ther");
 
+    TextInputController unicode("क🙂");
+    unicode.on_backspace();
+    assert(unicode.text() == "क" && unicode.selection().base == 3);
+    unicode.on_backspace();
+    assert(unicode.text().empty());
+    unicode.paste("aक🙂b");
+    unicode.set_selection(7, 2); // Inside both code points, reversed
+    assert(unicode.selected_text() == "क");
+    unicode.on_ime_preedit("é🙂");
+    unicode.on_backspace();
+    assert(unicode.display_text() == "aé🙂b");
+    unicode.on_ime_commit("न");
+    assert(unicode.text() == "aन🙂b");
+    unicode.on_backspace();
+    assert(unicode.text() == "a🙂b");
+
+    SoftKeyboard::focus("notes", "", {}, {}, {TextInputType::Multiline});
+    SoftKeyboard::commit_text("a\r\nb\rc");
+    SoftKeyboard::commit_text("\n");
+    assert(SoftKeyboard::current_text() == "a\nb\nc\n");
+    SoftKeyboard::unfocus();
+    std::string submitted;
+    SoftKeyboard::focus("name", "", {}, [&](const std::string& s) { submitted = s; });
+    SoftKeyboard::commit_text("a\r\nb");
+    SoftKeyboard::commit_text("\n");
+    assert(submitted == "ab");
+
+    WidgetTester field_tester(150, 60, ExpressiveTheme::light());
+    auto masked = field_tester.pump(TextField({.key = "pin", .text = "क🙂", .secure = true}));
+    assert(std::any_of(masked.commands.begin(), masked.commands.end(),
+                       [](const auto& cmd) { return cmd.text == "**"; }));
+
     // 6) Lucide SystemIcons: `Icon(Icons.something)` + `IconButton({.icon = Icons.plus})` + vector rasterization
     assert(Icons.home.is_valid() && !Icons.home.primitives().empty());
     assert(SystemIcons::by_name("search").has_value() && *SystemIcons::by_name("search") == Icons.search);
