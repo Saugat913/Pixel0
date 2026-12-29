@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstring>
+#include <cstdlib>
 #include <iostream>
 #include <thread>
 
@@ -42,14 +43,24 @@ int main() {
     }
     assert(cb_ran_on_ui);
 
-    // 2) Built-in FilePicker + PathHandle + Clipboard + Haptics + Permissions
-    auto pick = native::FilePicker::pick_file(rt, {.mime_types = {"image/png"}}).wait();
-    assert(pick.has_value() && pick->is_valid() && pick->mime_type == "image/png");
-
-    assert(native::Clipboard::set_text(rt, "copied_token").wait().value() == true);
-    assert(native::Clipboard::get_text(rt).wait().value() == "copied_token");
-    assert(native::Haptics::impact(rt, native::HapticStyle::Light).wait().value() == true);
-    assert(native::Permissions::request(rt, native::Permission::Camera).wait().value() == native::PermissionStatus::Granted);
+    // Missing platform implementations must fail explicitly, even in release builds.
+    auto unavailable = [](auto result) {
+        if (result.has_value() || result.error().domain != ErrorDomain::Unsupported) {
+            std::cerr << "Expected an unsupported native operation\n";
+            std::exit(1);
+        }
+    };
+    unavailable(native::FilePicker::pick_file(rt).wait());
+    unavailable(native::FilePicker::save_export(rt, "sample", "text/plain").wait());
+    unavailable(native::Camera::capture_photo(rt).wait());
+    unavailable(native::Permissions::request(rt, native::Permission::Camera).wait());
+    unavailable(native::Location::current_position(rt).wait());
+    unavailable(native::Biometrics::authenticate(rt, "Test").wait());
+    unavailable(native::Haptics::impact(rt, native::HapticStyle::Light).wait());
+    unavailable(native::Clipboard::set_text(rt, "sample").wait());
+    unavailable(native::Clipboard::get_text(rt).wait());
+    unavailable(native::ShareSheet::share_text(rt, "sample").wait());
+    unavailable(native::Sensors::sample_accelerometer(rt).wait());
 
     std::cout << "[PASS] M4 Connector Bridge & Native Package tests passed!\n";
     return 0;

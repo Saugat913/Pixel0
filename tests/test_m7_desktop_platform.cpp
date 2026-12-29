@@ -1,3 +1,5 @@
+#include "pixelzero/foundation/audio/audio_player.hpp"
+#include "pixelzero/foundation/assets/cache_manager.hpp"
 #include "pixelzero/foundation/app.hpp"
 #include "pixelzero/foundation/platform/desktop_platform.hpp"
 #include "pixelzero/foundation/platform/native_modules.hpp"
@@ -559,6 +561,13 @@ void test_essential_native_modules() {
     assert(Preferences::get_string("user").value_or("") == "kuro");
     assert(Preferences::get_int("volume").value_or(0) == 85);
     assert(Preferences::get_bool("dark").value_or(false) == true);
+#if defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))
+    const auto previous_cache = CacheManager::instance().cache_dir();
+    const auto data_root = FileSystem::app_data_dir();
+    CacheManager::instance().configure(test_dir + "/cache");
+    assert(FileSystem::app_data_dir() == data_root);
+    CacheManager::instance().configure(previous_cache);
+#endif
     assert(FileSystem::remove(test_dir).ok());
 
     // 3. OS Integration (AppLifecycle, DeepLinks, AppInfo, DeviceInfo, SystemTheme, Permissions)
@@ -731,7 +740,19 @@ void test_custom_title_bar_window_policies_and_tray() {
     }
 }
 
+static void test_audio_device_selection() {
+    auto& player = AudioPlayer::instance();
+    player.set_device_bridge({}, [](const std::string& id) { return id == "speakers"; }, {});
+    assert(player.set_output_device("speakers"));
+    assert(!player.set_output_device("unavailable"));
+    assert(player.active_output_device_id() == "speakers");
+    player.set_device_bridge({}, {}, {});
+    assert(!player.set_output_device("missing"));
+    assert(player.set_output_device("default"));
+}
+
 int main() {
+    test_audio_device_selection();
     test_platform_capabilities_and_mobile_unsupported();
     test_window_state_transitions_and_wayland();
     test_desktop_application_lifecycle_and_renderer();
