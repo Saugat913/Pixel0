@@ -627,6 +627,7 @@ struct AndroidMediaPlayerBridge {
     JavaVM* vm = nullptr;
     jobject activity_global = nullptr;
     jobject mp_global = nullptr;
+    float current_volume = 1.0f;
     std::string cache_dir{};
     std::atomic<uint64_t> gen{0};
     std::mutex mu;
@@ -667,6 +668,23 @@ struct AndroidMediaPlayerBridge {
         }
     }
 
+    void set_volume(float vol) {
+        float clamped = std::clamp(vol, 0.0f, 1.0f);
+        std::lock_guard<std::mutex> lk(mu);
+        current_volume = clamped;
+        if (!vm || !mp_global) return;
+        ScopedJniEnv jni(vm);
+        JNIEnv* env = jni.env;
+        if (!env) return;
+        jclass cls = env->FindClass("android/media/MediaPlayer");
+        if (cls) {
+            jmethodID m = env->GetMethodID(cls, "setVolume", "(FF)V");
+            if (m) env->CallVoidMethod(mp_global, m, clamped, clamped);
+            env->DeleteLocalRef(cls);
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+
     void ensure_created_and_configured(JNIEnv* env) {
         if (!mp_global) {
             jclass cls = env->FindClass("android/media/MediaPlayer");
@@ -703,7 +721,7 @@ struct AndroidMediaPlayerBridge {
                 }
                 env->DeleteLocalRef(builder);
             }
-            env->CallVoidMethod(mp_global, set_vol, 1.0f, 1.0f);
+            env->CallVoidMethod(mp_global, set_vol, current_volume, current_volume);
             // Hold PARTIAL_WAKE_LOCK while playing so audio continues seamlessly with screen locked!
             if (activity_global) {
                 jmethodID set_wake = env->GetMethodID(mp_cls, "setWakeMode", "(Landroid/content/Context;I)V");
@@ -2089,6 +2107,15 @@ struct AndroidHost {
         });
 
         // Wire AudioPlayer to real Android MediaPlayer + native Android MediaSession/Notification!
+        AudioPlayer::instance().set_device_bridge(
+            []() -> std::vector<AudioOutputDevice> {
+                return {AudioOutputDevice{.id = "default", .name = "Android Audio Output", .is_default = true, .is_active = true}};
+            },
+            [](const std::string& id) -> bool { return id == "default"; },
+            [this](float vol) {
+                if (media_bridge) media_bridge->set_volume(vol);
+            }
+        );
         AudioPlayer::instance().set_platform_bridge(
             [this](const std::string& url, const MediaMetadata& meta) {
                 if (media_bridge) media_bridge->load_and_play(url, meta);

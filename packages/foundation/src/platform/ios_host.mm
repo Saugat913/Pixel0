@@ -1267,6 +1267,21 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
         }
     });
 
+    AudioPlayer::instance().set_device_bridge(
+        []() -> std::vector<AudioOutputDevice> {
+            return {AudioOutputDevice{.id = "default", .name = "iOS Audio Output", .is_default = true, .is_active = true}};
+        },
+        [](const std::string& id) -> bool { return id == "default"; },
+        [weakVidSelf](float vol) {
+            float v = std::clamp(vol, 0.0f, 1.0f);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                PixelZeroMetalViewController* s = weakVidSelf;
+                if (!s) return;
+                if (s->_audioPlayer) s->_audioPlayer.volume = v;
+                if (s->_avPlayer) s->_avPlayer.volume = v;
+            });
+        }
+    );
     AudioPlayer::instance().set_platform_bridge(
         [self](const std::string& url, const MediaMetadata& meta) {
             uint64_t myGen = ++self->_audioGen;
@@ -1319,7 +1334,7 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
                     }
                     if (ap && !apErr && ap.duration > 1.0) {
                         ap.delegate = self;
-                        ap.volume = 1.0f;
+                        ap.volume = AudioPlayer::instance().state().volume;
                         [ap prepareToPlay];
                         BOOL started = [ap play];
                         self->_audioPlayer = ap;
@@ -1339,7 +1354,7 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
                         AVPlayerItem* item = [AVPlayerItem playerItemWithAsset:asset];
                         AVPlayer* avp = [AVPlayer playerWithPlayerItem:item];
                         avp.automaticallyWaitsToMinimizeStalling = NO;
-                        avp.volume = 1.0f;
+                        avp.volume = AudioPlayer::instance().state().volume;
                         avp.muted = NO;
                         self->_avPlayer = avp;
                         [[NSNotificationCenter defaultCenter] removeObserver:self name:AVPlayerItemDidPlayToEndTimeNotification object:nil];
