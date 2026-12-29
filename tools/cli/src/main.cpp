@@ -530,6 +530,7 @@ int cmd_create(const fs::path& sdk_root, const std::vector<std::string>& args) {
         "        android:icon=\"@mipmap/ic_launcher\"\n"
         "        android:roundIcon=\"@mipmap/ic_launcher_round\"\n"
         "        android:theme=\"@style/Theme.PixelZero.Launch\"\n"
+        "        android:hasCode=\"true\"\n"
         "        android:extractNativeLibs=\"false\">\n"
         "        <activity\n"
         "            android:name=\"android.app.NativeActivity\"\n"
@@ -545,6 +546,16 @@ int cmd_create(const fs::path& sdk_root, const std::vector<std::string>& args) {
         "        </activity>\n"
         "    </application>\n"
         "</manifest>\n");
+
+    {
+        auto ime_src = sdk_root / "packages" / "foundation" / "android" / "java" / "com" / "pixelzero" / "bridge" / "Pixel0ImeBridge.java";
+        auto ime_dst = app_dir / "android" / "java" / "com" / "pixelzero" / "bridge" / "Pixel0ImeBridge.java";
+        std::error_code ec;
+        if (fs::exists(ime_src, ec)) {
+            fs::create_directories(ime_dst.parent_path(), ec);
+            fs::copy_file(ime_src, ime_dst, fs::copy_options::overwrite_existing, ec);
+        }
+    }
 
     write_text_file(app_dir / "ios" / "Info.plist",
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"

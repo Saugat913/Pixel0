@@ -1114,6 +1114,24 @@ static void JNICALL pz_native_on_safe_insets(JNIEnv* /*env*/, jclass /*clazz*/, 
     wake_looper_thread();
 }
 
+static jclass load_android_ime_bridge_class(JNIEnv* env, jobject cl, jmethodID load_cls) {
+    static const char* kCandidates[] = {
+        "com.pixelzero.bridge.Pixel0ImeBridge",
+        "com.pixelzero.pixel0music.Pixel0ImeBridge"
+    };
+    for (const char* cname : kCandidates) {
+        jstring jname = env->NewStringUTF(cname);
+        auto cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, jname));
+        env->DeleteLocalRef(jname);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            cls = nullptr;
+        }
+        if (cls) return cls;
+    }
+    return nullptr;
+}
+
 static void call_java_ime_bridge(ANativeActivity* act, const char* method, const char* sig, const std::string* arg_str = nullptr) {
     if (!act || !act->vm || !act->clazz) return;
     ScopedJniEnv jni(act->vm);
@@ -1125,9 +1143,7 @@ static void call_java_ime_bridge(ANativeActivity* act, const char* method, const
     if (cl && !env->ExceptionCheck()) {
         jclass cl_cls = env->GetObjectClass(cl);
         jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-        jstring jname = env->NewStringUTF("com.pixelzero.pixel0music.Pixel0ImeBridge");
-        auto cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, jname));
-        env->DeleteLocalRef(jname);
+        jclass cls = load_android_ime_bridge_class(env, cl, load_cls);
         if (cls && !env->ExceptionCheck()) {
             jmethodID mid = env->GetStaticMethodID(cls, method, sig);
             if (mid && !env->ExceptionCheck()) {
@@ -1160,9 +1176,7 @@ static void call_java_ime_set_text_and_cursor(ANativeActivity* act, const std::s
     if (cl && !env->ExceptionCheck()) {
         jclass cl_cls = env->GetObjectClass(cl);
         jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-        jstring jname = env->NewStringUTF("com.pixelzero.pixel0music.Pixel0ImeBridge");
-        auto cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, jname));
-        env->DeleteLocalRef(jname);
+        jclass cls = load_android_ime_bridge_class(env, cl, load_cls);
         if (cls && !env->ExceptionCheck()) {
             jmethodID mid = env->GetStaticMethodID(cls, "setTextAndCursor", "(Landroid/app/Activity;Ljava/lang/String;I)V");
             if (mid && !env->ExceptionCheck()) {
@@ -1191,9 +1205,7 @@ static void call_java_ime_set_cursor(ANativeActivity* act, int pos) {
     if (cl && !env->ExceptionCheck()) {
         jclass cl_cls = env->GetObjectClass(cl);
         jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-        jstring jname = env->NewStringUTF("com.pixelzero.pixel0music.Pixel0ImeBridge");
-        auto cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, jname));
-        env->DeleteLocalRef(jname);
+        jclass cls = load_android_ime_bridge_class(env, cl, load_cls);
         if (cls && !env->ExceptionCheck()) {
             jmethodID mid = env->GetStaticMethodID(cls, "setCursor", "(Landroid/app/Activity;I)V");
             if (mid && !env->ExceptionCheck()) {
@@ -1527,6 +1539,10 @@ struct AndroidHost {
     explicit AndroidHost(ANativeActivity* act) : activity(act) {
         JavaVM* vm = act ? act->vm : nullptr;
 
+        if (act && act->externalDataPath && *act->externalDataPath) {
+            setenv("PIXELZERO_EXTERNAL_DATA_DIR", act->externalDataPath, 1);
+        }
+
         // Configure CacheManager with real Android HTTPS fetcher + BitmapFactory RGBA8 decoder!
         std::string cdir = (act && act->internalDataPath)
             ? (std::string(act->internalDataPath) + "/pz_cache")
@@ -1859,13 +1875,7 @@ struct AndroidHost {
                             if (env->ExceptionCheck()) env->ExceptionClear();
                             env->DeleteLocalRef(svc_cls);
                         }
-                        jstring jime = env->NewStringUTF("com.pixelzero.pixel0music.Pixel0ImeBridge");
-                        auto ime_cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, jime));
-                        env->DeleteLocalRef(jime);
-                        if (env->ExceptionCheck()) {
-                            env->ExceptionClear();
-                            ime_cls = nullptr;
-                        }
+                        jclass ime_cls = load_android_ime_bridge_class(env, cl, load_cls);
                         if (ime_cls) {
                             static const JNINativeMethod kImeMethods[] = {
                                 {"nativeOnImeText", "(Ljava/lang/String;)V", reinterpret_cast<void*>(&pz_native_on_ime_text)},

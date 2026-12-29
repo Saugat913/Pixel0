@@ -301,9 +301,25 @@ std::string FileSystem::downloads_dir() {
     }
 #elif defined(__ANDROID__)
     {
-        auto p = fs::path("/storage/emulated/0/Download");
-        if (fs::exists(p, ec) || fs::create_directories(p, ec)) {
-            return p.generic_string();
+        auto is_dir_writable = [](const fs::path& dir) -> bool {
+            std::error_code dir_ec;
+            if (!fs::exists(dir, dir_ec) && !fs::create_directories(dir, dir_ec)) return false;
+            auto probe = dir / ".pz_write_probe";
+            std::ofstream ofs(probe, std::ios::binary | std::ios::trunc);
+            if (!ofs.is_open()) return false;
+            ofs.close();
+            fs::remove(probe, dir_ec);
+            return true;
+        };
+        auto pub_dl = fs::path("/storage/emulated/0/Download");
+        if (is_dir_writable(pub_dl)) {
+            return pub_dl.generic_string();
+        }
+        if (const char* ext_dir = std::getenv("PIXELZERO_EXTERNAL_DATA_DIR"); ext_dir && *ext_dir) {
+            auto ext_dl = fs::path(ext_dir) / "Download";
+            if (is_dir_writable(ext_dl)) {
+                return ext_dl.generic_string();
+            }
         }
     }
 #elif defined(__APPLE__) && (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
@@ -1282,7 +1298,13 @@ private:
                 std::string kind;
                 MdnsService svc{};
                 if (parse_packet(std::string(buf, static_cast<size_t>(n)), kind, svc)) {
-                    if (svc.host.empty() || svc.host == "127.0.0.1") {
+                    // Always prefer the actual UDP source IPv4 when non-loopback so multi-NIC
+                    // devices (WSL/VPN/cellular + Wi-Fi) advertise the reachable LAN address.
+                    uint32_t from_h = ntohl(from.sin_addr.s_addr);
+                    if (from_h != 0 && (from_h >> 24) != 127) {
+                        char ipb[INET_ADDRSTRLEN]{};
+                        if (inet_ntop(AF_INET, &from.sin_addr, ipb, sizeof(ipb))) svc.host = ipb;
+                    } else if (svc.host.empty() || svc.host == "127.0.0.1") {
                         char ipb[INET_ADDRSTRLEN]{};
                         if (inet_ntop(AF_INET, &from.sin_addr, ipb, sizeof(ipb))) svc.host = ipb;
                     }
