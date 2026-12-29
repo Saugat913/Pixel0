@@ -33,10 +33,6 @@ target_link_libraries(test_m5_packages PRIVATE
 )
 add_test(NAME M5_OptInPackages COMMAND test_m5_packages)
 
-add_executable(test_m6_hot_reload test_m6_hot_reload.cpp)
-target_link_libraries(test_m6_hot_reload PRIVATE pixelzero::foundation)
-add_test(NAME M6_HotReload COMMAND test_m6_hot_reload)
-
 add_executable(test_m7_desktop_platform test_m7_desktop_platform.cpp)
 if(TARGET pixelzero::desktop_host)
   target_link_libraries(test_m7_desktop_platform PRIVATE pixelzero::desktop_host)

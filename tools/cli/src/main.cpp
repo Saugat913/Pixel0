@@ -160,7 +160,6 @@ int write_clangd_config(const fs::path& sdk_root, const fs::path& project_dir) {
     yml << "CompileFlags:\n";
     yml << "  Add:\n";
     yml << "    - -std=c++23\n";
-    yml << "    - -DPIXELZERO_DEV_HOT_RELOAD=0\n";
     yml << "    - -I" << gen(sdk / "packages/foundation/include") << "\n";
     yml << "    - -I" << gen(sdk / "packages/networking/include") << "\n";
     yml << "    - -I" << gen(sdk / "packages/storage/include") << "\n";
@@ -729,7 +728,6 @@ int cmd_build(const fs::path& sdk_root, const std::vector<std::string>& args) {
     }
 
     std::string build_type = is_release ? "Release" : "Debug";
-    std::string hot_reload = is_release ? "OFF" : "ON";
     fs::path build_dir = fs::current_path() / "build" / (platform + "-" + (is_release ? "release" : "debug"));
 
     std::ostringstream cfg;
@@ -743,12 +741,10 @@ int cmd_build(const fs::path& sdk_root, const std::vector<std::string>& args) {
     } else {
         cfg << " -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++";
     }
-    cfg << " -DCMAKE_BUILD_TYPE=" << build_type
-        << " -DPIXELZERO_DEV_HOT_RELOAD=" << hot_reload;
+    cfg << " -DCMAKE_BUILD_TYPE=" << build_type;
 
     std::cout << "[pixelzero build] platform=" << platform
               << " mode=" << build_type
-              << " hot_reload=" << hot_reload
               << (split_per_abi ? " split-per-abi=true" : "")
               << (release_bundle ? " releaseBundle=true" : "") << "\n";
 
@@ -773,7 +769,7 @@ int cmd_run(const fs::path& sdk_root, const std::vector<std::string>& args) {
     int rc = cmd_build(sdk_root, {"--platform", platform, "--debug"});
     if (rc != 0) return rc;
 
-    std::cout << "[pixelzero run] Launching on " << platform << " (device=" << device << ", dev_hot_reload=ON)\n";
+    std::cout << "[pixelzero run] Launching on " << platform << " (device=" << device << ")\n";
     if (profiler) {
         std::cout << "[profiler] Frame budget: 8.33ms (120Hz adaptive) | Idle: 0 FPS | Layout: <0.4ms | Draw calls: batched SDF\n";
     }

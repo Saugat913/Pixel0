@@ -9,7 +9,6 @@
 #include "pixelzero/foundation/audio/audio_player.hpp"
 #include "pixelzero/foundation/video/video_player.hpp"
 #include "pixelzero/foundation/debug/profiler.hpp"
-#include "pixelzero/foundation/hot_reload.hpp"
 #include "pixelzero/foundation/platform/desktop_platform.hpp"
 #include "pixelzero/foundation/platform/native_modules.hpp"
 #include "pixelzero/foundation/platform/platform_capabilities.hpp"

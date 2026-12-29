@@ -29,12 +29,7 @@ int run_headless_app() {
         auto snap = ui.build_frame(390, 844);
         std::cout << "[PixelZero] App '" << app.app_name()
                   << "' booted (draw_commands=" << snap.commands.size()
-                  << ", glass_regions=" << snap.glass_regions.size()
-#if defined(PIXELZERO_DEV_HOT_RELOAD) && PIXELZERO_DEV_HOT_RELOAD
-                  << ", mode=DEBUG_HOT_RELOAD)\n";
-#else
-                  << ", mode=RELEASE_SEALED)\n";
-#endif
+                  << ", glass_regions=" << snap.glass_regions.size() << ")\n";
     }
     return 0;
 }

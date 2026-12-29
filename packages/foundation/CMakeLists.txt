@@ -51,7 +51,6 @@ add_library(pixelzero_foundation STATIC
   src/app.cpp
   src/runtime.cpp
   src/router.cpp
-  src/hot_reload.cpp
   src/platform/desktop_platform.cpp
   src/platform/native_modules.cpp
   src/render/vulkan_backend.cpp

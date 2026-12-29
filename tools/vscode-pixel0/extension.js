@@ -166,7 +166,6 @@ async function configureClangd(workspaceDir, silent = false) {
     'CompileFlags:',
     '  Add:',
     '    - -std=c++23',
-    '    - -DPIXELZERO_DEV_HOT_RELOAD=0',
     ...includeDirs.map((d) => `    - -I${toPosix(d)}`),
     'Diagnostics:',
     '  UnusedIncludes: None',

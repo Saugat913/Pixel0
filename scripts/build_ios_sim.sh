@@ -15,7 +15,6 @@ COMMON_FLAGS=(
   -isysroot "$SDK"
   -mios-simulator-version-min=16.0
   -O2 -DNDEBUG
-  -DPIXELZERO_DEV_HOT_RELOAD=0
   -I"$ROOT/packages/foundation/include"
   -I"$ROOT/packages/testing/include"
   -I"$ROOT/vendor/freetype/include"

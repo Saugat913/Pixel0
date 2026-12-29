@@ -32,15 +32,6 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# ---------------------------------------------------------------------------
-# Dev-Only Fragment Hot Reload (strictly OFF for Release)
-# ---------------------------------------------------------------------------
-if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "MinSizeRel")
-  set(PIXELZERO_DEV_HOT_RELOAD OFF CACHE BOOL "Dev-only fragment hot reload (disabled in Release)" FORCE)
-else()
-  option(PIXELZERO_DEV_HOT_RELOAD "Enable dev-only fragment hot reload" ON)
-endif()
-
 option(PIXELZERO_BUILD_TESTS "Build PixelZero unit and integration test suites" ON)
 option(PIXELZERO_BUILD_CLI "Build the pixelzero CLI tool" ON)
 
@@ -49,11 +40,6 @@ target_compile_options(pixelzero_compile_options INTERFACE
   -Wall -Wextra -Wpedantic
   -Wno-missing-field-initializers
 )
-if(PIXELZERO_DEV_HOT_RELOAD)
-  target_compile_definitions(pixelzero_compile_options INTERFACE PIXELZERO_DEV_HOT_RELOAD=1)
-else()
-  target_compile_definitions(pixelzero_compile_options INTERFACE PIXELZERO_DEV_HOT_RELOAD=0)
-endif()
 
 # ---------------------------------------------------------------------------
 # Vendored Dependencies (Zero External Fetches)
