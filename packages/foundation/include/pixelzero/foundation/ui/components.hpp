@@ -1507,6 +1507,27 @@ inline Widget DraggableScrollableSheet(DraggableScrollableSheetProps p) {
     }, std::move(overlay_key));
 }
 
+struct VideoGestureHooks {
+    // Left 33% zone
+    std::function<void()> on_left_tap{};
+    std::function<void()> on_left_double_tap{};
+    std::function<void()> on_left_long_press{};
+    std::function<void(float dy)> on_left_vertical_drag{};
+
+    // Center 34% zone
+    std::function<void()> on_center_tap{};
+    std::function<void()> on_center_double_tap{};
+    std::function<void()> on_center_long_press{};
+    std::function<void(float dy)> on_center_vertical_drag{};
+    std::function<void(float dx)> on_horizontal_drag{};
+
+    // Right 33% zone
+    std::function<void()> on_right_tap{};
+    std::function<void()> on_right_double_tap{};
+    std::function<void()> on_right_long_press{};
+    std::function<void(float dy)> on_right_vertical_drag{};
+};
+
 struct VideoViewProps {
     std::string key{"video_view"};
     float width = 360.0f;
@@ -1518,13 +1539,33 @@ struct VideoViewProps {
     bool fullscreen = false;
     bool auto_hide_hud = true;
     float auto_hide_sec = 5.0f;
+    bool show_top_bar = false; // Automatically shown in fullscreen; set true to also show in inline mode
+
+    // Pluggable Widget slots (user controls every single control widget!)
+    std::optional<Widget> top_left{};
+    std::optional<Widget> top_right{};
+    std::optional<Widget> center_control{};
+    std::optional<Widget> scrubber{};
+    std::optional<Widget> bottom_left{};
+    std::optional<Widget> bottom_center{};
+    std::optional<Widget> bottom_right{};
+
+    // Full custom overlay override (still supported for 100% custom HUDs)
     std::optional<Widget> overlay{};
+    // Extra persistent Stack layers (e.g. seek ripple badge, settings popover, subtitles)
+    std::vector<Widget> extra_layers{};
     std::optional<Widget> placeholder{};
+
+    // 3-zone (Left / Center / Right) gesture hooks with sensible defaults
+    VideoGestureHooks gestures{};
     std::function<void()> on_tap{};
 };
 
-// Cross-platform hardware-accelerated VideoView widget with dynamic aspect ratio fitting,
-// smooth animated fullscreen transition, intelligent auto-hide HUD, and custom overlay composition.
+// Cross-platform hardware-accelerated VideoView built on a strict Stack + Positioned architecture:
+//   Layer 0: Zero-copy video frame surface (Contain / Cover / Fill)
+//   Layer 1: 3-zone interactive Gesture layer (Left / Center / Right: tap, double-tap, long-press, swipe)
+//   Layer 2: Auto-hiding pluggable Widget HUD (Top bar, Center play ring, Bottom scrubber + icon controls)
+//   Layer 3: Extra user-plugged overlays (popovers, seek indicators, subtitles)
 inline Widget VideoView(VideoViewProps p) {
     const auto st = VideoPlayer::instance().state();
     const bool is_fs = p.fullscreen || st.fullscreen;
@@ -1532,9 +1573,14 @@ inline Widget VideoView(VideoViewProps p) {
     const float box_ar = (p.aspect_ratio > 0.05f) ? p.aspect_ratio : (16.0f / 9.0f);
     const float box_h = p.height.has_value() ? std::max(1.0f, *p.height) : (box_w / box_ar);
     const float eff_radius = is_fs ? 0.0f : p.corner_radius;
+    const auto sys_insets = MediaQuery::of().insets();
+    const float top_pad = is_fs ? std::max(16.0f, sys_insets.top + 6.0f) : 10.0f;
+    const float bot_pad = is_fs ? std::max(16.0f, sys_insets.bottom + 8.0f) : 10.0f;
+    const float side_pad = is_fs ? 18.0f : 12.0f;
 
     std::vector<Widget> layers;
 
+    // --- Layer 0: Video Surface (bottom of Stack) ---
     if (st.has_video_frame()) {
         float vid_ar = st.aspect_ratio();
         float img_w = box_w;
@@ -1556,36 +1602,227 @@ inline Widget VideoView(VideoViewProps p) {
             .corner_radius = eff_radius,
             .image_path = VideoPlayer::texture_uri()
         };
-        if (p.fit == VideoFit::Contain) {
-            layers.push_back(Center(std::move(frame_img)));
-        } else {
-            layers.push_back(std::move(frame_img));
-        }
+        layers.push_back(Positioned({
+            .left = 0.0f, .top = 0.0f, .right = 0.0f, .bottom = 0.0f,
+            .children = { (p.fit == VideoFit::Contain) ? Center(std::move(frame_img)) : std::move(frame_img) }
+        }));
     } else if (p.placeholder.has_value()) {
-        layers.push_back(std::move(*p.placeholder));
+        layers.push_back(Positioned({
+            .left = 0.0f, .top = 0.0f, .right = 0.0f, .bottom = 0.0f,
+            .children = { std::move(*p.placeholder) }
+        }));
     } else {
-        layers.push_back(Center(Column({
-            .gap = 10.0f,
-            .cross_axis = CrossAxisAlignment::Center,
+        layers.push_back(Positioned({
+            .left = 0.0f, .top = 0.0f, .right = 0.0f, .bottom = 0.0f,
             .children = {
-                Icon(Icons.play, {.size = 34.0f, .color = Color::from_rgb(0x8E8E93)}),
-                Text(st.is_loading ? "Loading video..." : "Ready to play", {
-                    .font_size = 14.0f,
-                    .color = Color::from_rgb(0xAEAEB2)
-                })
+                Center(Column({
+                    .gap = 10.0f,
+                    .cross_axis = CrossAxisAlignment::Center,
+                    .children = {
+                        Icon(Icons.play, {.size = 34.0f, .color = Color::from_rgb(0x8E8E93)}),
+                        Text(st.is_loading ? "Loading video..." : "Ready to play", {
+                            .font_size = 14.0f,
+                            .color = Color::from_rgb(0xAEAEB2)
+                        })
+                    }
+                }))
             }
-        })));
+        }));
     }
 
+    // --- Layer 1: 3-Zone Gesture Layer (Left 33% | Center 34% | Right 33%) ---
+    const bool ah = p.auto_hide_hud;
+    const float ah_sec = p.auto_hide_sec;
+    auto default_tap = [tap_cb = p.on_tap, ah, ah_sec]() {
+        if (tap_cb) tap_cb();
+        else VideoPlayer::instance().toggle_hud(ah, ah_sec);
+    };
+
+    const float w_left = box_w * 0.33f;
+    const float w_mid  = box_w * 0.34f;
+    const float w_right = std::max(1.0f, box_w - w_left - w_mid);
+
+    auto left_tap = p.gestures.on_left_tap ? std::move(p.gestures.on_left_tap) : default_tap;
+    auto left_dtap = p.gestures.on_left_double_tap ? std::move(p.gestures.on_left_double_tap) : []() {
+        VideoPlayer::instance().touch_hud();
+        VideoPlayer::instance().seek_relative(-10.0f);
+    };
+    layers.push_back(Positioned({
+        .left = 0.0f, .top = 0.0f,
+        .children = {
+            GestureDetector(GestureCallbacks{
+                .on_tap = std::move(left_tap),
+                .on_double_tap = std::move(left_dtap),
+                .on_long_press = std::move(p.gestures.on_left_long_press),
+                .on_vertical_drag = std::move(p.gestures.on_left_vertical_drag)
+            }, Container({.key = p.key + "_zone_l", .width = w_left, .height = box_h}))
+        }
+    }));
+
+    auto mid_tap = p.gestures.on_center_tap ? std::move(p.gestures.on_center_tap) : default_tap;
+    auto mid_dtap = p.gestures.on_center_double_tap ? std::move(p.gestures.on_center_double_tap) : []() {
+        VideoPlayer::instance().touch_hud();
+        VideoPlayer::instance().toggle_play_pause();
+    };
+    auto mid_vdrag = p.gestures.on_center_vertical_drag ? std::move(p.gestures.on_center_vertical_drag) : [](float dy) {
+        if (dy < -18.0f && !VideoPlayer::instance().is_fullscreen()) {
+            VideoPlayer::instance().set_fullscreen(true);
+        } else if (dy > 18.0f && VideoPlayer::instance().is_fullscreen()) {
+            VideoPlayer::instance().set_fullscreen(false);
+        }
+    };
+    layers.push_back(Positioned({
+        .left = w_left, .top = 0.0f,
+        .children = {
+            GestureDetector(GestureCallbacks{
+                .on_tap = std::move(mid_tap),
+                .on_double_tap = std::move(mid_dtap),
+                .on_long_press = std::move(p.gestures.on_center_long_press),
+                .on_horizontal_drag = std::move(p.gestures.on_horizontal_drag),
+                .on_vertical_drag = std::move(mid_vdrag)
+            }, Container({.key = p.key + "_zone_c", .width = w_mid, .height = box_h}))
+        }
+    }));
+
+    auto right_tap = p.gestures.on_right_tap ? std::move(p.gestures.on_right_tap) : default_tap;
+    auto right_dtap = p.gestures.on_right_double_tap ? std::move(p.gestures.on_right_double_tap) : []() {
+        VideoPlayer::instance().touch_hud();
+        VideoPlayer::instance().seek_relative(10.0f);
+    };
+    auto right_vdrag = p.gestures.on_right_vertical_drag ? std::move(p.gestures.on_right_vertical_drag) : [](float dy) {
+        float vol = VideoPlayer::instance().state().volume;
+        VideoPlayer::instance().set_volume(std::clamp(vol - dy * 0.004f, 0.0f, 1.0f));
+    };
+    layers.push_back(Positioned({
+        .left = w_left + w_mid, .top = 0.0f,
+        .children = {
+            GestureDetector(GestureCallbacks{
+                .on_tap = std::move(right_tap),
+                .on_double_tap = std::move(right_dtap),
+                .on_long_press = std::move(p.gestures.on_right_long_press),
+                .on_vertical_drag = std::move(right_vdrag)
+            }, Container({.key = p.key + "_zone_r", .width = w_right, .height = box_h}))
+        }
+    }));
+
+    // --- Layer 2: Auto-Hiding Pluggable Widget HUD Layer (strictly full viewport via Positioned!) ---
     const bool hud_vis = VideoPlayer::instance().is_hud_visible(p.auto_hide_hud, p.auto_hide_sec);
-    if (p.overlay.has_value() && hud_vis) {
-        Widget ov = std::move(*p.overlay);
+    const bool has_slots = p.top_left.has_value() || p.top_right.has_value() ||
+                           p.center_control.has_value() || p.scrubber.has_value() ||
+                           p.bottom_left.has_value() || p.bottom_center.has_value() ||
+                           p.bottom_right.has_value();
+
+    if (hud_vis && p.overlay.has_value()) {
+        Widget ov = Container({
+            .key = p.key + "_hud_custom",
+            .width = box_w,
+            .height = box_h,
+            .children = { std::move(*p.overlay) }
+        });
         ov.animate_opacity = true;
         ov.opacity = 1.0f;
-        layers.push_back(std::move(ov));
+        layers.push_back(Positioned({
+            .left = 0.0f, .top = 0.0f, .right = 0.0f, .bottom = 0.0f,
+            .children = { std::move(ov) }
+        }));
+    } else if (hud_vis && has_slots) {
+        std::vector<Widget> hud_layers;
+
+        // Top Bar (shown in fullscreen or when show_top_bar is enabled)
+        if ((is_fs || p.show_top_bar) && (p.top_left.has_value() || p.top_right.has_value())) {
+            std::vector<Widget> top_kids;
+            if (p.top_left.has_value()) top_kids.push_back(std::move(*p.top_left));
+            top_kids.push_back(Spacer());
+            if (p.top_right.has_value()) top_kids.push_back(std::move(*p.top_right));
+            hud_layers.push_back(Positioned({
+                .left = 0.0f, .top = 0.0f, .right = 0.0f,
+                .children = {
+                    Container({
+                        .width = box_w,
+                        .padding = EdgeInsets{side_pad, top_pad, side_pad, 14.0f},
+                        .color = Color{0, 0, 0, 125},
+                        .gradient_end = Color{0, 0, 0, 0},
+                        .gradient_angle_deg = 180.0f,
+                        .children = {
+                            Row({
+                                .gap = 10.0f,
+                                .cross_axis = CrossAxisAlignment::Center,
+                                .children = std::move(top_kids)
+                            })
+                        }
+                    })
+                }
+            }));
+        }
+
+        // Center Control (pinned strictly to dead center of the video frame!)
+        if (p.center_control.has_value()) {
+            hud_layers.push_back(Positioned({
+                .left = 0.0f, .top = 0.0f, .right = 0.0f, .bottom = 0.0f,
+                .children = { Center(std::move(*p.center_control)) }
+            }));
+        }
+
+        // Bottom Bar (pinned strictly to bottom with dark gradient scrim!)
+        std::vector<Widget> bot_rows;
+        if (p.scrubber.has_value()) {
+            bot_rows.push_back(std::move(*p.scrubber));
+        }
+        if (p.bottom_left.has_value() || p.bottom_center.has_value() || p.bottom_right.has_value()) {
+            std::vector<Widget> ctrl_kids;
+            if (p.bottom_left.has_value()) ctrl_kids.push_back(std::move(*p.bottom_left));
+            ctrl_kids.push_back(Spacer());
+            if (p.bottom_center.has_value()) ctrl_kids.push_back(std::move(*p.bottom_center));
+            ctrl_kids.push_back(Spacer());
+            if (p.bottom_right.has_value()) ctrl_kids.push_back(std::move(*p.bottom_right));
+            bot_rows.push_back(Row({
+                .gap = 8.0f,
+                .cross_axis = CrossAxisAlignment::Center,
+                .children = std::move(ctrl_kids)
+            }));
+        }
+        if (!bot_rows.empty()) {
+            hud_layers.push_back(Positioned({
+                .left = 0.0f, .right = 0.0f, .bottom = 0.0f,
+                .children = {
+                    Container({
+                        .width = box_w,
+                        .padding = EdgeInsets{side_pad, 16.0f, side_pad, bot_pad},
+                        .color = Color{0, 0, 0, 0},
+                        .gradient_end = Color{0, 0, 0, 175},
+                        .gradient_angle_deg = 180.0f,
+                        .children = {
+                            Column({
+                                .gap = 8.0f,
+                                .cross_axis = CrossAxisAlignment::Stretch,
+                                .children = std::move(bot_rows)
+                            })
+                        }
+                    })
+                }
+            }));
+        }
+
+        Widget hud_wrap = Container({
+            .key = p.key + "_hud_slots",
+            .width = box_w,
+            .height = box_h,
+            .children = { Stack(std::move(hud_layers), p.key + "_hud_stack") }
+        });
+        hud_wrap.animate_opacity = true;
+        hud_wrap.opacity = 1.0f;
+        layers.push_back(Positioned({
+            .left = 0.0f, .top = 0.0f, .right = 0.0f, .bottom = 0.0f,
+            .children = { std::move(hud_wrap) }
+        }));
     }
 
-    Widget viewport = AnimatedContainer({
+    // --- Layer 3: Extra User-Plugged Stack Overlays ---
+    for (auto& extra : p.extra_layers) {
+        layers.push_back(std::move(extra));
+    }
+
+    return AnimatedContainer({
         .key = p.key,
         .width = box_w,
         .height = box_h,
@@ -1593,17 +1830,6 @@ inline Widget VideoView(VideoViewProps p) {
         .color = p.background_color,
         .children = { Stack(std::move(layers), p.key + "_stack") }
     });
-
-    auto tap_cb = std::move(p.on_tap);
-    bool ah = p.auto_hide_hud;
-    float ah_sec = p.auto_hide_sec;
-    return GestureDetector(GestureCallbacks{.on_tap = [tap_cb = std::move(tap_cb), ah, ah_sec]() {
-        if (tap_cb) {
-            tap_cb();
-        } else {
-            VideoPlayer::instance().toggle_hud(ah, ah_sec);
-        }
-    }}, std::move(viewport));
 }
 
 } // namespace pixelzero

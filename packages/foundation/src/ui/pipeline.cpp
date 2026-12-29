@@ -678,8 +678,20 @@ Size UiPipeline::layout_node(ElementId id, BoxConstraints constraints, Vec2 orig
                 Vec2 corig = origin;
                 BoxConstraints cc = BoxConstraints::loose(constraints.max_width, constraints.max_height);
                 if (cnode->widget.kind == WidgetKind::Positioned) {
+                    const bool finite_w = !std::isinf(constraints.max_width);
+                    const bool finite_h = !std::isinf(constraints.max_height);
                     if (cnode->widget.pos_left) corig.x = origin.x + *cnode->widget.pos_left;
-                    if (cnode->widget.pos_top) corig.y = origin.y + *cnode->widget.pos_top;
+                    if (cnode->widget.pos_top)  corig.y = origin.y + *cnode->widget.pos_top;
+                    if (cnode->widget.pos_left && cnode->widget.pos_right && finite_w) {
+                        float tw = std::max(0.0f, constraints.max_width - *cnode->widget.pos_left - *cnode->widget.pos_right);
+                        cc.min_width = tw;
+                        cc.max_width = tw;
+                    }
+                    if (cnode->widget.pos_top && cnode->widget.pos_bottom && finite_h) {
+                        float th = std::max(0.0f, constraints.max_height - *cnode->widget.pos_top - *cnode->widget.pos_bottom);
+                        cc.min_height = th;
+                        cc.max_height = th;
+                    }
                 } else if (cnode->widget.kind == WidgetKind::Align || cnode->widget.kind == WidgetKind::Center ||
                            cnode->widget.kind == WidgetKind::Column) {
                     if (!std::isinf(constraints.max_width) && !std::isinf(constraints.max_height)) {
@@ -687,6 +699,22 @@ Size UiPipeline::layout_node(ElementId id, BoxConstraints constraints, Vec2 orig
                     }
                 }
                 Size cs = layout_node(cid, cc, corig);
+                if (cnode->widget.kind == WidgetKind::Positioned) {
+                    float dx = 0.0f, dy = 0.0f;
+                    if (!cnode->widget.pos_left && cnode->widget.pos_right && !std::isinf(constraints.max_width)) {
+                        float target_x = origin.x + constraints.max_width - *cnode->widget.pos_right - cs.width;
+                        dx = target_x - corig.x;
+                    }
+                    if (!cnode->widget.pos_top && cnode->widget.pos_bottom && !std::isinf(constraints.max_height)) {
+                        float target_y = origin.y + constraints.max_height - *cnode->widget.pos_bottom - cs.height;
+                        dy = target_y - corig.y;
+                    }
+                    if (std::abs(dx) > 0.01f || std::abs(dy) > 0.01f) {
+                        shift_subtree(cid, dx, dy);
+                        corig.x += dx;
+                        corig.y += dy;
+                    }
+                }
                 max_w = std::max(max_w, (corig.x - origin.x) + cs.width);
                 max_h = std::max(max_h, (corig.y - origin.y) + cs.height);
             }
