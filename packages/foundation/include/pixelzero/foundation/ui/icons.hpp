@@ -116,6 +116,11 @@ struct SystemIcons {
     static constexpr IconData mic_vocal      {L::MicVocal,      "mic-vocal"};
     static constexpr IconData loader         {L::Loader,        "loader"};
     static constexpr IconData more_horizontal{L::MoreHorizontal,"more-horizontal"};
+    static constexpr IconData maximize       {L::Maximize,      "maximize"};
+    static constexpr IconData minimize       {L::Minimize,      "minimize"};
+    static constexpr IconData volume_x       {L::VolumeX,       "volume-x"};
+    static constexpr IconData rewind         {L::Rewind,        "rewind"};
+    static constexpr IconData fast_forward   {L::FastForward,   "fast-forward"};
 
     static constexpr std::optional<IconData> by_name(std::string_view n) noexcept {
         constexpr IconData kAll[] = {
@@ -130,7 +135,8 @@ struct SystemIcons {
             globe, timer, hourglass, rotate_ccw, flag,
             sliders, layers, shield, bluetooth, volume, palette,
             music, disc, skip_back, skip_forward, shuffle, repeat,
-            radio, mic, compass, list_music, lyrics, mic_vocal, loader
+            radio, mic, compass, list_music, lyrics, mic_vocal, loader,
+            more_horizontal, maximize, minimize, volume_x, rewind, fast_forward
         };
         for (const auto& icon : kAll) {
             if (icon.name == n) return icon;

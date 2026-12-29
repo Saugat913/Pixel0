@@ -113,6 +113,11 @@ enum class LucideId : uint16_t {
     MicVocal,
     Loader,
     MoreHorizontal,
+    Maximize,
+    Minimize,
+    VolumeX,
+    Rewind,
+    FastForward,
     Count
 };
 
@@ -473,6 +478,36 @@ inline std::span<const StrokePrimitive> get_primitives(LucideId id) noexcept {
     static constexpr P kMoreHorizontal[] = {
         P::circle(5, 12, 1.5f), P::circle(12, 12, 1.5f), P::circle(19, 12, 1.5f)
     };
+    static constexpr P kMaximize[] = {
+        // 4 outward corner brackets (fullscreen expand)
+        P::line(4, 9, 4, 4),   P::line(4, 4, 9, 4),
+        P::line(15, 4, 20, 4), P::line(20, 4, 20, 9),
+        P::line(4, 15, 4, 20), P::line(4, 20, 9, 20),
+        P::line(15, 20, 20, 20), P::line(20, 20, 20, 15)
+    };
+    static constexpr P kMinimize[] = {
+        // 4 inward corner brackets (exit fullscreen)
+        P::line(4, 9, 9, 9),   P::line(9, 9, 9, 4),
+        P::line(15, 4, 15, 9), P::line(15, 9, 20, 9),
+        P::line(4, 15, 9, 15), P::line(9, 15, 9, 20),
+        P::line(15, 20, 15, 15), P::line(15, 15, 20, 15)
+    };
+    static constexpr P kVolumeX[] = {
+        // Speaker cone + crisp X (muted)
+        P::line(11, 5, 6, 9), P::line(6, 9, 2, 9), P::line(2, 9, 2, 15), P::line(2, 15, 6, 15),
+        P::line(6, 15, 11, 19), P::line(11, 19, 11, 5),
+        P::line(16, 9, 22, 15), P::line(22, 9, 16, 15)
+    };
+    static constexpr P kRewind[] = {
+        // Double left triangles (<<)
+        P::line(11, 6, 3, 12),  P::line(3, 12, 11, 18),  P::line(11, 18, 11, 6),
+        P::line(21, 6, 13, 12), P::line(13, 12, 21, 18), P::line(21, 18, 21, 6)
+    };
+    static constexpr P kFastForward[] = {
+        // Double right triangles (>>)
+        P::line(3, 6, 11, 12),  P::line(11, 12, 3, 18),  P::line(3, 18, 3, 6),
+        P::line(13, 6, 21, 12), P::line(21, 12, 13, 18), P::line(13, 18, 13, 6)
+    };
 
     switch (id) {
         case LucideId::Home:          return kHome;
@@ -553,6 +588,11 @@ inline std::span<const StrokePrimitive> get_primitives(LucideId id) noexcept {
         case LucideId::MicVocal:       return kMicVocal;
         case LucideId::Loader:         return kLoader;
         case LucideId::MoreHorizontal: return kMoreHorizontal;
+        case LucideId::Maximize:       return kMaximize;
+        case LucideId::Minimize:       return kMinimize;
+        case LucideId::VolumeX:        return kVolumeX;
+        case LucideId::Rewind:         return kRewind;
+        case LucideId::FastForward:    return kFastForward;
         default:                      return {};
     }
 }

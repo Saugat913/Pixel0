@@ -1574,9 +1574,9 @@ inline Widget VideoView(VideoViewProps p) {
     const float box_h = p.height.has_value() ? std::max(1.0f, *p.height) : (box_w / box_ar);
     const float eff_radius = is_fs ? 0.0f : p.corner_radius;
     const auto sys_insets = MediaQuery::of().insets();
-    const float top_pad = is_fs ? std::max(16.0f, sys_insets.top + 6.0f) : 10.0f;
-    const float bot_pad = is_fs ? std::max(16.0f, sys_insets.bottom + 8.0f) : 10.0f;
-    const float side_pad = is_fs ? 18.0f : 12.0f;
+    const float top_pad = is_fs ? std::max(16.0f, sys_insets.top + 6.0f) : 8.0f;
+    const float bot_pad = is_fs ? std::max(16.0f, sys_insets.bottom + 8.0f) : 6.0f;
+    const float side_pad = is_fs ? 18.0f : 10.0f;
 
     std::vector<Widget> layers;
 
@@ -1787,13 +1787,13 @@ inline Widget VideoView(VideoViewProps p) {
                 .children = {
                     Container({
                         .width = box_w,
-                        .padding = EdgeInsets{side_pad, 16.0f, side_pad, bot_pad},
+                        .padding = EdgeInsets{side_pad, is_fs ? 14.0f : 8.0f, side_pad, bot_pad},
                         .color = Color{0, 0, 0, 0},
                         .gradient_end = Color{0, 0, 0, 175},
                         .gradient_angle_deg = 180.0f,
                         .children = {
                             Column({
-                                .gap = 8.0f,
+                                .gap = is_fs ? 6.0f : 2.0f,
                                 .cross_axis = CrossAxisAlignment::Stretch,
                                 .children = std::move(bot_rows)
                             })
