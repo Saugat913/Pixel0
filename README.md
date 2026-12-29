@@ -154,10 +154,9 @@ cmake --build build --target test_m7_desktop_platform
 ./build/tests/test_m7_desktop_platform
 ```
 
-### 4. CLI & VS Code Extension
+### 4. CLI
 
 - **CLI (`tools/cli`)**: Scaffold projects, run on Android/iOS/Desktop, sync `app.toml` versions (`version_sync.py`), and generate multi-platform app icons (`icon_optimizer.py`).
-- **VS Code Extension (`tools/vscode-pixel0`)**: Provides `stl`/`stf`/widget snippets and automatic `clangd` LSP configuration.
 
 ---
 
