@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -29,6 +30,11 @@ enum class VideoFit : uint8_t {
     Contain = 0, // Preserves exact aspect ratio inside bounds (letterbox/pillarbox)
     Cover   = 1, // Fills bounds preserving aspect ratio (center-crop)
     Fill    = 2, // Stretches to fill bounds
+};
+
+enum class VideoPixelFormat : uint8_t {
+    RGBA8 = 0,
+    BGRA8 = 1,
 };
 
 struct VideoPlaybackState {
@@ -252,9 +258,12 @@ public:
             std::lock_guard<std::mutex> lk(frame_mu_);
             frame_rgba_.clear();
             frame_rgba_.shrink_to_fit();
+            shared_pixels_.reset();
+            gpu_handle_.reset();
             frame_w_ = 0;
             frame_h_ = 0;
             frame_seq_.store(0, std::memory_order_release);
+            gpu_frame_seq_.store(0, std::memory_order_release);
         }
         if (fn) fn();
         notify_listeners();
@@ -316,6 +325,90 @@ public:
 
     [[nodiscard]] uint64_t seek_epoch() const noexcept {
         return seek_epoch_.load(std::memory_order_acquire);
+    }
+
+    // --- Zero-copy GPU frame handoff (Android AHardwareBuffer* / Apple CVPixelBufferRef) ---
+    // The caller passes a refcounted shared_ptr<void> whose custom deleter releases the native
+    // hardware buffer ONLY after the GPU renderer's frame fence / command buffer completes.
+    void push_gpu_frame(std::shared_ptr<void> native_handle, uint32_t w, uint32_t h, uint64_t epoch = 0) {
+        if (!native_handle || w == 0 || h == 0) return;
+        if (epoch != 0 && epoch != seek_epoch_.load(std::memory_order_acquire)) {
+            return;
+        }
+        uint64_t seq = 0;
+        std::function<void()> wake_fn;
+        {
+            std::lock_guard<std::mutex> lk(frame_mu_);
+            gpu_handle_ = std::move(native_handle);
+            gpu_w_ = w;
+            gpu_h_ = h;
+            seq = gpu_frame_seq_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_.frame_seq = seq;
+            if (state_.video_width == 0) state_.video_width = w;
+            if (state_.video_height == 0) state_.video_height = h;
+            state_.is_loading = false;
+            wake_fn = on_frame_ready_;
+        }
+        if (wake_fn) wake_fn();
+    }
+
+    bool peek_gpu_frame_if_newer(uint64_t last_seq, uint64_t& out_seq,
+                                 uint32_t& out_w, uint32_t& out_h,
+                                 std::shared_ptr<void>& out_handle) const {
+        uint64_t cur = gpu_frame_seq_.load(std::memory_order_acquire);
+        if (cur == 0 || cur == last_seq) return false;
+        std::lock_guard<std::mutex> lk(frame_mu_);
+        if (!gpu_handle_ || gpu_w_ == 0 || gpu_h_ == 0) return false;
+        out_seq = gpu_frame_seq_.load(std::memory_order_acquire);
+        out_w = gpu_w_;
+        out_h = gpu_h_;
+        out_handle = gpu_handle_;
+        return true;
+    }
+
+    // --- Zero-copy CPU pointer-swap handoff (Windows BGRA8 -> Vulkan VK_FORMAT_B8G8R8A8_UNORM) ---
+    void push_frame_shared(std::shared_ptr<std::vector<uint8_t>> pixels, uint32_t w, uint32_t h,
+                           VideoPixelFormat fmt = VideoPixelFormat::RGBA8, uint64_t epoch = 0) {
+        if (!pixels || pixels->empty() || w == 0 || h == 0) return;
+        if (epoch != 0 && epoch != seek_epoch_.load(std::memory_order_acquire)) return;
+        uint64_t seq = 0;
+        std::function<void()> wake_fn;
+        {
+            std::lock_guard<std::mutex> lk(frame_mu_);
+            shared_pixels_ = std::move(pixels);
+            frame_fmt_ = fmt;
+            frame_w_ = w;
+            frame_h_ = h;
+            seq = frame_seq_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_.frame_seq = seq;
+            if (state_.video_width == 0) state_.video_width = w;
+            if (state_.video_height == 0) state_.video_height = h;
+            state_.is_loading = false;
+            wake_fn = on_frame_ready_;
+        }
+        if (wake_fn) wake_fn();
+    }
+
+    bool peek_shared_frame_if_newer(uint64_t last_seq, uint64_t& out_seq,
+                                    uint32_t& out_w, uint32_t& out_h,
+                                    VideoPixelFormat& out_fmt,
+                                    std::shared_ptr<std::vector<uint8_t>>& out_pixels) const {
+        uint64_t cur = frame_seq_.load(std::memory_order_acquire);
+        if (cur == 0 || cur == last_seq) return false;
+        std::lock_guard<std::mutex> lk(frame_mu_);
+        if (!shared_pixels_ || frame_w_ == 0 || frame_h_ == 0) return false;
+        out_seq = cur;
+        out_w = frame_w_;
+        out_h = frame_h_;
+        out_fmt = frame_fmt_;
+        out_pixels = shared_pixels_;
+        return true;
     }
 
     // --- Called by platform backends when a decoded RGBA8 video frame is ready ---
@@ -461,9 +554,15 @@ private:
 
     mutable std::mutex frame_mu_;
     std::vector<uint8_t> frame_rgba_{};
+    std::shared_ptr<std::vector<uint8_t>> shared_pixels_{};
+    VideoPixelFormat frame_fmt_ = VideoPixelFormat::RGBA8;
     uint32_t frame_w_ = 0;
     uint32_t frame_h_ = 0;
     std::atomic<uint64_t> frame_seq_{0};
+    std::shared_ptr<void> gpu_handle_{};
+    uint32_t gpu_w_ = 0;
+    uint32_t gpu_h_ = 0;
+    std::atomic<uint64_t> gpu_frame_seq_{0};
     std::atomic<uint64_t> seek_epoch_{1};
 };
 

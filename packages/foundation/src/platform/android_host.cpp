@@ -12,6 +12,7 @@
 #include "vulkan_android_gpu.hpp"
 
 #include <android/choreographer.h>
+#include <android/hardware_buffer_jni.h>
 #include <android/input.h>
 #include <android/keycodes.h>
 #include <android/log.h>
@@ -1327,6 +1328,18 @@ static void JNICALL pz_native_on_video_frame(JNIEnv* env, jclass, jobject rgba_b
     pixelzero::VideoPlayer::instance().push_frame_rgba(ptr, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
 }
 
+static void JNICALL pz_native_on_hardware_buffer(JNIEnv* env, jclass, jobject jhb, jint w, jint h) {
+    if (!jhb || w <= 0 || h <= 0) return;
+    AHardwareBuffer* ahb = AHardwareBuffer_fromHardwareBuffer(env, jhb);
+    if (!ahb) return;
+    AHardwareBuffer_acquire(ahb);
+    std::shared_ptr<void> ref(ahb, [](void* p) {
+        if (p) AHardwareBuffer_release(static_cast<AHardwareBuffer*>(p));
+    });
+    pixelzero::VideoPlayer::instance().push_gpu_frame(
+        std::move(ref), static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+}
+
 static void JNICALL pz_native_on_video_metrics(JNIEnv*, jclass,
                                                jboolean playing, jboolean buffering, jboolean is_live,
                                                jfloat pos_sec, jfloat dur_sec, jfloat buf_sec,
@@ -2310,11 +2323,12 @@ struct AndroidHost {
                         }
                         if (jclass vid_cls = load_android_bridge_class(env, cl, load_cls, "com.pixelzero.bridge.Pixel0VideoBridge")) {
                             static const JNINativeMethod kVidMethods[] = {
-                                {"nativeOnVideoFrame",   "(Ljava/nio/ByteBuffer;II)V", reinterpret_cast<void*>(&pz_native_on_video_frame)},
-                                {"nativeOnVideoMetrics", "(ZZZFFFIIF)V",               reinterpret_cast<void*>(&pz_native_on_video_metrics)},
-                                {"nativeOnVideoError",   "(Ljava/lang/String;)V",      reinterpret_cast<void*>(&pz_native_on_video_error)}
+                                {"nativeOnVideoFrame",     "(Ljava/nio/ByteBuffer;II)V",             reinterpret_cast<void*>(&pz_native_on_video_frame)},
+                                {"nativeOnHardwareBuffer", "(Landroid/hardware/HardwareBuffer;II)V", reinterpret_cast<void*>(&pz_native_on_hardware_buffer)},
+                                {"nativeOnVideoMetrics",   "(ZZZFFFIIF)V",                           reinterpret_cast<void*>(&pz_native_on_video_metrics)},
+                                {"nativeOnVideoError",     "(Ljava/lang/String;)V",                  reinterpret_cast<void*>(&pz_native_on_video_error)}
                             };
-                            env->RegisterNatives(vid_cls, kVidMethods, 3);
+                            env->RegisterNatives(vid_cls, kVidMethods, 4);
                             if (env->ExceptionCheck()) env->ExceptionClear();
                             env->DeleteLocalRef(vid_cls);
                         }
@@ -2635,6 +2649,28 @@ void on_window_created(ANativeActivity* activity, ANativeWindow* window) {
     float dpr = std::max(1.0f, static_cast<float>(std::min(host->phys_w, host->phys_h)) / 390.0f);
     host->use_vulkan = host->vulkan_gpu.initialize_for_window(
         window, static_cast<uint32_t>(host->phys_w), static_cast<uint32_t>(host->phys_h), dpr);
+    if (activity && activity->vm && activity->clazz) {
+        ScopedJniEnv jni(activity->vm);
+        if (JNIEnv* env = jni.env) {
+            jclass ctx_cls = env->GetObjectClass(activity->clazz);
+            jmethodID get_cl = env->GetMethodID(ctx_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+            jobject cl = env->CallObjectMethod(activity->clazz, get_cl);
+            jclass cl_cls = env->GetObjectClass(cl);
+            jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+            if (jclass vid_cls = load_android_bridge_class(env, cl, load_cls, "com.pixelzero.bridge.Pixel0VideoBridge")) {
+                jmethodID set_zc = env->GetStaticMethodID(vid_cls, "setZeroCopySupported", "(Z)V");
+                if (set_zc) {
+                    env->CallStaticVoidMethod(vid_cls, set_zc,
+                        (host->use_vulkan && host->vulkan_gpu.supports_ahb_video()) ? JNI_TRUE : JNI_FALSE);
+                }
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                env->DeleteLocalRef(vid_cls);
+            }
+            env->DeleteLocalRef(cl_cls);
+            env->DeleteLocalRef(cl);
+            env->DeleteLocalRef(ctx_cls);
+        }
+    }
 
     // Probe device hardware capability & auto-configure Liquid Glass!
     long cores = sysconf(_SC_NPROCESSORS_CONF);

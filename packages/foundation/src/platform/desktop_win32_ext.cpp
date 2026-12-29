@@ -1010,19 +1010,21 @@ private:
                     }
                 }
                 if (scan0 && vw > 0 && vh > 0) {
-                    const size_t need = static_cast<size_t>(vw) * static_cast<size_t>(vh) * 4u;
-                    rgba.resize(need);
-                    for (uint32_t y = 0; y < vh; ++y) {
-                        const uint8_t* row = reinterpret_cast<const uint8_t*>(scan0 + static_cast<intptr_t>(y) * static_cast<intptr_t>(pitch));
-                        uint8_t* dst = rgba.data() + static_cast<size_t>(y) * vw * 4u;
-                        for (uint32_t x = 0; x < vw; ++x) {
-                            dst[x * 4 + 0] = row[x * 4 + 2];
-                            dst[x * 4 + 1] = row[x * 4 + 1];
-                            dst[x * 4 + 2] = row[x * 4 + 0];
-                            dst[x * 4 + 3] = 255;
+                    // Direct BGRA8 handoff (zero scalar BGRA->RGBA swizzle, zero extra VideoPlayer memcpy;
+                    // Vulkan samples VK_FORMAT_B8G8R8A8_UNORM directly on the GPU!)
+                    const size_t row_bytes = static_cast<size_t>(vw) * 4u;
+                    const size_t need = row_bytes * static_cast<size_t>(vh);
+                    auto frame_buf = std::make_shared<std::vector<uint8_t>>(need);
+                    if (pitch == static_cast<LONG>(row_bytes)) {
+                        std::memcpy(frame_buf->data(), scan0, need);
+                    } else {
+                        for (uint32_t y = 0; y < vh; ++y) {
+                            const uint8_t* row = reinterpret_cast<const uint8_t*>(
+                                scan0 + static_cast<intptr_t>(y) * static_cast<intptr_t>(pitch));
+                            std::memcpy(frame_buf->data() + static_cast<size_t>(y) * row_bytes, row, row_bytes);
                         }
                     }
-                    VideoPlayer::instance().push_frame_rgba(rgba.data(), vw, vh);
+                    VideoPlayer::instance().push_frame_shared(std::move(frame_buf), vw, vh, VideoPixelFormat::BGRA8);
                 }
                 if (locked2d && buf2d) {
                     buf2d->Unlock2D();

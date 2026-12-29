@@ -843,10 +843,21 @@ private:
         if (path == VideoPlayer::kTextureUri) {
             uint64_t new_seq = 0;
             uint32_t vw = 0, vh = 0;
-            if (VideoPlayer::instance().copy_frame_if_newer(video_tex_seq_, new_seq, vw, vh, video_scratch_rgba_)) {
+            VideoPixelFormat vfmt = VideoPixelFormat::RGBA8;
+            std::shared_ptr<std::vector<uint8_t>> shared_px;
+            const uint8_t* src_ptr = nullptr;
+            if (VideoPlayer::instance().peek_shared_frame_if_newer(video_tex_seq_, new_seq, vw, vh, vfmt, shared_px) && shared_px) {
+                src_ptr = shared_px->data();
+            } else if (VideoPlayer::instance().copy_frame_if_newer(video_tex_seq_, new_seq, vw, vh, video_scratch_rgba_)) {
+                src_ptr = video_scratch_rgba_.data();
+                vfmt = VideoPixelFormat::RGBA8;
+            }
+            if (src_ptr && vw > 0 && vh > 0) {
                 const uint32_t slot = cur_frame_;
+                const VkFormat vk_fmt = (vfmt == VideoPixelFormat::BGRA8)
+                    ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
                 auto& vt = video_tex_[slot];
-                if (vt.img == VK_NULL_HANDLE || vt.w != vw || vt.h != vh) {
+                if (vt.img == VK_NULL_HANDLE || vt.w != vw || vt.h != vh || video_tex_fmt_[slot] != vk_fmt) {
                     if (vt.img != VK_NULL_HANDLE) {
                         if (vt.view) vkDestroyImageView(device_, vt.view, nullptr);
                         if (vt.img) vkDestroyImage(device_, vt.img, nullptr);
@@ -856,10 +867,11 @@ private:
                         vt.mem = VK_NULL_HANDLE;
                     }
                     vt.w = vw; vt.h = vh;
+                    video_tex_fmt_[slot] = vk_fmt;
                     vt.crop_u0 = 0.0f; vt.crop_v0 = 0.0f;
                     vt.crop_u1 = 1.0f; vt.crop_v1 = 1.0f;
                     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-                    ici.imageType = VK_IMAGE_TYPE_2D; ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+                    ici.imageType = VK_IMAGE_TYPE_2D; ici.format = vk_fmt;
                     ici.extent = {vw, vh, 1}; ici.mipLevels = 1; ici.arrayLayers = 1;
                     ici.samples = VK_SAMPLE_COUNT_1_BIT; ici.tiling = VK_IMAGE_TILING_OPTIMAL;
                     ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -874,7 +886,7 @@ private:
 
                     VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
                     ivci.image = vt.img; ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-                    ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
+                    ivci.format = vk_fmt;
                     ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                     vkCreateImageView(device_, &ivci, nullptr, &vt.view);
                     if (vt.desc == VK_NULL_HANDLE) {
@@ -916,7 +928,7 @@ private:
                     }
                 }
                 if (video_staging_mapped_[slot] && video_staging_[slot] != VK_NULL_HANDLE) {
-                    std::memcpy(video_staging_mapped_[slot], video_scratch_rgba_.data(), static_cast<size_t>(sz));
+                    std::memcpy(video_staging_mapped_[slot], src_ptr, static_cast<size_t>(sz));
                     pending_video_upload_ = PendingVideoUpload{true, video_staging_[slot], vt.img, vw, vh};
                     video_tex_seq_ = new_seq;
                     last_video_slot_ = slot;
@@ -1320,6 +1332,7 @@ private:
         uint32_t h = 0;
     };
     std::array<DeskTexEntry, kMaxFrames> video_tex_{};
+    std::array<VkFormat, kMaxFrames> video_tex_fmt_{VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
     std::array<VkBuffer, kMaxFrames> video_staging_{};
     std::array<VkDeviceMemory, kMaxFrames> video_staging_mem_{};
     std::array<void*, kMaxFrames> video_staging_mapped_{};

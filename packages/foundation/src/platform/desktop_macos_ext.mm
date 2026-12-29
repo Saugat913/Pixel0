@@ -469,27 +469,18 @@ static void init_macos_native_bridges_once() {
                                 [g_mac_vid_output hasNewPixelBufferForItemTime:t]) {
                                 CVPixelBufferRef pb = [g_mac_vid_output copyPixelBufferForItemTime:t itemTimeForDisplay:nil];
                                 if (pb) {
-                                    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+                                    // True zero-copy GPU handoff: pass IOSurface-backed CVPixelBuffer directly to Metal
+                                    // CVMetalTextureCache (zero CPU lock, zero BGRA->RGBA loop, zero memcpy -> 4K60 ready!)
                                     uint32_t w = static_cast<uint32_t>(CVPixelBufferGetWidth(pb));
                                     uint32_t h = static_cast<uint32_t>(CVPixelBufferGetHeight(pb));
-                                    size_t stride = CVPixelBufferGetBytesPerRow(pb);
-                                    const uint8_t* src = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(pb));
-                                    if (src && w > 0 && h > 0) {
-                                        g_mac_vid_rgba.resize(static_cast<size_t>(w) * h * 4u);
-                                        for (uint32_t y = 0; y < h; ++y) {
-                                            const uint8_t* row = src + y * stride;
-                                            uint8_t* dst = g_mac_vid_rgba.data() + static_cast<size_t>(y) * w * 4u;
-                                            for (uint32_t x = 0; x < w; ++x) {
-                                                dst[x*4+0] = row[x*4+2];
-                                                dst[x*4+1] = row[x*4+1];
-                                                dst[x*4+2] = row[x*4+0];
-                                                dst[x*4+3] = 255;
-                                            }
-                                        }
-                                        VideoPlayer::instance().push_frame_rgba(g_mac_vid_rgba.data(), w, h);
+                                    if (w > 0 && h > 0) {
+                                        std::shared_ptr<void> ref(pb, [](void* p) {
+                                            if (p) CVPixelBufferRelease(static_cast<CVPixelBufferRef>(p));
+                                        });
+                                        VideoPlayer::instance().push_gpu_frame(std::move(ref), w, h);
+                                    } else {
+                                        CVPixelBufferRelease(pb);
                                     }
-                                    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-                                    CVPixelBufferRelease(pb);
                                 }
                             }
                             float pos = static_cast<float>(CMTimeGetSeconds(g_mac_vid_player.currentTime));

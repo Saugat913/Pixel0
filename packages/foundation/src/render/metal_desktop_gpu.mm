@@ -4,6 +4,7 @@
 #include <TargetConditionals.h>
 #if !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 
+#import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <simd/simd.h>
@@ -848,29 +849,31 @@ private:
         if (path == VideoPlayer::kTextureUri) {
             uint64_t new_seq = 0;
             uint32_t vw = 0, vh = 0;
-            if (VideoPlayer::instance().copy_frame_if_newer(video_tex_seq_, new_seq, vw, vh, video_scratch_rgba_)) {
-                // Triple-buffered MTLTexture ring: never overwrite a texture while a previous command buffer is sampling it
-                video_ring_idx_ = (video_ring_idx_ + 1) % 3;
-                auto& vt = video_tex_[video_ring_idx_];
-                if (!vt.tex || vt.width != vw || vt.height != vh) {
-                    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                                                  width:vw
-                                                                                                 height:vh
-                                                                                              mipmapped:NO];
-                    td.usage = MTLTextureUsageShaderRead;
-                    td.storageMode = [device_ hasUnifiedMemory] ? MTLStorageModeShared : MTLStorageModeManaged;
-                    vt.tex = [device_ newTextureWithDescriptor:td];
-                    vt.width = vw;
-                    vt.height = vh;
-                    vt.crop_u0 = 0.0f; vt.crop_v0 = 0.0f;
-                    vt.crop_u1 = 1.0f; vt.crop_v1 = 1.0f;
+            std::shared_ptr<void> gpu_pb;
+            if (VideoPlayer::instance().peek_gpu_frame_if_newer(video_tex_seq_, new_seq, vw, vh, gpu_pb) && gpu_pb) {
+                if (!cv_tex_cache_ && device_) {
+                    CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device_, nil, &cv_tex_cache_);
                 }
-                if (vt.tex) {
-                    [vt.tex replaceRegion:MTLRegionMake2D(0, 0, vw, vh)
-                              mipmapLevel:0
-                                withBytes:video_scratch_rgba_.data()
-                              bytesPerRow:vw * 4];
-                    video_tex_seq_ = new_seq;
+                if (cv_tex_cache_) {
+                    CVMetalTextureRef cv_tex = nullptr;
+                    CVReturn rc = CVMetalTextureCacheCreateTextureFromImage(
+                        kCFAllocatorDefault, cv_tex_cache_,
+                        static_cast<CVPixelBufferRef>(gpu_pb.get()), nil,
+                        MTLPixelFormatBGRA8Unorm, vw, vh, 0, &cv_tex);
+                    if (rc == kCVReturnSuccess && cv_tex) {
+                        video_ring_idx_ = (video_ring_idx_ + 1) % 3;
+                        if (video_cv_tex_[video_ring_idx_]) {
+                            CFRelease(video_cv_tex_[video_ring_idx_]);
+                        }
+                        video_cv_tex_[video_ring_idx_] = cv_tex;
+                        auto& vt = video_tex_[video_ring_idx_];
+                        vt.tex = CVMetalTextureGetTexture(cv_tex);
+                        vt.width = vw;
+                        vt.height = vh;
+                        vt.crop_u0 = 0.0f; vt.crop_v0 = 0.0f;
+                        vt.crop_u1 = 1.0f; vt.crop_v1 = 1.0f;
+                        video_tex_seq_ = new_seq;
+                    }
                 }
             }
             const auto& active = video_tex_[video_ring_idx_];
@@ -921,6 +924,8 @@ private:
     std::unordered_map<GpuGlyphKey, GpuGlyphInfo, GpuGlyphKeyHash> glyph_cache_;
     std::unordered_map<std::string, MetalTexEntry> image_cache_;
     MetalTexEntry video_tex_[3]{};
+    CVMetalTextureRef video_cv_tex_[3]{nullptr, nullptr, nullptr};
+    CVMetalTextureCacheRef cv_tex_cache_{nullptr};
     uint32_t video_ring_idx_ = 0;
     uint64_t video_tex_seq_ = 0;
     std::vector<uint8_t> video_scratch_rgba_;

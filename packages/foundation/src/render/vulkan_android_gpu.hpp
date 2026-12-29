@@ -25,6 +25,7 @@ public:
     void destroy_surface();
 
     [[nodiscard]] bool is_ready() const noexcept;
+    [[nodiscard]] bool supports_ahb_video() const noexcept;
     [[nodiscard]] uint32_t last_glass_passes() const noexcept;
     [[nodiscard]] uint32_t dynamic_texture_count() const noexcept;
 

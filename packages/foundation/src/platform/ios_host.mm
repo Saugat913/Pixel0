@@ -763,6 +763,8 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
     std::unordered_map<GpuGlyphKey, GpuGlyphInfo, GpuGlyphKeyHash> _glyphCache;
     std::unordered_map<std::string, MetalTexEntry> _imageCache;
     MetalTexEntry _videoTex[3]{};
+    CVMetalTextureRef _videoCvTex[3]{nullptr, nullptr, nullptr};
+    CVMetalTextureCacheRef _cvTexCache{nullptr};
     uint32_t _videoRingIdx;
     uint64_t _videoTexSeq;
     std::vector<uint8_t> _videoScratchRgba;
@@ -1160,27 +1162,18 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
                                 [g_ios_vid_output hasNewPixelBufferForItemTime:t]) {
                                 CVPixelBufferRef pb = [g_ios_vid_output copyPixelBufferForItemTime:t itemTimeForDisplay:nil];
                                 if (pb) {
-                                    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+                                    // True zero-copy GPU handoff: pass IOSurface-backed CVPixelBuffer directly to Metal
+                                    // CVMetalTextureCache (zero CPU lock, zero BGRA->RGBA loop, zero memcpy -> 4K60 ready!)
                                     uint32_t w = static_cast<uint32_t>(CVPixelBufferGetWidth(pb));
                                     uint32_t h = static_cast<uint32_t>(CVPixelBufferGetHeight(pb));
-                                    size_t stride = CVPixelBufferGetBytesPerRow(pb);
-                                    const uint8_t* src = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(pb));
-                                    if (src && w > 0 && h > 0) {
-                                        g_ios_vid_rgba.resize(static_cast<size_t>(w) * h * 4u);
-                                        for (uint32_t y = 0; y < h; ++y) {
-                                            const uint8_t* row = src + y * stride;
-                                            uint8_t* dst = g_ios_vid_rgba.data() + static_cast<size_t>(y) * w * 4u;
-                                            for (uint32_t x = 0; x < w; ++x) {
-                                                dst[x*4+0] = row[x*4+2];
-                                                dst[x*4+1] = row[x*4+1];
-                                                dst[x*4+2] = row[x*4+0];
-                                                dst[x*4+3] = 255;
-                                            }
-                                        }
-                                        VideoPlayer::instance().push_frame_rgba(g_ios_vid_rgba.data(), w, h);
+                                    if (w > 0 && h > 0) {
+                                        std::shared_ptr<void> ref(pb, [](void* p) {
+                                            if (p) CVPixelBufferRelease(static_cast<CVPixelBufferRef>(p));
+                                        });
+                                        VideoPlayer::instance().push_gpu_frame(std::move(ref), w, h);
+                                    } else {
+                                        CVPixelBufferRelease(pb);
                                     }
-                                    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-                                    CVPixelBufferRelease(pb);
                                 }
                             }
                             float pos = static_cast<float>(CMTimeGetSeconds(g_ios_vid_player.currentTime));
@@ -1785,29 +1778,31 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
     if (path == VideoPlayer::kTextureUri) {
         uint64_t newSeq = 0;
         uint32_t vw = 0, vh = 0;
-        if (VideoPlayer::instance().copy_frame_if_newer(_videoTexSeq, newSeq, vw, vh, _videoScratchRgba)) {
-            // Triple-buffered MTLTexture ring: prevents CPU replaceRegion from overwriting an in-flight GPU texture
-            _videoRingIdx = (_videoRingIdx + 1) % 3;
-            auto& vt = _videoTex[_videoRingIdx];
-            if (!vt.tex || vt.width != vw || vt.height != vh) {
-                MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                                              width:vw
-                                                                                             height:vh
-                                                                                          mipmapped:NO];
-                td.usage = MTLTextureUsageShaderRead;
-                td.storageMode = MTLStorageModeShared;
-                vt.tex = [_device newTextureWithDescriptor:td];
-                vt.width = vw;
-                vt.height = vh;
-                vt.crop_u0 = 0.0f; vt.crop_v0 = 0.0f;
-                vt.crop_u1 = 1.0f; vt.crop_v1 = 1.0f;
+        std::shared_ptr<void> gpuPb;
+        if (VideoPlayer::instance().peek_gpu_frame_if_newer(_videoTexSeq, newSeq, vw, vh, gpuPb) && gpuPb) {
+            if (!_cvTexCache && _device) {
+                CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, _device, nil, &_cvTexCache);
             }
-            if (vt.tex) {
-                [vt.tex replaceRegion:MTLRegionMake2D(0, 0, vw, vh)
-                          mipmapLevel:0
-                            withBytes:_videoScratchRgba.data()
-                          bytesPerRow:vw * 4];
-                _videoTexSeq = newSeq;
+            if (_cvTexCache) {
+                CVMetalTextureRef cvTex = nullptr;
+                CVReturn rc = CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault, _cvTexCache,
+                    static_cast<CVPixelBufferRef>(gpuPb.get()), nil,
+                    MTLPixelFormatBGRA8Unorm, vw, vh, 0, &cvTex);
+                if (rc == kCVReturnSuccess && cvTex) {
+                    _videoRingIdx = (_videoRingIdx + 1) % 3;
+                    if (_videoCvTex[_videoRingIdx]) {
+                        CFRelease(_videoCvTex[_videoRingIdx]);
+                    }
+                    _videoCvTex[_videoRingIdx] = cvTex;
+                    auto& vt = _videoTex[_videoRingIdx];
+                    vt.tex = CVMetalTextureGetTexture(cvTex);
+                    vt.width = vw;
+                    vt.height = vh;
+                    vt.crop_u0 = 0.0f; vt.crop_v0 = 0.0f;
+                    vt.crop_u1 = 1.0f; vt.crop_v1 = 1.0f;
+                    _videoTexSeq = newSeq;
+                }
             }
         }
         const auto& active = _videoTex[_videoRingIdx];

@@ -15,8 +15,10 @@
 #include "ui_quad_vert_spv.hpp"
 #endif
 
+#include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <vulkan/vulkan.h>
+#include <vulkan/vulkan_android.h>
 
 #include <algorithm>
 #include <array>
@@ -89,6 +91,8 @@ struct RenderStep {
     uint32_t first_vertex = 0;
     uint32_t vertex_count = 0;
     LiquidGlassPC glass_pc{};
+    VkPipeline custom_pipe = VK_NULL_HANDLE;
+    VkPipelineLayout custom_pipe_layout = VK_NULL_HANDLE;
 };
 
 struct GpuImageTex {
@@ -96,6 +100,8 @@ struct GpuImageTex {
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
     VkDescriptorSet desc = VK_NULL_HANDLE;
+    VkPipeline custom_pipe = VK_NULL_HANDLE;
+    VkPipelineLayout custom_pipe_layout = VK_NULL_HANDLE;
     uint32_t width = 0;
     uint32_t height = 0;
     float crop_u0 = 0.0f;
@@ -185,6 +191,25 @@ struct VulkanAndroidGpu::Impl {
     size_t last_video_slot = 0;
     uint64_t video_tex_seq = 0;
     std::vector<uint8_t> video_scratch_rgba;
+    // Zero-copy Android AHardwareBuffer -> Vulkan YCbCr video import (1080p60 / 4K60, zero CPU copies!)
+    struct YcbcrPipeline {
+        VkSamplerYcbcrConversion conv = VK_NULL_HANDLE;
+        VkSampler sampler = VK_NULL_HANDLE;
+        VkDescriptorSetLayout desc_layout = VK_NULL_HANDLE;
+        VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+    };
+    bool ahb_video_supported = false;
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID pfn_get_ahb_props = nullptr;
+    PFN_vkCreateSamplerYcbcrConversion pfn_create_ycbcr = nullptr;
+    PFN_vkDestroySamplerYcbcrConversion pfn_destroy_ycbcr = nullptr;
+    std::unordered_map<uint64_t, YcbcrPipeline> ycbcr_pipes;
+    std::array<GpuImageTex, kMaxFrames> ahb_tex{};
+    std::array<std::shared_ptr<void>, kMaxFrames> ahb_handles{};
+    size_t last_ahb_slot = 0;
+    uint64_t ahb_video_seq = 0;
+    VkImage pending_ahb_barrier_img = VK_NULL_HANDLE;
+
     PendingVideoUpload pending_video_upload{};
     std::vector<PendingUpload> pending_uploads;
     uint32_t uploads_this_frame = 0;
@@ -269,6 +294,7 @@ struct VulkanAndroidGpu::Impl {
         std::vector<VkImage> retired_images;
         std::vector<VkImageView> retired_views;
         std::vector<VkDescriptorSet> retired_descs;
+        std::vector<std::shared_ptr<void>> retired_gpu_handles;
     };
     std::array<FrameSync, kMaxFrames> frames{};
     size_t frame_idx = 0;
@@ -294,6 +320,8 @@ struct VulkanAndroidGpu::Impl {
             if (mem) vkFreeMemory(device, mem, nullptr);
         }
         f.retired_memories.clear();
+        // Release AHardwareBuffer handles strictly AFTER their VkDeviceMemory is freed
+        f.retired_gpu_handles.clear();
     }
 
     void ensure_quad_ibo(size_t quad_count, FrameSync* retire_slot = nullptr) {
@@ -557,19 +585,66 @@ struct VulkanAndroidGpu::Impl {
         dqci.queueCount = 1;
         dqci.pQueuePriorities = &q_prio;
 
-        const char* dev_exts[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+        uint32_t ext_count = 0;
+        vkEnumerateDeviceExtensionProperties(phys_dev, nullptr, &ext_count, nullptr);
+        std::vector<VkExtensionProperties> avail_exts(ext_count);
+        if (ext_count > 0) vkEnumerateDeviceExtensionProperties(phys_dev, nullptr, &ext_count, avail_exts.data());
+        auto has_dev_ext = [&](const char* name) {
+            for (const auto& e : avail_exts) {
+                if (std::strcmp(e.extensionName, name) == 0) return true;
+            }
+            return false;
+        };
+
+        std::vector<const char*> dev_exts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+        const bool has_ahb_ext = has_dev_ext(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+        if (has_ahb_ext) {
+            dev_exts.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+            if (has_dev_ext(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)) {
+                dev_exts.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+            }
+        }
+
+        VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr_feats{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES};
+        VkPhysicalDeviceFeatures2 feats2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        feats2.pNext = &ycbcr_feats;
+        auto pfn_get_feats2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+            vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2"));
+        if (pfn_get_feats2) {
+            pfn_get_feats2(phys_dev, &feats2);
+        }
+        const bool enable_ycbcr = has_ahb_ext && (ycbcr_feats.samplerYcbcrConversion == VK_TRUE);
+
+        VkPhysicalDeviceSamplerYcbcrConversionFeatures enabled_ycbcr{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES};
+        enabled_ycbcr.samplerYcbcrConversion = enable_ycbcr ? VK_TRUE : VK_FALSE;
+
         VkPhysicalDeviceFeatures feats{};
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+        dci.pNext = enable_ycbcr ? &enabled_ycbcr : nullptr;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &dqci;
-        dci.enabledExtensionCount = 1;
-        dci.ppEnabledExtensionNames = dev_exts;
+        dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
+        dci.ppEnabledExtensionNames = dev_exts.data();
         dci.pEnabledFeatures = &feats;
         if (vkCreateDevice(phys_dev, &dci, nullptr, &device) != VK_SUCCESS) {
             VK_LOGE("vkCreateDevice failed");
             return false;
         }
         vkGetDeviceQueue(device, queue_family, 0, &queue);
+
+        if (has_ahb_ext) {
+            pfn_get_ahb_props = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
+                vkGetDeviceProcAddr(device, "vkGetAndroidHardwareBufferPropertiesANDROID"));
+            pfn_create_ycbcr = reinterpret_cast<PFN_vkCreateSamplerYcbcrConversion>(
+                vkGetDeviceProcAddr(device, "vkCreateSamplerYcbcrConversion"));
+            pfn_destroy_ycbcr = reinterpret_cast<PFN_vkDestroySamplerYcbcrConversion>(
+                vkGetDeviceProcAddr(device, "vkDestroySamplerYcbcrConversion"));
+            ahb_video_supported = (pfn_get_ahb_props != nullptr && pfn_create_ycbcr != nullptr);
+            VK_LOGI("Vulkan AHardwareBuffer zero-copy video: %s (ycbcr=%d)",
+                    ahb_video_supported ? "ENABLED" : "disabled", enable_ycbcr ? 1 : 0);
+        }
 
         VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -972,9 +1047,280 @@ struct VulkanAndroidGpu::Impl {
 #endif
     }
 
+    const YcbcrPipeline* get_or_create_ycbcr_pipeline(const VkAndroidHardwareBufferFormatPropertiesANDROID& fp) {
+        if (fp.externalFormat == 0 || clear_pass == VK_NULL_HANDLE) return nullptr;
+        if (auto it = ycbcr_pipes.find(fp.externalFormat); it != ycbcr_pipes.end()) {
+            return &it->second;
+        }
+#if !defined(PIXELZERO_HAS_AOT_SPIRV) || !PIXELZERO_HAS_AOT_SPIRV
+        return nullptr;
+#else
+        YcbcrPipeline yp{};
+        VkExternalFormatANDROID ext_fmt{VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID};
+        ext_fmt.externalFormat = fp.externalFormat;
+
+        VkSamplerYcbcrConversionCreateInfo yci{VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO};
+        yci.pNext = &ext_fmt;
+        yci.format = VK_FORMAT_UNDEFINED;
+        yci.ycbcrModel = fp.suggestedYcbcrModel;
+        yci.ycbcrRange = fp.suggestedYcbcrRange;
+        yci.components = fp.samplerYcbcrConversionComponents;
+        yci.xChromaOffset = fp.suggestedXChromaOffset;
+        yci.yChromaOffset = fp.suggestedYChromaOffset;
+        yci.chromaFilter = VK_FILTER_LINEAR;
+        yci.forceExplicitReconstruction = VK_FALSE;
+        if (!pfn_create_ycbcr || pfn_create_ycbcr(device, &yci, nullptr, &yp.conv) != VK_SUCCESS) {
+            return nullptr;
+        }
+
+        VkSamplerYcbcrConversionInfo yinfo{VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO};
+        yinfo.conversion = yp.conv;
+
+        VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.pNext = &yinfo;
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.unnormalizedCoordinates = VK_FALSE;
+        if (vkCreateSampler(device, &sci, nullptr, &yp.sampler) != VK_SUCCESS) {
+            if (pfn_destroy_ycbcr) pfn_destroy_ycbcr(device, yp.conv, nullptr);
+            return nullptr;
+        }
+
+        VkDescriptorSetLayoutBinding bind{};
+        bind.binding = 0;
+        bind.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bind.descriptorCount = 1;
+        bind.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        bind.pImmutableSamplers = &yp.sampler;
+        VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dslci.bindingCount = 1;
+        dslci.pBindings = &bind;
+        if (vkCreateDescriptorSetLayout(device, &dslci, nullptr, &yp.desc_layout) != VK_SUCCESS) {
+            vkDestroySampler(device, yp.sampler, nullptr);
+            if (pfn_destroy_ycbcr) pfn_destroy_ycbcr(device, yp.conv, nullptr);
+            return nullptr;
+        }
+
+        VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(UiPushConstants)};
+        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        plci.setLayoutCount = 1;
+        plci.pSetLayouts = &yp.desc_layout;
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &pcr;
+        if (vkCreatePipelineLayout(device, &plci, nullptr, &yp.pipe_layout) != VK_SUCCESS) {
+            vkDestroyDescriptorSetLayout(device, yp.desc_layout, nullptr);
+            vkDestroySampler(device, yp.sampler, nullptr);
+            if (pfn_destroy_ycbcr) pfn_destroy_ycbcr(device, yp.conv, nullptr);
+            return nullptr;
+        }
+
+        auto mk_mod = [&](const uint32_t* words, size_t n) {
+            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            smci.codeSize = n * sizeof(uint32_t);
+            smci.pCode = words;
+            VkShaderModule m = VK_NULL_HANDLE;
+            vkCreateShaderModule(device, &smci, nullptr, &m);
+            return m;
+        };
+        VkShaderModule vs = mk_mod(shaders::kUiQuadVertSpv, sizeof(shaders::kUiQuadVertSpv) / sizeof(uint32_t));
+        VkShaderModule fs = mk_mod(shaders::kUiQuadFragSpv, sizeof(shaders::kUiQuadFragSpv) / sizeof(uint32_t));
+
+        VkVertexInputBindingDescription vib{0, sizeof(UiVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription attrs[7] = {
+            {0, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(UiVertex, pos)},
+            {1, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(UiVertex, local_pos)},
+            {2, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(UiVertex, half_size)},
+            {3, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(UiVertex, uv)},
+            {4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(UiVertex, color)},
+            {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(UiVertex, border_color)},
+            {6, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(UiVertex, params)},
+        };
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        vi.vertexBindingDescriptionCount = 1; vi.pVertexBindingDescriptions = &vib;
+        vi.vertexAttributeDescriptionCount = 7; vi.pVertexAttributeDescriptions = attrs;
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vp.viewportCount = 1; vp.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState cba{};
+        cba.blendEnable = VK_TRUE;
+        cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        cba.colorBlendOp = VK_BLEND_OP_ADD;
+        cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        cba.alphaBlendOp = VK_BLEND_OP_ADD;
+        cba.colorWriteMask = 0xF;
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cb.attachmentCount = 1; cb.pAttachments = &cba;
+        VkDynamicState dyns[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        ds.dynamicStateCount = 2; ds.pDynamicStates = dyns;
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr};
+        stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", nullptr};
+        VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gpci.stageCount = 2; gpci.pStages = stages;
+        gpci.pVertexInputState = &vi; gpci.pInputAssemblyState = &ia;
+        gpci.pViewportState = &vp; gpci.pRasterizationState = &rs;
+        gpci.pMultisampleState = &ms; gpci.pColorBlendState = &cb;
+        gpci.pDynamicState = &ds; gpci.layout = yp.pipe_layout;
+        gpci.renderPass = clear_pass;
+        vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &yp.pipeline);
+        vkDestroyShaderModule(device, vs, nullptr);
+        vkDestroyShaderModule(device, fs, nullptr);
+        if (yp.pipeline == VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(device, yp.pipe_layout, nullptr);
+            vkDestroyDescriptorSetLayout(device, yp.desc_layout, nullptr);
+            vkDestroySampler(device, yp.sampler, nullptr);
+            if (pfn_destroy_ycbcr) pfn_destroy_ycbcr(device, yp.conv, nullptr);
+            return nullptr;
+        }
+        auto [ins, _] = ycbcr_pipes.emplace(fp.externalFormat, yp);
+        return &ins->second;
+#endif
+    }
+
     const GpuImageTex* get_or_upload_image(const std::string& path) {
         if (path.empty()) return nullptr;
         if (path == VideoPlayer::kTextureUri) {
+            // 1) True Zero-Copy AHardwareBuffer -> Vulkan VkImage import (zero CPU copies, native 1080p60/4K60!)
+            if (ahb_video_supported && pfn_get_ahb_props) {
+                uint64_t new_seq = 0;
+                uint32_t vw = 0, vh = 0;
+                std::shared_ptr<void> new_ahb;
+                if (VideoPlayer::instance().peek_gpu_frame_if_newer(ahb_video_seq, new_seq, vw, vh, new_ahb) && new_ahb) {
+                    auto* ahb = static_cast<AHardwareBuffer*>(new_ahb.get());
+                    VkAndroidHardwareBufferFormatPropertiesANDROID fp{
+                        VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID};
+                    VkAndroidHardwareBufferPropertiesANDROID props{
+                        VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
+                    props.pNext = &fp;
+                    if (pfn_get_ahb_props(device, ahb, &props) == VK_SUCCESS) {
+                        const bool is_ext = (fp.format == VK_FORMAT_UNDEFINED && fp.externalFormat != 0);
+                        const YcbcrPipeline* yp = is_ext ? get_or_create_ycbcr_pipeline(fp) : nullptr;
+                        if (!is_ext || yp != nullptr) {
+                            VkExternalMemoryImageCreateInfo emici{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+                            emici.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+                            VkExternalFormatANDROID ext_fmt{VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID};
+                            ext_fmt.externalFormat = fp.externalFormat;
+                            if (is_ext) emici.pNext = &ext_fmt;
+
+                            AHardwareBuffer_Desc desc{};
+                            AHardwareBuffer_describe(ahb, &desc);
+                            uint32_t iw = desc.width > 0 ? desc.width : vw;
+                            uint32_t ih = desc.height > 0 ? desc.height : vh;
+
+                            VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+                            ici.pNext = &emici;
+                            ici.imageType = VK_IMAGE_TYPE_2D;
+                            ici.format = is_ext ? VK_FORMAT_UNDEFINED : fp.format;
+                            ici.extent = {iw, ih, 1};
+                            ici.mipLevels = 1;
+                            ici.arrayLayers = 1;
+                            ici.samples = VK_SAMPLE_COUNT_1_BIT;
+                            ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+                            ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+                            ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                            ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+                            VkImage img = VK_NULL_HANDLE;
+                            if (vkCreateImage(device, &ici, nullptr, &img) == VK_SUCCESS) {
+                                VkImportAndroidHardwareBufferInfoANDROID imp{
+                                    VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID};
+                                imp.buffer = ahb;
+                                VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+                                ded.pNext = &imp;
+                                ded.image = img;
+                                VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                                mai.pNext = &ded;
+                                mai.allocationSize = props.allocationSize;
+                                mai.memoryTypeIndex = find_mem_type(props.memoryTypeBits, 0);
+
+                                VkDeviceMemory mem = VK_NULL_HANDLE;
+                                if (vkAllocateMemory(device, &mai, nullptr, &mem) == VK_SUCCESS &&
+                                    vkBindImageMemory(device, img, mem, 0) == VK_SUCCESS) {
+                                    VkSamplerYcbcrConversionInfo yinfo{VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO};
+                                    yinfo.conversion = is_ext ? yp->conv : VK_NULL_HANDLE;
+                                    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                                    ivci.pNext = is_ext ? &yinfo : nullptr;
+                                    ivci.image = img;
+                                    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                                    ivci.format = is_ext ? VK_FORMAT_UNDEFINED : fp.format;
+                                    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+                                    VkImageView iv = VK_NULL_HANDLE;
+                                    if (vkCreateImageView(device, &ivci, nullptr, &iv) == VK_SUCCESS) {
+                                        VkDescriptorSet ds = VK_NULL_HANDLE;
+                                        VkDescriptorSetLayout dsl = is_ext ? yp->desc_layout : desc_layout;
+                                        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                                        dsai.descriptorPool = desc_pool;
+                                        dsai.descriptorSetCount = 1;
+                                        dsai.pSetLayouts = &dsl;
+                                        if (vkAllocateDescriptorSets(device, &dsai, &ds) == VK_SUCCESS) {
+                                            VkDescriptorImageInfo dii{};
+                                            dii.sampler = is_ext ? VK_NULL_HANDLE : sampler;
+                                            dii.imageView = iv;
+                                            dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                                            VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                                            wds.dstSet = ds; wds.dstBinding = 0; wds.descriptorCount = 1;
+                                            wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                                            wds.pImageInfo = &dii;
+                                            vkUpdateDescriptorSets(device, 1, &wds, 0, nullptr);
+
+                                            const size_t slot = frame_idx;
+                                            if (ahb_tex[slot].img != VK_NULL_HANDLE) {
+                                                retire_texture(ahb_tex[slot]);
+                                            }
+                                            if (ahb_handles[slot]) {
+                                                frames[slot].retired_gpu_handles.push_back(std::move(ahb_handles[slot]));
+                                            }
+                                            ahb_tex[slot] = GpuImageTex{
+                                                img, mem, iv, ds,
+                                                is_ext ? yp->pipeline : VK_NULL_HANDLE,
+                                                is_ext ? yp->pipe_layout : VK_NULL_HANDLE,
+                                                vw, vh, 0.0f, 0.0f,
+                                                std::min(1.0f, static_cast<float>(vw) / static_cast<float>(std::max(1u, iw))),
+                                                std::min(1.0f, static_cast<float>(vh) / static_cast<float>(std::max(1u, ih))),
+                                                frame_counter
+                                            };
+                                            ahb_handles[slot] = std::move(new_ahb);
+                                            pending_ahb_barrier_img = img;
+                                            ahb_video_seq = new_seq;
+                                            last_ahb_slot = slot;
+                                        } else {
+                                            vkDestroyImageView(device, iv, nullptr);
+                                            vkDestroyImage(device, img, nullptr);
+                                            vkFreeMemory(device, mem, nullptr);
+                                        }
+                                    } else {
+                                        vkDestroyImage(device, img, nullptr);
+                                        vkFreeMemory(device, mem, nullptr);
+                                    }
+                                } else {
+                                    if (mem) vkFreeMemory(device, mem, nullptr);
+                                    vkDestroyImage(device, img, nullptr);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (ahb_tex[last_ahb_slot].desc != VK_NULL_HANDLE) {
+                    ahb_tex[last_ahb_slot].last_used_frame = frame_counter;
+                    return &ahb_tex[last_ahb_slot];
+                }
+            }
+
+            // 2) Fallback RGBA8 path (API < 29 or non-AHB Vulkan driver)
             uint64_t new_seq = 0;
             uint32_t vw = 0, vh = 0;
             if (VideoPlayer::instance().copy_frame_if_newer(video_tex_seq, new_seq, vw, vh, video_scratch_rgba)) {
@@ -1345,6 +1691,10 @@ bool VulkanAndroidGpu::is_ready() const noexcept {
     return impl_->device_ready && impl_->swapchain_ready;
 }
 
+bool VulkanAndroidGpu::supports_ahb_video() const noexcept {
+    return impl_ && impl_->ahb_video_supported;
+}
+
 uint32_t VulkanAndroidGpu::last_glass_passes() const noexcept {
     return impl_ ? impl_->last_glass_passes : 0;
 }
@@ -1394,7 +1744,10 @@ bool VulkanAndroidGpu::render_snapshot(const FrameSnapshot& snapshot) {
     std::vector<Rot2D> rot_stack;
     rot_stack.reserve(4);
 
-    auto push_quad_step = [&](bool uses_atlas, uint32_t first_v, uint32_t v_cnt, VkDescriptorSet custom_tex = VK_NULL_HANDLE) {
+    auto push_quad_step = [&](bool uses_atlas, uint32_t first_v, uint32_t v_cnt,
+                              VkDescriptorSet custom_tex = VK_NULL_HANDLE,
+                              VkPipeline custom_pipe = VK_NULL_HANDLE,
+                              VkPipelineLayout custom_pipe_layout = VK_NULL_HANDLE) {
         if (v_cnt == 0) return;
         const VkRect2D& sc = clip_stack.back();
         if (sc.extent.width == 0 || sc.extent.height == 0) return;
@@ -1411,11 +1764,12 @@ bool VulkanAndroidGpu::render_snapshot(const FrameSnapshot& snapshot) {
         if (!steps.empty() && !steps.back().is_glass &&
             steps.back().uses_atlas == uses_atlas &&
             steps.back().custom_tex == custom_tex &&
+            steps.back().custom_pipe == custom_pipe &&
             rects_equal(steps.back().scissor, sc) &&
             steps.back().first_vertex + steps.back().vertex_count == first_v) {
             steps.back().vertex_count += v_cnt;
         } else {
-            steps.push_back(RenderStep{false, uses_atlas, custom_tex, sc, first_v, v_cnt, {}});
+            steps.push_back(RenderStep{false, uses_atlas, custom_tex, sc, first_v, v_cnt, {}, custom_pipe, custom_pipe_layout});
         }
     };
 
@@ -1573,7 +1927,8 @@ bool VulkanAndroidGpu::render_snapshot(const FrameSnapshot& snapshot) {
                 float bc[4] = {1.0f, 1.0f, 1.0f, 0.14f * cur_op};
                 Impl::emit_axis_quad(verts, pr.x, pr.y, pr.w, pr.h, u0, v0, u1, v1,
                                      wc, wc, wc, wc, bc, cmd.radii.tl * s, 0.6f * s, 0.0f, 1.0f);
-                push_quad_step(false, first_v, static_cast<uint32_t>(verts.size()) - first_v, tex->desc);
+                push_quad_step(false, first_v, static_cast<uint32_t>(verts.size()) - first_v,
+                               tex->desc, tex->custom_pipe, tex->custom_pipe_layout);
             }
         } else if (cmd.type == DrawCommandType::GlyphRun) {
             uint16_t px_size = static_cast<uint16_t>(std::max(8, static_cast<int>(std::round(cmd.font_size * s))));
@@ -1733,6 +2088,22 @@ bool VulkanAndroidGpu::render_snapshot(const FrameSnapshot& snapshot) {
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(f.cmd, &cbbi);
 
+    // Zero-copy AHardwareBuffer layout transition (UNDEFINED -> SHADER_READ_ONLY_OPTIMAL, zero bytes copied!)
+    if (d.pending_ahb_barrier_img != VK_NULL_HANDLE) {
+        VkImageMemoryBarrier ab{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        ab.srcAccessMask = 0;
+        ab.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        ab.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ab.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ab.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ab.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ab.image = d.pending_ahb_barrier_img;
+        ab.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(f.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &ab);
+        d.pending_ahb_barrier_img = VK_NULL_HANDLE;
+    }
+
     // Record persistent-staged video upload inline (zero per-frame allocation, zero GPU read/write hazard)
     if (d.pending_video_upload.valid) {
         d.record_upload_image(f.cmd, d.pending_video_upload.staging_buf, d.pending_video_upload.dst_img,
@@ -1793,6 +2164,23 @@ bool VulkanAndroidGpu::render_snapshot(const FrameSnapshot& snapshot) {
     for (size_t si = 0; si < steps.size(); ) {
         const auto& step = steps[si];
         if (!step.is_glass) {
+            if (step.custom_pipe != VK_NULL_HANDLE && step.custom_pipe_layout != VK_NULL_HANDLE) {
+                // Zero-copy external YCbCr AHardwareBuffer video pipeline
+                vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, step.custom_pipe);
+                vkCmdPushConstants(f.cmd, step.custom_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(UiPushConstants), &ui_pc);
+                vkCmdBindVertexBuffers(f.cmd, 0, 1, &f.vbo, &vbo_off);
+                vkCmdBindIndexBuffer(f.cmd, d.quad_ibo, 0, VK_INDEX_TYPE_UINT32);
+                vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, step.custom_pipe_layout, 0, 1, &step.custom_tex, 0, nullptr);
+                vkCmdSetScissor(f.cmd, 0, 1, &step.scissor);
+                uint32_t first_idx = (step.first_vertex / 4) * 6;
+                uint32_t idx_count = (step.vertex_count / 4) * 6;
+                vkCmdDrawIndexed(f.cmd, idx_count, 1, first_idx, 0, 0);
+                ui_bound = false;
+                bound_ds = VK_NULL_HANDLE;
+                bound_scissor = {{INT32_MIN, INT32_MIN}, {0, 0}};
+                ++si;
+                continue;
+            }
             if (!ui_bound) {
                 vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.ui_pipeline);
                 vkCmdPushConstants(f.cmd, d.ui_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(UiPushConstants), &ui_pc);
