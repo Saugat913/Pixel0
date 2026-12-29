@@ -7,12 +7,48 @@
 
 #include <atomic>
 #include <cassert>
+#include <future>
 #include <iostream>
 #include <span>
 
 using namespace pixelzero;
 
+static void test_connection_lifetime() {
+    Runtime rt(1);
+    // Hold the only worker so close/reopen happens before any queued operation.
+    std::promise<void> gate;
+    rt.workers().enqueue([ready = gate.get_future().share()] { ready.wait(); });
+    storage::Database db;
+    auto opened = db.open(":memory:");
+    assert(opened.ok());
+    auto migration = db.migrate_async(rt, {{7, "CREATE TABLE retired (id INTEGER);"}});
+    auto write = db.exec_async(rt, "PRAGMA user_version = 8");
+    auto read = db.query_async(rt, "PRAGMA user_version");
+    db.close();
+    auto closed = db.exec_async(rt, "PRAGMA user_version = 9");
+    opened = db.open(":memory:");
+    assert(opened.ok());
+
+    Promise<bool> orphaned;
+    {
+        storage::Database temporary;
+        opened = temporary.open(":memory:");
+        assert(opened.ok());
+        orphaned = temporary.exec_async(rt, "PRAGMA user_version = 10");
+    }
+    gate.set_value();
+    for (auto& op : {migration, write, closed, orphaned}) {
+        auto result = op.wait();
+        assert(!result && result.error().domain == ErrorDomain::Storage);
+    }
+    auto stale_read = read.wait();
+    assert(!stale_read && stale_read.error().domain == ErrorDomain::Storage);
+    auto version = db.query_async(rt, "PRAGMA user_version").wait();
+    assert(version && version->at(0).values.at(0) == "0");
+}
+
 int main() {
+    test_connection_lifetime();
     Runtime rt(2);
 
     // 1) Assets: decode CHIM raw RGBA image on worker thread + bilinear resize

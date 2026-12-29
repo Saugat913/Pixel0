@@ -80,6 +80,8 @@ struct PromiseState {
         }
         cv.notify_all();
 
+        // wait() users need no copy of the result or empty work on the UI queue.
+        if (result->has_value() ? thens.empty() : errs.empty()) return;
         auto dispatch = [r = result.value(), thens = std::move(thens), errs = std::move(errs)]() mutable {
             if (r.has_value()) {
                 for (auto& cb : thens) cb(r.value());
