@@ -2260,6 +2260,13 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
     cfg.delegateClass = [PixelZeroSceneDelegate class];
     return cfg;
 }
+- (void)applicationWillTerminate:(UIApplication*)application {
+    (void)application;
+    pixelzero::VideoPlayer::instance().dispose();
+    pixelzero::AudioPlayer::instance().stop_and_clear_session();
+    [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
+    [[AVAudioSession sharedInstance] setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+}
 @end
 
 int main(int argc, char* argv[]) {

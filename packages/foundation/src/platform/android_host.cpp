@@ -2344,6 +2344,30 @@ struct AndroidHost {
 
     ~AndroidHost() {
         VideoPlayer::instance().dispose();
+        AudioPlayer::instance().stop_and_clear_session();
+        media_bridge.reset();
+        // Gracefully stop & clear Android OS MediaSession + persistent playback notification on close
+        if (activity && activity->vm && activity->clazz) {
+            ScopedJniEnv jni(activity->vm);
+            if (JNIEnv* env = jni.env) {
+                jclass ctx_cls = env->GetObjectClass(activity->clazz);
+                jmethodID get_cl = env->GetMethodID(ctx_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+                jobject cl = env->CallObjectMethod(activity->clazz, get_cl);
+                jclass cl_cls = env->GetObjectClass(cl);
+                jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+                if (jclass svc_cls = load_android_bridge_class(env, cl, load_cls, "com.pixelzero.pixel0music.Pixel0PlaybackService")) {
+                    jmethodID stop_mid = env->GetStaticMethodID(svc_cls, "stopPlayback", "(Landroid/content/Context;)V");
+                    if (stop_mid && !env->ExceptionCheck()) {
+                        env->CallStaticVoidMethod(svc_cls, stop_mid, activity->clazz);
+                    }
+                    if (env->ExceptionCheck()) env->ExceptionClear();
+                    env->DeleteLocalRef(svc_cls);
+                }
+                env->DeleteLocalRef(cl_cls);
+                env->DeleteLocalRef(cl);
+                env->DeleteLocalRef(ctx_cls);
+            }
+        }
         running.store(false, std::memory_order_release);
         if (ticker_thread.joinable()) ticker_thread.join();
         if (wake_pipe[0] >= 0) close(wake_pipe[0]);

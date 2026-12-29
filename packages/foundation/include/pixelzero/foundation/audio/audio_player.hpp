@@ -60,6 +60,20 @@ public:
         on_play_pause_ = std::move(on_play_pause);
         on_seek_ = std::move(on_seek);
         on_media_session_ = std::move(on_media_session_update);
+        // New platform host / MediaPlayer instance has no stream loaded yet
+        native_loaded_ = false;
+        state_.is_playing = false;
+        state_.is_buffering = false;
+    }
+
+    [[nodiscard]] bool is_native_loaded() const noexcept { return native_loaded_; }
+
+    void stop_and_clear_session() {
+        native_loaded_ = false;
+        state_.is_playing = false;
+        state_.is_buffering = false;
+        if (on_play_pause_) on_play_pause_(false);
+        state_stream_.add(state_);
     }
 
     void prepare_buffering(const MediaMetadata& meta) {
@@ -78,6 +92,7 @@ public:
         meta_ = meta;
         state_.position_sec = 0.0f;
         state_.duration_sec = meta.duration_sec;
+        native_loaded_ = !stream_url.empty();
         if (on_load_) {
             // Native audio bridge drives real start once cached/prepared — keep timer halted while buffering!
             state_.is_playing = false;
@@ -219,6 +234,7 @@ private:
 
     MediaMetadata meta_{};
     PlaybackState state_{};
+    bool native_loaded_ = false;
     StreamController<PlaybackState> state_stream_{};
     PlatformLoadFn on_load_{};
     PlatformBoolFn on_play_pause_{};
