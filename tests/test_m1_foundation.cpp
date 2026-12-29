@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cassert>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -136,6 +137,44 @@ void test_runtime_cross_thread_promise_and_render() {
     assert(rt.render_instance().thread_id() != rt.ui_thread_id());
 }
 
+void test_async_shutdown_and_late_callbacks() {
+    Promise<int> retained;
+    bool called = false;
+    {
+        Runtime rt(1);
+        retained = rt.run_async<int>([] { return 42; });
+        const auto result = retained.wait();
+        assert(result && *result == 42);
+        rt.workers().shutdown();
+        assert(rt.pump_ui_events() == 0);
+
+        auto stopped = rt.run_async<int>([] { return 99; });
+        assert(stopped.is_ready());
+        auto error = stopped.wait();
+        assert(!error && error.error().domain == ErrorDomain::Cancelled);
+        stopped.on_error([&](const Status&) { called = true; });
+        assert(!called);
+        rt.pump_ui_events();
+        assert(called);
+    }
+
+    called = false;
+    retained.then([&](int) { called = true; });
+    assert(!called && retained.wait().value() == 42);
+}
+
+#if defined(__cpp_exceptions)
+void test_async_exception_recovery() {
+    Runtime rt(1);
+    auto failed = rt.run_async<int>([]() -> int { throw std::runtime_error("test"); }).wait();
+    assert(!failed && failed.error().domain == ErrorDomain::Internal);
+    auto unknown = rt.run_async<int>([]() -> int { throw 1; }).wait();
+    assert(!unknown && unknown.error().domain == ErrorDomain::Internal);
+    auto next = rt.run_async<int>([] { return 7; }).wait();
+    assert(next && *next == 7);
+}
+#endif
+
 void test_router_deep_link_and_lazy_back_stack() {
     g_home_constructed = 0;
     g_orders_constructed = 0;
@@ -174,6 +213,10 @@ int main() {
     test_generational_handles();
     test_frame_arena();
     test_runtime_cross_thread_promise_and_render();
+    test_async_shutdown_and_late_callbacks();
+#if defined(__cpp_exceptions)
+    test_async_exception_recovery();
+#endif
     test_router_deep_link_and_lazy_back_stack();
     std::cout << "[PASS] M1 Foundation Core tests passed!\n";
     return 0;
