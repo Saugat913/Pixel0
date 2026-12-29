@@ -19,6 +19,7 @@
 #include "lucide_icons.hpp"
 #include "pixelzero/foundation/app.hpp"
 #include "pixelzero/foundation/assets/cache_manager.hpp"
+#include "pixelzero/foundation/video/video_player.hpp"
 #include "pixelzero/foundation/audio/audio_player.hpp"
 #include "pixelzero/foundation/debug/profiler.hpp"
 #include "pixelzero/foundation/platform/native_modules.hpp"
@@ -761,6 +762,9 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
     bool _atlasDirty;
     std::unordered_map<GpuGlyphKey, GpuGlyphInfo, GpuGlyphKeyHash> _glyphCache;
     std::unordered_map<std::string, MetalTexEntry> _imageCache;
+    MetalTexEntry _videoTex{};
+    uint64_t _videoTexSeq;
+    std::vector<uint8_t> _videoScratchRgba;
     std::unordered_map<std::string, MetalTexEntry> _complexTextCache;
     uint32_t _uploadsThisFrame;
 
@@ -1096,6 +1100,135 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
         AudioPlayer::instance().dispatch_remote_seek(static_cast<float>(pe.positionTime));
         return MPRemoteCommandHandlerStatusSuccess;
     }];
+
+    // Native iOS AVPlayer + AVPlayerItemVideoOutput (HTTP MP4, native HLS .m3u8, File, Asset)
+    static AVPlayer* g_ios_vid_player = nil;
+    static AVPlayerItemVideoOutput* g_ios_vid_output = nil;
+    static dispatch_source_t g_ios_vid_timer = nil;
+    static std::atomic<bool> g_ios_vid_looping{false};
+    static std::atomic<float> g_ios_vid_rate{1.0f};
+    static std::vector<uint8_t> g_ios_vid_rgba;
+
+    __weak PixelZeroMetalViewController* weakVidSelf = self;
+    VideoPlayer::instance().set_on_frame_ready([weakVidSelf]() {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PixelZeroMetalViewController* s = weakVidSelf;
+            if (s) s->_dirty = true;
+        });
+    });
+    VideoPlayer::instance().set_platform_bridge({
+        .load = [](const std::string& uri, VideoSourceKind kind, bool autoplay) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @autoreleasepool {
+                    if (g_ios_vid_timer) { dispatch_source_cancel(g_ios_vid_timer); g_ios_vid_timer = nil; }
+                    if (g_ios_vid_player) { [g_ios_vid_player pause]; g_ios_vid_player = nil; }
+                    g_ios_vid_output = nil;
+
+                    NSURL* nsurl = nil;
+                    NSString* nsstr = [NSString stringWithUTF8String:uri.c_str()];
+                    if (kind == VideoSourceKind::Network) {
+                        nsurl = [NSURL URLWithString:nsstr];
+                    } else if (kind == VideoSourceKind::Asset) {
+                        NSString* p = [[NSBundle mainBundle].resourcePath stringByAppendingPathComponent:nsstr];
+                        nsurl = [NSURL fileURLWithPath:p];
+                    } else {
+                        nsurl = [NSURL fileURLWithPath:nsstr];
+                    }
+                    if (!nsurl) { VideoPlayer::instance().report_error("Invalid video URL"); return; }
+
+                    AVPlayerItem* item = [AVPlayerItem playerItemWithURL:nsurl];
+                    NSDictionary* attrs = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA) };
+                    g_ios_vid_output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:attrs];
+                    [item addOutput:g_ios_vid_output];
+                    g_ios_vid_player = [AVPlayer playerWithPlayerItem:item];
+                    if (autoplay) {
+                        [g_ios_vid_player play];
+                        g_ios_vid_player.rate = g_ios_vid_rate.load();
+                    }
+
+                    g_ios_vid_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+                    dispatch_source_set_timer(g_ios_vid_timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 60, NSEC_PER_MSEC * 2);
+                    dispatch_source_set_event_handler(g_ios_vid_timer, ^{
+                        @autoreleasepool {
+                            if (!g_ios_vid_player || !g_ios_vid_output) return;
+                            AVPlayerItem* cur = g_ios_vid_player.currentItem;
+                            if (!cur) return;
+                            CMTime t = [g_ios_vid_output itemTimeForHostTime:CACurrentMediaTime()];
+                            if ([g_ios_vid_output hasNewPixelBufferForItemTime:t]) {
+                                CVPixelBufferRef pb = [g_ios_vid_output copyPixelBufferForItemTime:t itemTimeForDisplay:nil];
+                                if (pb) {
+                                    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+                                    uint32_t w = static_cast<uint32_t>(CVPixelBufferGetWidth(pb));
+                                    uint32_t h = static_cast<uint32_t>(CVPixelBufferGetHeight(pb));
+                                    size_t stride = CVPixelBufferGetBytesPerRow(pb);
+                                    const uint8_t* src = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(pb));
+                                    if (src && w > 0 && h > 0) {
+                                        g_ios_vid_rgba.resize(static_cast<size_t>(w) * h * 4u);
+                                        for (uint32_t y = 0; y < h; ++y) {
+                                            const uint8_t* row = src + y * stride;
+                                            uint8_t* dst = g_ios_vid_rgba.data() + static_cast<size_t>(y) * w * 4u;
+                                            for (uint32_t x = 0; x < w; ++x) {
+                                                dst[x*4+0] = row[x*4+2];
+                                                dst[x*4+1] = row[x*4+1];
+                                                dst[x*4+2] = row[x*4+0];
+                                                dst[x*4+3] = 255;
+                                            }
+                                        }
+                                        VideoPlayer::instance().push_frame_rgba(g_ios_vid_rgba.data(), w, h);
+                                    }
+                                    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+                                    CVPixelBufferRelease(pb);
+                                }
+                            }
+                            float pos = static_cast<float>(CMTimeGetSeconds(g_ios_vid_player.currentTime));
+                            double durD = CMTimeGetSeconds(cur.duration);
+                            bool isLive = isnan(durD) || isinf(durD) || durD <= 0.0;
+                            float dur = isLive ? 0.0f : static_cast<float>(durD);
+                            CGSize ps = cur.presentationSize;
+                            if (!isLive && dur > 0.1f && pos >= dur - 0.05f && g_ios_vid_looping.load()) {
+                                [g_ios_vid_player seekToTime:kCMTimeZero];
+                                [g_ios_vid_player play];
+                            }
+                            VideoPlayer::instance().update_playback_metrics(
+                                g_ios_vid_player.rate > 0.01f, cur.playbackBufferEmpty, isLive,
+                                isnan(pos) ? 0.0f : pos, dur, dur,
+                                static_cast<uint32_t>(std::max(0.0, ps.width)),
+                                static_cast<uint32_t>(std::max(0.0, ps.height)), 60.0f);
+                        }
+                    });
+                    dispatch_resume(g_ios_vid_timer);
+                }
+            });
+        },
+        .set_playing = [](bool p) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!g_ios_vid_player) return;
+                if (p) { [g_ios_vid_player play]; g_ios_vid_player.rate = g_ios_vid_rate.load(); }
+                else { [g_ios_vid_player pause]; }
+            });
+        },
+        .seek = [](float sec) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (g_ios_vid_player) [g_ios_vid_player seekToTime:CMTimeMakeWithSeconds(sec, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+            });
+        },
+        .set_volume = [](float v) { dispatch_async(dispatch_get_main_queue(), ^{ if (g_ios_vid_player) g_ios_vid_player.volume = v; }); },
+        .set_muted = [](bool m) { dispatch_async(dispatch_get_main_queue(), ^{ if (g_ios_vid_player) g_ios_vid_player.muted = m; }); },
+        .set_looping = [](bool l) { g_ios_vid_looping.store(l); },
+        .set_playback_rate = [](float r) {
+            g_ios_vid_rate.store(r);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (g_ios_vid_player && g_ios_vid_player.rate > 0.01f) g_ios_vid_player.rate = r;
+            });
+        },
+        .stop = []() {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (g_ios_vid_timer) { dispatch_source_cancel(g_ios_vid_timer); g_ios_vid_timer = nil; }
+                if (g_ios_vid_player) { [g_ios_vid_player pause]; g_ios_vid_player = nil; }
+                g_ios_vid_output = nil;
+            });
+        }
+    });
 
     AudioPlayer::instance().set_platform_bridge(
         [self](const std::string& url, const MediaMetadata& meta) {
@@ -1619,6 +1752,32 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
 
 - (const MetalTexEntry*)getOrUploadImage:(const std::string&)path {
     if (path.empty()) return nullptr;
+    if (path == VideoPlayer::kTextureUri) {
+        uint64_t newSeq = 0;
+        uint32_t vw = 0, vh = 0;
+        if (VideoPlayer::instance().copy_frame_if_newer(_videoTexSeq, newSeq, vw, vh, _videoScratchRgba)) {
+            if (!_videoTex.tex || _videoTex.width != vw || _videoTex.height != vh) {
+                MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                              width:vw
+                                                                                             height:vh
+                                                                                          mipmapped:NO];
+                td.usage = MTLTextureUsageShaderRead;
+                _videoTex.tex = [_device newTextureWithDescriptor:td];
+                _videoTex.width = vw;
+                _videoTex.height = vh;
+                _videoTex.crop_u0 = 0.0f; _videoTex.crop_v0 = 0.0f;
+                _videoTex.crop_u1 = 1.0f; _videoTex.crop_v1 = 1.0f;
+            }
+            if (_videoTex.tex) {
+                [_videoTex.tex replaceRegion:MTLRegionMake2D(0, 0, vw, vh)
+                                 mipmapLevel:0
+                                   withBytes:_videoScratchRgba.data()
+                                 bytesPerRow:vw * 4];
+                _videoTexSeq = newSeq;
+            }
+        }
+        return _videoTex.tex ? &_videoTex : nullptr;
+    }
     if (auto it = _imageCache.find(path); it != _imageCache.end()) return &it->second;
     if (_uploadsThisFrame >= 3) return nullptr;
     if (_imageCache.size() >= 240) {

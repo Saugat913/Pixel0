@@ -3,6 +3,7 @@
 #include "pixelzero/foundation/app.hpp"
 #include "pixelzero/foundation/assets/cache_manager.hpp"
 #include "pixelzero/foundation/audio/audio_player.hpp"
+#include "pixelzero/foundation/video/video_player.hpp"
 #include "pixelzero/foundation/debug/profiler.hpp"
 #include "pixelzero/foundation/platform/native_modules.hpp"
 #include "pixelzero/foundation/render/pacing.hpp"
@@ -1239,6 +1240,147 @@ static void JNICALL pz_native_on_media_action(JNIEnv* /*env*/, jclass /*clazz*/,
     }
 }
 
+static void JNICALL pz_native_on_video_frame(JNIEnv* env, jclass, jobject rgba_buf, jint w, jint h) {
+    if (!rgba_buf || w <= 0 || h <= 0) return;
+    auto* ptr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(rgba_buf));
+    jlong cap = env->GetDirectBufferCapacity(rgba_buf);
+    const size_t need = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+    if (!ptr || cap < static_cast<jlong>(need)) return;
+    pixelzero::VideoPlayer::instance().push_frame_rgba(ptr, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+}
+
+static void JNICALL pz_native_on_video_metrics(JNIEnv*, jclass,
+                                               jboolean playing, jboolean buffering, jboolean is_live,
+                                               jfloat pos_sec, jfloat dur_sec, jfloat buf_sec,
+                                               jint video_w, jint video_h, jfloat fps) {
+    pixelzero::VideoPlayer::instance().update_playback_metrics(
+        playing == JNI_TRUE, buffering == JNI_TRUE, is_live == JNI_TRUE,
+        static_cast<float>(pos_sec), static_cast<float>(dur_sec), static_cast<float>(buf_sec),
+        static_cast<uint32_t>(std::max<jint>(0, video_w)),
+        static_cast<uint32_t>(std::max<jint>(0, video_h)),
+        static_cast<float>(fps));
+}
+
+static void JNICALL pz_native_on_video_error(JNIEnv* env, jclass, jstring jmsg) {
+    std::string msg = "Video playback error";
+    if (jmsg) {
+        const char* s = env->GetStringUTFChars(jmsg, nullptr);
+        if (s) { msg = s; env->ReleaseStringUTFChars(jmsg, s); }
+    }
+    pixelzero::VideoPlayer::instance().report_error(msg);
+}
+
+static jclass load_android_bridge_class(JNIEnv* env, jobject cl, jmethodID load_cls, const char* cname) {
+    jstring jname = env->NewStringUTF(cname);
+    auto cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, jname));
+    env->DeleteLocalRef(jname);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        cls = nullptr;
+    }
+    return cls;
+}
+
+static void call_android_video_load(ANativeActivity* act, const std::string& uri, VideoSourceKind kind, bool autoplay) {
+    if (!act || !act->vm || !act->clazz) return;
+    ScopedJniEnv jni(act->vm);
+    JNIEnv* env = jni.env;
+    if (!env) return;
+    jclass ctx_cls = env->GetObjectClass(act->clazz);
+    jmethodID get_cl = env->GetMethodID(ctx_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jobject cl = get_cl ? env->CallObjectMethod(act->clazz, get_cl) : nullptr;
+    if (cl && !env->ExceptionCheck()) {
+        jclass cl_cls = env->GetObjectClass(cl);
+        jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+        if (jclass cls = load_android_bridge_class(env, cl, load_cls, "com.pixelzero.bridge.Pixel0VideoBridge")) {
+            jmethodID mid = env->GetStaticMethodID(cls, "load", "(Landroid/content/Context;Ljava/lang/String;IZ)V");
+            if (mid && !env->ExceptionCheck()) {
+                jstring juri = env->NewStringUTF(uri.c_str());
+                env->CallStaticVoidMethod(cls, mid, act->clazz, juri, static_cast<jint>(kind), autoplay ? JNI_TRUE : JNI_FALSE);
+                env->DeleteLocalRef(juri);
+            }
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(cls);
+        }
+        env->DeleteLocalRef(cl_cls);
+        env->DeleteLocalRef(cl);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(ctx_cls);
+}
+
+static void call_android_video_void(ANativeActivity* act, const char* method) {
+    if (!act || !act->vm || !act->clazz) return;
+    ScopedJniEnv jni(act->vm);
+    JNIEnv* env = jni.env;
+    if (!env) return;
+    jclass ctx_cls = env->GetObjectClass(act->clazz);
+    jmethodID get_cl = env->GetMethodID(ctx_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jobject cl = get_cl ? env->CallObjectMethod(act->clazz, get_cl) : nullptr;
+    if (cl && !env->ExceptionCheck()) {
+        jclass cl_cls = env->GetObjectClass(cl);
+        jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+        if (jclass cls = load_android_bridge_class(env, cl, load_cls, "com.pixelzero.bridge.Pixel0VideoBridge")) {
+            jmethodID mid = env->GetStaticMethodID(cls, method, "()V");
+            if (mid && !env->ExceptionCheck()) env->CallStaticVoidMethod(cls, mid);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(cls);
+        }
+        env->DeleteLocalRef(cl_cls);
+        env->DeleteLocalRef(cl);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(ctx_cls);
+}
+
+static void call_android_video_bool(ANativeActivity* act, const char* method, bool v) {
+    if (!act || !act->vm || !act->clazz) return;
+    ScopedJniEnv jni(act->vm);
+    JNIEnv* env = jni.env;
+    if (!env) return;
+    jclass ctx_cls = env->GetObjectClass(act->clazz);
+    jmethodID get_cl = env->GetMethodID(ctx_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jobject cl = get_cl ? env->CallObjectMethod(act->clazz, get_cl) : nullptr;
+    if (cl && !env->ExceptionCheck()) {
+        jclass cl_cls = env->GetObjectClass(cl);
+        jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+        if (jclass cls = load_android_bridge_class(env, cl, load_cls, "com.pixelzero.bridge.Pixel0VideoBridge")) {
+            jmethodID mid = env->GetStaticMethodID(cls, method, "(Z)V");
+            if (mid && !env->ExceptionCheck()) env->CallStaticVoidMethod(cls, mid, v ? JNI_TRUE : JNI_FALSE);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(cls);
+        }
+        env->DeleteLocalRef(cl_cls);
+        env->DeleteLocalRef(cl);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(ctx_cls);
+}
+
+static void call_android_video_float(ANativeActivity* act, const char* method, float v) {
+    if (!act || !act->vm || !act->clazz) return;
+    ScopedJniEnv jni(act->vm);
+    JNIEnv* env = jni.env;
+    if (!env) return;
+    jclass ctx_cls = env->GetObjectClass(act->clazz);
+    jmethodID get_cl = env->GetMethodID(ctx_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jobject cl = get_cl ? env->CallObjectMethod(act->clazz, get_cl) : nullptr;
+    if (cl && !env->ExceptionCheck()) {
+        jclass cl_cls = env->GetObjectClass(cl);
+        jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+        if (jclass cls = load_android_bridge_class(env, cl, load_cls, "com.pixelzero.bridge.Pixel0VideoBridge")) {
+            jmethodID mid = env->GetStaticMethodID(cls, method, "(F)V");
+            if (mid && !env->ExceptionCheck()) env->CallStaticVoidMethod(cls, mid, static_cast<jfloat>(v));
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(cls);
+        }
+        env->DeleteLocalRef(cl_cls);
+        env->DeleteLocalRef(cl);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(ctx_cls);
+}
+
 // Android Native File/Folder Picker & Notification Bridge
 std::mutex g_picker_mu;
 std::condition_variable g_picker_cv;
@@ -1639,6 +1781,7 @@ struct AndroidHost {
             fast_anim_active.load(std::memory_order_acquire) ||
             live_active.load(std::memory_order_acquire) ||
             AudioPlayer::instance().state().is_playing ||
+            VideoPlayer::instance().has_active_playback() ||
             (std::chrono::steady_clock::now() < grace_until);
 
         if (still_active) {
@@ -1793,6 +1936,22 @@ struct AndroidHost {
                 if (intent_cls) env->DeleteLocalRef(intent_cls);
                 if (ctx_cls) env->DeleteLocalRef(ctx_cls);
             });
+
+        VideoPlayer::instance().set_platform_bridge({
+            .load = [this](const std::string& uri, VideoSourceKind kind, bool autoplay) {
+                call_android_video_load(activity, uri, kind, autoplay);
+            },
+            .set_playing = [this](bool playing) { call_android_video_bool(activity, "setPlaying", playing); },
+            .seek = [this](float sec) { call_android_video_float(activity, "seek", sec); },
+            .set_volume = [this](float vol) { call_android_video_float(activity, "setVolume", vol); },
+            .set_muted = [this](bool m) { call_android_video_bool(activity, "setMuted", m); },
+            .set_looping = [this](bool l) { call_android_video_bool(activity, "setLooping", l); },
+            .set_playback_rate = [this](float r) { call_android_video_float(activity, "setPlaybackRate", r); },
+            .stop = [this]() { call_android_video_void(activity, "stop"); }
+        });
+        VideoPlayer::instance().set_on_frame_ready([this]() {
+            wake_from_any_thread();
+        });
 
         // Wire AudioPlayer to real Android MediaPlayer + native Android MediaSession/Notification!
         AudioPlayer::instance().set_platform_bridge(
@@ -2062,6 +2221,16 @@ struct AndroidHost {
                             env->RegisterNatives(pick_cls, kPickMethods, 3);
                             if (env->ExceptionCheck()) env->ExceptionClear();
                             env->DeleteLocalRef(pick_cls);
+                        }
+                        if (jclass vid_cls = load_android_bridge_class(env, cl, load_cls, "com.pixelzero.bridge.Pixel0VideoBridge")) {
+                            static const JNINativeMethod kVidMethods[] = {
+                                {"nativeOnVideoFrame",   "(Ljava/nio/ByteBuffer;II)V", reinterpret_cast<void*>(&pz_native_on_video_frame)},
+                                {"nativeOnVideoMetrics", "(ZZZFFFIIF)V",               reinterpret_cast<void*>(&pz_native_on_video_metrics)},
+                                {"nativeOnVideoError",   "(Ljava/lang/String;)V",      reinterpret_cast<void*>(&pz_native_on_video_error)}
+                            };
+                            env->RegisterNatives(vid_cls, kVidMethods, 3);
+                            if (env->ExceptionCheck()) env->ExceptionClear();
+                            env->DeleteLocalRef(vid_cls);
                         }
                         env->DeleteLocalRef(cl_cls);
                         env->DeleteLocalRef(cl);

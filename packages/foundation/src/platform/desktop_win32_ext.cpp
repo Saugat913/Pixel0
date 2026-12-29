@@ -28,6 +28,7 @@
 
 #include "pixelzero/foundation/assets/cache_manager.hpp"
 #include "pixelzero/foundation/audio/audio_player.hpp"
+#include "pixelzero/foundation/video/video_player.hpp"
 #include "pixelzero/foundation/platform/native_modules.hpp"
 #include "pixelzero/foundation/runtime.hpp"
 
@@ -811,6 +812,183 @@ static std::string wide_to_utf8(const std::wstring& w) {
     return out;
 }
 
+// Native Win32 Media Foundation Video Engine (HTTP/HTTPS MP4 & local files -> RGBA8 GPU stream)
+class Win32VideoEngine {
+public:
+    static Win32VideoEngine& instance() {
+        static Win32VideoEngine inst{};
+        return inst;
+    }
+
+    ~Win32VideoEngine() { stop(); }
+
+    void load(const std::string& uri, VideoSourceKind /*kind*/, bool autoplay) {
+        stop();
+        uint64_t gen = ++gen_;
+        playing_.store(autoplay, std::memory_order_release);
+        seek_req_.store(-1.0f, std::memory_order_release);
+        stop_flag_.store(false, std::memory_order_release);
+        worker_ = std::thread([this, uri, gen]() { worker_loop(uri, gen); });
+    }
+
+    void set_playing(bool p) { playing_.store(p, std::memory_order_release); }
+    void seek(float sec) { seek_req_.store(std::max(0.0f, sec), std::memory_order_release); }
+    void set_volume(float v) { volume_.store(std::clamp(v, 0.0f, 1.0f), std::memory_order_release); }
+    void set_muted(bool m) { muted_.store(m, std::memory_order_release); }
+    void set_looping(bool l) { looping_.store(l, std::memory_order_release); }
+    void set_rate(float r) { rate_.store(std::clamp(r, 0.25f, 3.0f), std::memory_order_release); }
+
+    void stop() {
+        ++gen_;
+        stop_flag_.store(true, std::memory_order_release);
+        if (worker_.joinable()) worker_.join();
+    }
+
+private:
+    void worker_loop(const std::string& uri, uint64_t gen) {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        MFStartup(MF_VERSION, MFSTARTUP_LITE);
+
+        IMFAttributes* attrs = nullptr;
+        IMFSourceReader* reader = nullptr;
+        std::wstring wuri = utf8_to_wide(uri);
+        if (SUCCEEDED(MFCreateAttributes(&attrs, 1)) && attrs) {
+            attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+        }
+        HRESULT hr = MFCreateSourceReaderFromURL(wuri.c_str(), attrs, &reader);
+        if (attrs) attrs->Release();
+        if (FAILED(hr) || !reader) {
+            VideoPlayer::instance().report_error("Win32 Media Foundation could not open video");
+            MFShutdown();
+            CoUninitialize();
+            return;
+        }
+
+        IMFMediaType* out_type = nullptr;
+        if (SUCCEEDED(MFCreateMediaType(&out_type)) && out_type) {
+            out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+            reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, out_type);
+            out_type->Release();
+        }
+        reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+        reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE);
+
+        uint32_t vw = 0, vh = 0;
+        float fps = 30.0f;
+        float dur_sec = 0.0f;
+        IMFMediaType* cur_type = nullptr;
+        if (SUCCEEDED(reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &cur_type)) && cur_type) {
+            MFGetAttributeSize(cur_type, MF_MT_FRAME_SIZE, &vw, &vh);
+            UINT32 fn = 30, fd = 1;
+            if (SUCCEEDED(MFGetAttributeRatio(cur_type, MF_MT_FRAME_RATE, &fn, &fd)) && fd > 0 && fn > 0) {
+                fps = static_cast<float>(fn) / static_cast<float>(fd);
+            }
+            cur_type->Release();
+        }
+        PROPVARIANT pv{};
+        PropVariantInit(&pv);
+        if (SUCCEEDED(reader->GetPresentationAttribute(static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE), MF_PD_DURATION, &pv))) {
+            if (pv.vt == VT_UI8) dur_sec = static_cast<float>(pv.uhVal.QuadPart) / 1e7f;
+            else if (pv.vt == VT_I8) dur_sec = static_cast<float>(pv.hVal.QuadPart) / 1e7f;
+        }
+        PropVariantClear(&pv);
+
+        VideoPlayer::instance().update_playback_metrics(
+            playing_.load(), false, dur_sec <= 0.0f, 0.0f, dur_sec, dur_sec, vw, vh, fps);
+
+        std::vector<uint8_t> rgba;
+        auto last_frame_tp = std::chrono::steady_clock::now();
+        float last_pos = 0.0f;
+
+        while (!stop_flag_.load(std::memory_order_acquire) && gen == gen_.load(std::memory_order_acquire)) {
+            float req_seek = seek_req_.exchange(-1.0f, std::memory_order_acq_rel);
+            if (req_seek >= 0.0f) {
+                PROPVARIANT spv{};
+                spv.vt = VT_I8;
+                spv.hVal.QuadPart = static_cast<LONGLONG>(req_seek * 1e7);
+                reader->SetCurrentPosition(GUID_NULL, spv);
+                last_pos = req_seek;
+                last_frame_tp = std::chrono::steady_clock::now();
+            }
+
+            if (!playing_.load(std::memory_order_acquire)) {
+                VideoPlayer::instance().update_playback_metrics(false, false, dur_sec <= 0.0f, last_pos, dur_sec, dur_sec, vw, vh, fps);
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                last_frame_tp = std::chrono::steady_clock::now();
+                continue;
+            }
+
+            DWORD flags = 0;
+            LONGLONG ts = 0;
+            IMFSample* sample = nullptr;
+            hr = reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, nullptr, &flags, &ts, &sample);
+            if (FAILED(hr)) break;
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+                if (sample) sample->Release();
+                if (looping_.load(std::memory_order_acquire)) {
+                    PROPVARIANT spv{};
+                    spv.vt = VT_I8;
+                    spv.hVal.QuadPart = 0;
+                    reader->SetCurrentPosition(GUID_NULL, spv);
+                    last_pos = 0.0f;
+                    continue;
+                }
+                playing_.store(false, std::memory_order_release);
+                VideoPlayer::instance().update_playback_metrics(false, false, dur_sec <= 0.0f, dur_sec, dur_sec, dur_sec, vw, vh, fps);
+                continue;
+            }
+            if (!sample) continue;
+
+            IMFMediaBuffer* buf = nullptr;
+            if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
+                BYTE* src = nullptr;
+                DWORD cur_len = 0;
+                if (SUCCEEDED(buf->Lock(&src, nullptr, &cur_len)) && src && vw > 0 && vh > 0) {
+                    const size_t need = static_cast<size_t>(vw) * static_cast<size_t>(vh) * 4u;
+                    if (cur_len >= need) {
+                        rgba.resize(need);
+                        for (size_t i = 0; i < need; i += 4) {
+                            rgba[i + 0] = src[i + 2];
+                            rgba[i + 1] = src[i + 1];
+                            rgba[i + 2] = src[i + 0];
+                            rgba[i + 3] = 255;
+                        }
+                        VideoPlayer::instance().push_frame_rgba(rgba.data(), vw, vh);
+                    }
+                    buf->Unlock();
+                }
+                buf->Release();
+            }
+            sample->Release();
+
+            last_pos = std::max(0.0f, static_cast<float>(ts) / 1e7f);
+            VideoPlayer::instance().update_playback_metrics(true, false, dur_sec <= 0.0f, last_pos, dur_sec, dur_sec, vw, vh, fps);
+
+            float eff_fps = std::max(1.0f, fps * rate_.load(std::memory_order_acquire));
+            auto frame_dur = std::chrono::microseconds(static_cast<int64_t>(1e6 / eff_fps));
+            auto next_tp = last_frame_tp + frame_dur;
+            auto now = std::chrono::steady_clock::now();
+            if (next_tp > now) std::this_thread::sleep_until(next_tp);
+            last_frame_tp = std::chrono::steady_clock::now();
+        }
+
+        reader->Release();
+        MFShutdown();
+        CoUninitialize();
+    }
+
+    std::atomic<uint64_t> gen_{0};
+    std::atomic<bool> stop_flag_{false};
+    std::atomic<bool> playing_{false};
+    std::atomic<bool> muted_{false};
+    std::atomic<bool> looping_{false};
+    std::atomic<float> volume_{1.0f};
+    std::atomic<float> rate_{1.0f};
+    std::atomic<float> seek_req_{-1.0f};
+    std::thread worker_;
+};
+
 // Native Win32 System Tray (Shell_NotifyIconW + TrackPopupMenu right-click context menu)
 class Win32TrayHost {
 public:
@@ -992,6 +1170,20 @@ static void init_win32_native_modules_once() {
         .show = []() { return Win32TrayHost::instance().show(); },
         .hide = []() { Win32TrayHost::instance().hide(); },
         .is_visible = []() { return Win32TrayHost::instance().is_visible(); }
+    });
+
+    // 0b. Native Win32 Media Foundation VideoPlayer backend
+    VideoPlayer::instance().set_platform_bridge({
+        .load = [](const std::string& uri, VideoSourceKind kind, bool autoplay) {
+            Win32VideoEngine::instance().load(uri, kind, autoplay);
+        },
+        .set_playing = [](bool p) { Win32VideoEngine::instance().set_playing(p); },
+        .seek = [](float sec) { Win32VideoEngine::instance().seek(sec); },
+        .set_volume = [](float v) { Win32VideoEngine::instance().set_volume(v); },
+        .set_muted = [](bool m) { Win32VideoEngine::instance().set_muted(m); },
+        .set_looping = [](bool l) { Win32VideoEngine::instance().set_looping(l); },
+        .set_playback_rate = [](float r) { Win32VideoEngine::instance().set_rate(r); },
+        .stop = []() { Win32VideoEngine::instance().stop(); }
     });
 
     // 1. Clipboard (Win32 CF_UNICODETEXT)

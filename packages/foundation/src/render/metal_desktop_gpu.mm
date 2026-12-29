@@ -12,6 +12,7 @@
 #include "google_sans_embedded.hpp"
 #include "lucide_icons.hpp"
 #include "pixelzero/foundation/assets/cache_manager.hpp"
+#include "pixelzero/foundation/video/video_player.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -844,6 +845,32 @@ private:
 
     const MetalTexEntry* get_or_upload_image(const std::string& path) {
         if (path.empty()) return nullptr;
+        if (path == VideoPlayer::kTextureUri) {
+            uint64_t new_seq = 0;
+            uint32_t vw = 0, vh = 0;
+            if (VideoPlayer::instance().copy_frame_if_newer(video_tex_seq_, new_seq, vw, vh, video_scratch_rgba_)) {
+                if (!video_tex_.tex || video_tex_.width != vw || video_tex_.height != vh) {
+                    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                                  width:vw
+                                                                                                 height:vh
+                                                                                              mipmapped:NO];
+                    td.usage = MTLTextureUsageShaderRead;
+                    video_tex_.tex = [device_ newTextureWithDescriptor:td];
+                    video_tex_.width = vw;
+                    video_tex_.height = vh;
+                    video_tex_.crop_u0 = 0.0f; video_tex_.crop_v0 = 0.0f;
+                    video_tex_.crop_u1 = 1.0f; video_tex_.crop_v1 = 1.0f;
+                }
+                if (video_tex_.tex) {
+                    [video_tex_.tex replaceRegion:MTLRegionMake2D(0, 0, vw, vh)
+                                      mipmapLevel:0
+                                        withBytes:video_scratch_rgba_.data()
+                                      bytesPerRow:vw * 4];
+                    video_tex_seq_ = new_seq;
+                }
+            }
+            return video_tex_.tex ? &video_tex_ : nullptr;
+        }
         if (auto it = image_cache_.find(path); it != image_cache_.end()) return &it->second;
         if (uploads_this_frame_ >= 4) return nullptr;
         if (image_cache_.size() >= 240) image_cache_.erase(image_cache_.begin());
@@ -888,6 +915,9 @@ private:
     uint32_t shelf_x_ = 2, shelf_y_ = 2, shelf_row_h_ = 0;
     std::unordered_map<GpuGlyphKey, GpuGlyphInfo, GpuGlyphKeyHash> glyph_cache_;
     std::unordered_map<std::string, MetalTexEntry> image_cache_;
+    MetalTexEntry video_tex_{};
+    uint64_t video_tex_seq_ = 0;
+    std::vector<uint8_t> video_scratch_rgba_;
     std::vector<MetalUiVertex> verts_;
     std::vector<MetalRenderStep> steps_;
     uint32_t uploads_this_frame_ = 0;

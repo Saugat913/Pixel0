@@ -1,0 +1,364 @@
+#pragma once
+
+// PixelZero Cross-Platform Hardware-Accelerated Video Playback Abstraction
+// Single settled C++ API backed by:
+// - Android: MediaPlayer + SurfaceTexture + EGL/GLES2 RGBA8 frame stream (HTTP, HLS, File, Asset)
+// - Windows: Win32 Media Foundation (IMFSourceReader + RGB32)
+// - macOS / iOS: AVPlayer + AVPlayerItemVideoOutput (HTTP, native HLS, File, Asset)
+// - Linux: Native desktop video backend hook
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace pixelzero {
+
+enum class VideoSourceKind : uint8_t {
+    Network = 0, // HTTP / HTTPS MP4, HLS (.m3u8) VOD & Live
+    File    = 1, // Local filesystem path
+    Asset   = 2, // App-bundled asset path
+};
+
+enum class VideoFit : uint8_t {
+    Contain = 0, // Preserves exact aspect ratio inside bounds (letterbox/pillarbox)
+    Cover   = 1, // Fills bounds preserving aspect ratio (center-crop)
+    Fill    = 2, // Stretches to fill bounds
+};
+
+struct VideoPlaybackState {
+    bool is_loading = false;
+    bool is_playing = false;
+    bool is_buffering = false;
+    bool is_live = false;
+    bool looping = false;
+    bool muted = false;
+    float position_sec = 0.0f;
+    float duration_sec = 0.0f;
+    float buffered_sec = 0.0f;
+    float volume = 1.0f;
+    float playback_rate = 1.0f;
+    uint32_t video_width = 0;
+    uint32_t video_height = 0;
+    float fps = 0.0f;
+    uint64_t frame_seq = 0;
+    VideoSourceKind source_kind = VideoSourceKind::Network;
+    std::string source_uri{};
+    std::string error_message{};
+
+    [[nodiscard]] float aspect_ratio() const noexcept {
+        return (video_width > 0 && video_height > 0)
+            ? (static_cast<float>(video_width) / static_cast<float>(video_height))
+            : (16.0f / 9.0f);
+    }
+
+    [[nodiscard]] bool has_video_frame() const noexcept {
+        return frame_seq > 0 && video_width > 0 && video_height > 0;
+    }
+};
+
+class VideoPlayer {
+public:
+    struct Backend {
+        std::function<void(const std::string& uri, VideoSourceKind kind, bool autoplay)> load{};
+        std::function<void(bool playing)> set_playing{};
+        std::function<void(float pos_sec)> seek{};
+        std::function<void(float volume)> set_volume{};
+        std::function<void(bool muted)> set_muted{};
+        std::function<void(bool looping)> set_looping{};
+        std::function<void(float rate)> set_playback_rate{};
+        std::function<void()> stop{};
+    };
+
+    static constexpr const char* kTextureUri = "video://primary";
+
+    static VideoPlayer& instance() {
+        static VideoPlayer inst{};
+        return inst;
+    }
+
+    static std::string texture_uri() { return kTextureUri; }
+
+    void set_platform_bridge(Backend backend) {
+        std::lock_guard<std::mutex> lk(mu_);
+        backend_ = std::move(backend);
+    }
+
+    void set_on_frame_ready(std::function<void()> cb) {
+        std::lock_guard<std::mutex> lk(mu_);
+        on_frame_ready_ = std::move(cb);
+    }
+
+    void add_listener(std::function<void()> cb) {
+        if (!cb) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        listeners_.push_back(std::move(cb));
+    }
+
+    void clear_listeners() {
+        std::lock_guard<std::mutex> lk(mu_);
+        listeners_.clear();
+    }
+
+    void load_network(const std::string& url, bool autoplay = true) {
+        load_internal(url, VideoSourceKind::Network, autoplay);
+    }
+
+    void load_file(const std::string& file_path, bool autoplay = true) {
+        load_internal(file_path, VideoSourceKind::File, autoplay);
+    }
+
+    void load_asset(const std::string& asset_path, bool autoplay = true) {
+        load_internal(asset_path, VideoSourceKind::Asset, autoplay);
+    }
+
+    void play() { set_playing(true); }
+    void pause() { set_playing(false); }
+
+    void toggle_play_pause() {
+        bool target = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            target = !state_.is_playing;
+        }
+        set_playing(target);
+    }
+
+    void set_playing(bool playing) {
+        std::function<void(bool)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_.is_playing = playing;
+            fn = backend_.set_playing;
+        }
+        if (fn) fn(playing);
+        notify_listeners();
+    }
+
+    void seek(float pos_sec) {
+        std::function<void(float)> fn;
+        float clamped = 0.0f;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (state_.is_live) return;
+            clamped = std::max(0.0f, pos_sec);
+            if (state_.duration_sec > 0.0f) {
+                clamped = std::min(clamped, state_.duration_sec);
+            }
+            state_.position_sec = clamped;
+            fn = backend_.seek;
+        }
+        if (fn) fn(clamped);
+        notify_listeners();
+    }
+
+    void seek_relative(float delta_sec) {
+        float cur = 0.0f;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cur = state_.position_sec;
+        }
+        seek(cur + delta_sec);
+    }
+
+    void set_volume(float vol) {
+        float clamped = std::clamp(vol, 0.0f, 1.0f);
+        std::function<void(float)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_.volume = clamped;
+            if (clamped > 0.001f) state_.muted = false;
+            fn = backend_.set_volume;
+        }
+        if (fn) fn(clamped);
+        notify_listeners();
+    }
+
+    void set_muted(bool muted) {
+        std::function<void(bool)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_.muted = muted;
+            fn = backend_.set_muted;
+        }
+        if (fn) fn(muted);
+        notify_listeners();
+    }
+
+    void set_looping(bool looping) {
+        std::function<void(bool)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_.looping = looping;
+            fn = backend_.set_looping;
+        }
+        if (fn) fn(looping);
+        notify_listeners();
+    }
+
+    void set_playback_rate(float rate) {
+        float clamped = std::clamp(rate, 0.25f, 3.0f);
+        std::function<void(float)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_.playback_rate = clamped;
+            fn = backend_.set_playback_rate;
+        }
+        if (fn) fn(clamped);
+        notify_listeners();
+    }
+
+    void stop() {
+        std::function<void()> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_.is_playing = false;
+            state_.is_loading = false;
+            state_.is_buffering = false;
+            state_.position_sec = 0.0f;
+            fn = backend_.stop;
+        }
+        if (fn) fn();
+        notify_listeners();
+    }
+
+    [[nodiscard]] VideoPlaybackState state() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return state_;
+    }
+
+    // --- Called by platform backends when a decoded RGBA8 video frame is ready ---
+    void push_frame_rgba(const uint8_t* rgba, uint32_t w, uint32_t h) {
+        if (!rgba || w == 0 || h == 0) return;
+        std::function<void()> wake_fn;
+        {
+            std::lock_guard<std::mutex> lk(frame_mu_);
+            const size_t bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+            frame_rgba_.resize(bytes);
+            std::memcpy(frame_rgba_.data(), rgba, bytes);
+            frame_w_ = w;
+            frame_h_ = h;
+            ++frame_seq_;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_.frame_seq = frame_seq_.load(std::memory_order_acquire);
+            if (state_.video_width == 0) state_.video_width = w;
+            if (state_.video_height == 0) state_.video_height = h;
+            state_.is_loading = false;
+            wake_fn = on_frame_ready_;
+        }
+        if (wake_fn) wake_fn();
+    }
+
+    void update_playback_metrics(bool playing, bool buffering, bool is_live,
+                                 float pos_sec, float dur_sec, float buf_sec,
+                                 uint32_t video_w, uint32_t video_h, float fps) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_.is_playing = playing;
+            state_.is_buffering = buffering;
+            if (!buffering) state_.is_loading = false;
+            state_.is_live = is_live;
+            state_.position_sec = std::max(0.0f, pos_sec);
+            state_.duration_sec = std::max(0.0f, dur_sec);
+            state_.buffered_sec = std::max(0.0f, buf_sec);
+            if (video_w > 0) state_.video_width = video_w;
+            if (video_h > 0) state_.video_height = video_h;
+            if (fps > 0.0f) state_.fps = fps;
+            if (playing || video_w > 0) state_.error_message.clear();
+        }
+        notify_listeners();
+    }
+
+    void report_error(const std::string& msg) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_.is_loading = false;
+            state_.is_playing = false;
+            state_.is_buffering = false;
+            state_.error_message = msg;
+        }
+        notify_listeners();
+    }
+
+    // --- Called by GPU renderers (Vulkan / Metal) to pull latest RGBA8 frame in-place ---
+    bool copy_frame_if_newer(uint64_t last_seq, uint64_t& out_seq,
+                             uint32_t& out_w, uint32_t& out_h,
+                             std::vector<uint8_t>& out_rgba) const {
+        uint64_t cur = frame_seq_.load(std::memory_order_acquire);
+        if (cur == 0 || cur == last_seq) return false;
+        std::lock_guard<std::mutex> lk(frame_mu_);
+        if (frame_w_ == 0 || frame_h_ == 0 || frame_rgba_.empty()) return false;
+        out_seq = frame_seq_.load(std::memory_order_acquire);
+        out_w = frame_w_;
+        out_h = frame_h_;
+        out_rgba = frame_rgba_;
+        return true;
+    }
+
+    [[nodiscard]] bool has_active_playback() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return state_.is_playing || state_.is_loading || state_.is_buffering;
+    }
+
+private:
+    void load_internal(const std::string& uri, VideoSourceKind kind, bool autoplay) {
+        std::function<void(const std::string&, VideoSourceKind, bool)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_.source_kind = kind;
+            state_.source_uri = uri;
+            state_.is_loading = true;
+            state_.is_buffering = true;
+            state_.is_playing = false;
+            state_.is_live = false;
+            state_.position_sec = 0.0f;
+            state_.duration_sec = 0.0f;
+            state_.buffered_sec = 0.0f;
+            state_.video_width = 0;
+            state_.video_height = 0;
+            state_.fps = 0.0f;
+            state_.error_message.clear();
+            fn = backend_.load;
+        }
+        if (fn) {
+            fn(uri, kind, autoplay);
+        } else {
+            report_error("Video playback backend not registered on this platform");
+        }
+        notify_listeners();
+    }
+
+    void notify_listeners() {
+        std::vector<std::function<void()>> copy;
+        std::function<void()> wake_fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            copy = listeners_;
+            wake_fn = on_frame_ready_;
+        }
+        for (auto& cb : copy) {
+            if (cb) cb();
+        }
+        if (wake_fn) wake_fn();
+    }
+
+    mutable std::mutex mu_;
+    Backend backend_{};
+    VideoPlaybackState state_{};
+    std::vector<std::function<void()>> listeners_{};
+    std::function<void()> on_frame_ready_{};
+
+    mutable std::mutex frame_mu_;
+    std::vector<uint8_t> frame_rgba_{};
+    uint32_t frame_w_ = 0;
+    uint32_t frame_h_ = 0;
+    std::atomic<uint64_t> frame_seq_{0};
+};
+
+} // namespace pixelzero

@@ -3,6 +3,7 @@
 #if defined(PIXELZERO_DESKTOP_VULKAN)
 
 #include "pixelzero/foundation/assets/cache_manager.hpp"
+#include "pixelzero/foundation/video/video_player.hpp"
 #include "pixelzero/foundation/render/frame_snapshot.hpp"
 
 #if defined(PIXELZERO_HAS_AOT_SPIRV)
@@ -801,6 +802,107 @@ private:
 
     const DeskTexEntry* get_or_upload_image(const std::string& path) {
         if (path.empty()) return nullptr;
+        if (path == VideoPlayer::kTextureUri) {
+            uint64_t new_seq = 0;
+            uint32_t vw = 0, vh = 0;
+            if (VideoPlayer::instance().copy_frame_if_newer(video_tex_seq_, new_seq, vw, vh, video_scratch_rgba_)) {
+                if (video_tex_.img == VK_NULL_HANDLE || video_tex_.w != vw || video_tex_.h != vh) {
+                    if (video_tex_.img != VK_NULL_HANDLE) {
+                        vkDeviceWaitIdle(device_);
+                        if (video_tex_.view) vkDestroyImageView(device_, video_tex_.view, nullptr);
+                        if (video_tex_.img) vkDestroyImage(device_, video_tex_.img, nullptr);
+                        if (video_tex_.mem) vkFreeMemory(device_, video_tex_.mem, nullptr);
+                        video_tex_.view = VK_NULL_HANDLE;
+                        video_tex_.img = VK_NULL_HANDLE;
+                        video_tex_.mem = VK_NULL_HANDLE;
+                    }
+                    video_tex_.w = vw; video_tex_.h = vh;
+                    video_tex_.crop_u0 = 0.0f; video_tex_.crop_v0 = 0.0f;
+                    video_tex_.crop_u1 = 1.0f; video_tex_.crop_v1 = 1.0f;
+                    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+                    ici.imageType = VK_IMAGE_TYPE_2D; ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+                    ici.extent = {vw, vh, 1}; ici.mipLevels = 1; ici.arrayLayers = 1;
+                    ici.samples = VK_SAMPLE_COUNT_1_BIT; ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+                    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+                    if (vkCreateImage(device_, &ici, nullptr, &video_tex_.img) != VK_SUCCESS) return nullptr;
+                    VkMemoryRequirements imr{};
+                    vkGetImageMemoryRequirements(device_, video_tex_.img, &imr);
+                    VkMemoryAllocateInfo imai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                    imai.allocationSize = imr.size;
+                    imai.memoryTypeIndex = find_mem_type(imr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                    vkAllocateMemory(device_, &imai, nullptr, &video_tex_.mem);
+                    vkBindImageMemory(device_, video_tex_.img, video_tex_.mem, 0);
+
+                    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                    ivci.image = video_tex_.img; ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                    ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
+                    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                    vkCreateImageView(device_, &ivci, nullptr, &video_tex_.view);
+                    if (video_tex_.desc == VK_NULL_HANDLE) {
+                        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                        dsai.descriptorPool = desc_pool_; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &desc_layout_;
+                        vkAllocateDescriptorSets(device_, &dsai, &video_tex_.desc);
+                    }
+                    VkDescriptorImageInfo dii{sampler_, video_tex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                    wds.dstSet = video_tex_.desc; wds.dstBinding = 0; wds.descriptorCount = 1;
+                    wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; wds.pImageInfo = &dii;
+                    vkUpdateDescriptorSets(device_, 1, &wds, 0, nullptr);
+                }
+
+                VkDeviceSize sz = static_cast<VkDeviceSize>(vw) * vh * 4;
+                VkBuffer stg = VK_NULL_HANDLE;
+                VkDeviceMemory stg_mem = VK_NULL_HANDLE;
+                VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+                bci.size = sz; bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+                if (vkCreateBuffer(device_, &bci, nullptr, &stg) == VK_SUCCESS) {
+                    VkMemoryRequirements mr{};
+                    vkGetBufferMemoryRequirements(device_, stg, &mr);
+                    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                    mai.allocationSize = mr.size;
+                    mai.memoryTypeIndex = find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                    if (vkAllocateMemory(device_, &mai, nullptr, &stg_mem) == VK_SUCCESS) {
+                        vkBindBufferMemory(device_, stg, stg_mem, 0);
+                        void* mapped = nullptr;
+                        vkMapMemory(device_, stg_mem, 0, sz, 0, &mapped);
+                        std::memcpy(mapped, video_scratch_rgba_.data(), static_cast<size_t>(sz));
+                        vkUnmapMemory(device_, stg_mem);
+
+                        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+                        cbai.commandPool = cmd_pool_; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
+                        VkCommandBuffer tcb = VK_NULL_HANDLE;
+                        vkAllocateCommandBuffers(device_, &cbai, &tcb);
+                        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                        vkBeginCommandBuffer(tcb, &bi);
+                        VkImageMemoryBarrier b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                        b1.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                        b1.image = video_tex_.img; b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                        b1.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                        vkCmdPipelineBarrier(tcb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b1);
+                        VkBufferImageCopy reg{};
+                        reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                        reg.imageExtent = {vw, vh, 1};
+                        vkCmdCopyBufferToImage(tcb, stg, video_tex_.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+                        VkImageMemoryBarrier b2{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                        b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b2.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                        b2.image = video_tex_.img; b2.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                        b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                        vkCmdPipelineBarrier(tcb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b2);
+                        vkEndCommandBuffer(tcb);
+                        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                        si.commandBufferCount = 1; si.pCommandBuffers = &tcb;
+                        vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE);
+                        vkQueueWaitIdle(queue_);
+                        vkFreeCommandBuffers(device_, cmd_pool_, 1, &tcb);
+                        vkFreeMemory(device_, stg_mem, nullptr);
+                        video_tex_seq_ = new_seq;
+                    }
+                    vkDestroyBuffer(device_, stg, nullptr);
+                }
+            }
+            return (video_tex_.desc != VK_NULL_HANDLE) ? &video_tex_ : nullptr;
+        }
         if (auto it = img_cache_.find(path); it != img_cache_.end()) return &it->second;
         if (img_cache_.size() >= 240) return nullptr;
         auto dec = CacheManager::instance().peek_decoded_rgba_async(path);
@@ -1188,6 +1290,9 @@ private:
     std::vector<uint8_t> atlas_cpu_;
     std::unordered_map<DeskGlyphKey, DeskGlyphInfo, DeskGlyphKeyHash> glyph_cache_;
     std::unordered_map<std::string, DeskTexEntry> img_cache_;
+    DeskTexEntry video_tex_{};
+    uint64_t video_tex_seq_ = 0;
+    std::vector<uint8_t> video_scratch_rgba_;
     uint32_t shelf_x_ = 2, shelf_y_ = 2, shelf_row_h_ = 0;
     bool atlas_dirty_ = true;
 

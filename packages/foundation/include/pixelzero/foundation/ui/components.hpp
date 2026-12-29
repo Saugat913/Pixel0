@@ -5,6 +5,7 @@
 
 #include "pixelzero/foundation/ui/icons.hpp"
 #include "pixelzero/foundation/ui/widgets.hpp"
+#include "pixelzero/foundation/video/video_player.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -1504,6 +1505,92 @@ inline Widget DraggableScrollableSheet(DraggableScrollableSheetProps p) {
             .children = {std::move(sheet_card)}
         })
     }, std::move(overlay_key));
+}
+
+struct VideoViewProps {
+    std::string key{"video_view"};
+    float width = 360.0f;
+    std::optional<float> height{};
+    float aspect_ratio = 16.0f / 9.0f;
+    float corner_radius = 16.0f;
+    VideoFit fit = VideoFit::Contain;
+    Color background_color = Color::from_rgb(0x000000);
+    std::optional<Widget> overlay{};
+    std::optional<Widget> placeholder{};
+    std::function<void()> on_tap{};
+};
+
+// Cross-platform hardware-accelerated VideoView widget with dynamic aspect ratio fitting
+// and arbitrary custom overlay composition via Stack.
+inline Widget VideoView(VideoViewProps p) {
+    const auto st = VideoPlayer::instance().state();
+    const float box_w = std::max(1.0f, p.width);
+    const float box_ar = (p.aspect_ratio > 0.05f) ? p.aspect_ratio : (16.0f / 9.0f);
+    const float box_h = p.height.has_value() ? std::max(1.0f, *p.height) : (box_w / box_ar);
+
+    std::vector<Widget> layers;
+
+    if (st.has_video_frame()) {
+        float vid_ar = st.aspect_ratio();
+        float img_w = box_w;
+        float img_h = box_h;
+        if (p.fit == VideoFit::Contain) {
+            if (vid_ar > (box_w / box_h)) {
+                img_w = box_w;
+                img_h = std::max(1.0f, box_w / vid_ar);
+            } else {
+                img_h = box_h;
+                img_w = std::max(1.0f, box_h * vid_ar);
+            }
+        }
+        // VideoFit::Cover uses full box_w x box_h (GPU ImageQuad applies centered cover crop).
+        // VideoFit::Fill also fills full box_w x box_h.
+        Widget frame_img{
+            .kind = WidgetKind::Image,
+            .key = p.key + "_surface",
+            .width = img_w,
+            .height = img_h,
+            .corner_radius = p.corner_radius,
+            .image_path = VideoPlayer::texture_uri()
+        };
+        if (p.fit == VideoFit::Contain) {
+            layers.push_back(Center(std::move(frame_img)));
+        } else {
+            layers.push_back(std::move(frame_img));
+        }
+    } else if (p.placeholder.has_value()) {
+        layers.push_back(std::move(*p.placeholder));
+    } else {
+        layers.push_back(Center(Column({
+            .gap = 10.0f,
+            .cross_axis = CrossAxisAlignment::Center,
+            .children = {
+                Icon(Icons.play, {.size = 34.0f, .color = Color::from_rgb(0x8E8E93)}),
+                Text(st.is_loading ? "Loading video..." : "Ready to play", {
+                    .font_size = 14.0f,
+                    .color = Color::from_rgb(0xAEAEB2)
+                })
+            }
+        })));
+    }
+
+    if (p.overlay.has_value()) {
+        layers.push_back(std::move(*p.overlay));
+    }
+
+    Widget viewport = Container({
+        .key = p.key,
+        .width = box_w,
+        .height = box_h,
+        .corner_radius = p.corner_radius,
+        .color = p.background_color,
+        .children = { Stack(std::move(layers), p.key + "_stack") }
+    });
+
+    if (p.on_tap) {
+        return GestureDetector(GestureCallbacks{.on_tap = std::move(p.on_tap)}, std::move(viewport));
+    }
+    return viewport;
 }
 
 } // namespace pixelzero

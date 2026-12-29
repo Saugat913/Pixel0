@@ -7,6 +7,7 @@
 #include "pixelzero/foundation/assets/cache_manager.hpp"
 #include "pixelzero/foundation/async/stream.hpp"
 #include "pixelzero/foundation/audio/audio_player.hpp"
+#include "pixelzero/foundation/video/video_player.hpp"
 #include "pixelzero/foundation/debug/profiler.hpp"
 #include "pixelzero/foundation/hot_reload.hpp"
 #include "pixelzero/foundation/platform/desktop_platform.hpp"

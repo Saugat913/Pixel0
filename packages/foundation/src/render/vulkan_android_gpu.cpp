@@ -6,6 +6,7 @@
 #include "ft2build.h"
 #include "lucide_icons.hpp"
 #include "pixelzero/foundation/assets/cache_manager.hpp"
+#include "pixelzero/foundation/video/video_player.hpp"
 
 #if defined(PIXELZERO_HAS_AOT_SPIRV) && PIXELZERO_HAS_AOT_SPIRV
 #include "liquid_glass_frag_spv.hpp"
@@ -169,6 +170,9 @@ struct VulkanAndroidGpu::Impl {
     std::unordered_map<GpuGlyphKey, GpuGlyphInfo, GpuGlyphKeyHash> glyph_cache;
     std::unordered_map<std::string, GpuImageTex> image_cache;
     std::unordered_map<std::string, GpuImageTex> complex_text_cache;
+    GpuImageTex video_tex{};
+    uint64_t video_tex_seq = 0;
+    std::vector<uint8_t> video_scratch_rgba;
     std::vector<PendingUpload> pending_uploads;
     uint32_t uploads_this_frame = 0;
     uint64_t frame_counter = 0;
@@ -957,6 +961,51 @@ struct VulkanAndroidGpu::Impl {
 
     const GpuImageTex* get_or_upload_image(const std::string& path) {
         if (path.empty()) return nullptr;
+        if (path == VideoPlayer::kTextureUri) {
+            uint64_t new_seq = 0;
+            uint32_t vw = 0, vh = 0;
+            if (VideoPlayer::instance().copy_frame_if_newer(video_tex_seq, new_seq, vw, vh, video_scratch_rgba)) {
+                if (video_tex.img == VK_NULL_HANDLE || video_tex.width != vw || video_tex.height != vh) {
+                    if (video_tex.img != VK_NULL_HANDLE) {
+                        retire_texture(video_tex);
+                        video_tex = GpuImageTex{};
+                    }
+                    video_tex.width = vw;
+                    video_tex.height = vh;
+                    video_tex.crop_u0 = 0.0f; video_tex.crop_v0 = 0.0f;
+                    video_tex.crop_u1 = 1.0f; video_tex.crop_v1 = 1.0f;
+                    if (!create_image_2d(vw, vh, VK_FORMAT_R8G8B8A8_UNORM,
+                                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                         video_tex.img, video_tex.mem, video_tex.view)) {
+                        video_tex = GpuImageTex{};
+                        return nullptr;
+                    }
+                    video_tex.desc = alloc_texture_desc(video_tex.view);
+                    if (video_tex.desc == VK_NULL_HANDLE) {
+                        vkDestroyImageView(device, video_tex.view, nullptr);
+                        vkDestroyImage(device, video_tex.img, nullptr);
+                        vkFreeMemory(device, video_tex.mem, nullptr);
+                        video_tex = GpuImageTex{};
+                        return nullptr;
+                    }
+                }
+                VkDeviceSize sz = static_cast<VkDeviceSize>(vw) * vh * 4;
+                VkBuffer sbuf = VK_NULL_HANDLE;
+                VkDeviceMemory smem = VK_NULL_HANDLE;
+                if (create_buffer(sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                  sbuf, smem)) {
+                    void* ptr = nullptr;
+                    vkMapMemory(device, smem, 0, sz, 0, &ptr);
+                    std::memcpy(ptr, video_scratch_rgba.data(), static_cast<size_t>(sz));
+                    vkUnmapMemory(device, smem);
+                    pending_uploads.push_back(PendingUpload{sbuf, smem, video_tex.img, vw, vh});
+                    video_tex_seq = new_seq;
+                }
+            }
+            video_tex.last_used_frame = frame_counter;
+            return (video_tex.desc != VK_NULL_HANDLE) ? &video_tex : nullptr;
+        }
         if (auto it = image_cache.find(path); it != image_cache.end()) {
             it->second.last_used_frame = frame_counter;
             return &it->second;

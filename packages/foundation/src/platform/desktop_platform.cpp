@@ -1,5 +1,6 @@
 #include "pixelzero/foundation/platform/desktop_platform.hpp"
 #include "pixelzero/foundation/assets/cache_manager.hpp"
+#include "pixelzero/foundation/video/video_player.hpp"
 #include "pixelzero/foundation/platform/native_modules.hpp"
 #include "pixelzero/foundation/ui/ime.hpp"
 #include "pixelzero/foundation/ui/layout.hpp"
@@ -716,8 +717,9 @@ Status DesktopApplication::initialize(App& app, const WindowConfig& window_cfg) 
         if (platform_) platform_->post_empty_event();
     };
 
-    // Wake desktop event loop whenever CacheManager finishes downloading or decoding an image
+    // Wake desktop event loop whenever CacheManager or VideoPlayer delivers new content
     CacheManager::instance().set_on_cache_updated(mark_active);
+    VideoPlayer::instance().set_on_frame_ready(mark_active);
 
     // Configure persistent user-mode cache directory cleanly (never %TEMP%!)
     {

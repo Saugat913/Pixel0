@@ -19,6 +19,7 @@
 
 #include "pixelzero/foundation/assets/cache_manager.hpp"
 #include "pixelzero/foundation/audio/audio_player.hpp"
+#include "pixelzero/foundation/video/video_player.hpp"
 #include "pixelzero/foundation/platform/native_modules.hpp"
 
 #include <atomic>
@@ -414,6 +415,128 @@ static void init_macos_native_bridges_once() {
                               "\" with title \"" + esc(n.title.empty() ? "Pixel0" : n.title) +
                               "\"' >/dev/null 2>&1 &";
             return std::system(cmd.c_str()) == 0 ? Status::Ok() : Status::Internal("osascript notification failed");
+        }
+    });
+
+    // Native macOS AVPlayer + AVPlayerItemVideoOutput (HTTP MP4, native HLS .m3u8, File, Asset)
+    static AVPlayer* g_mac_vid_player = nil;
+    static AVPlayerItemVideoOutput* g_mac_vid_output = nil;
+    static dispatch_source_t g_mac_vid_timer = nil;
+    static std::atomic<bool> g_mac_vid_looping{false};
+    static std::atomic<float> g_mac_vid_rate{1.0f};
+    static std::vector<uint8_t> g_mac_vid_rgba;
+
+    VideoPlayer::instance().set_platform_bridge({
+        .load = [](const std::string& uri, VideoSourceKind kind, bool autoplay) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @autoreleasepool {
+                    if (g_mac_vid_timer) { dispatch_source_cancel(g_mac_vid_timer); g_mac_vid_timer = nil; }
+                    if (g_mac_vid_player) { [g_mac_vid_player pause]; g_mac_vid_player = nil; }
+                    g_mac_vid_output = nil;
+
+                    NSURL* nsurl = nil;
+                    NSString* nsstr = [NSString stringWithUTF8String:uri.c_str()];
+                    if (kind == VideoSourceKind::Network) {
+                        nsurl = [NSURL URLWithString:nsstr];
+                    } else if (kind == VideoSourceKind::Asset) {
+                        NSString* p = [[NSBundle mainBundle].resourcePath stringByAppendingPathComponent:nsstr];
+                        nsurl = [NSURL fileURLWithPath:p];
+                    } else {
+                        nsurl = [NSURL fileURLWithPath:nsstr];
+                    }
+                    if (!nsurl) { VideoPlayer::instance().report_error("Invalid video URL"); return; }
+
+                    AVPlayerItem* item = [AVPlayerItem playerItemWithURL:nsurl];
+                    NSDictionary* attrs = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA) };
+                    g_mac_vid_output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:attrs];
+                    [item addOutput:g_mac_vid_output];
+                    g_mac_vid_player = [AVPlayer playerWithPlayerItem:item];
+                    if (autoplay) {
+                        [g_mac_vid_player play];
+                        g_mac_vid_player.rate = g_mac_vid_rate.load();
+                    }
+
+                    g_mac_vid_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+                    dispatch_source_set_timer(g_mac_vid_timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 60, NSEC_PER_MSEC * 2);
+                    dispatch_source_set_event_handler(g_mac_vid_timer, ^{
+                        @autoreleasepool {
+                            if (!g_mac_vid_player || !g_mac_vid_output) return;
+                            AVPlayerItem* cur = g_mac_vid_player.currentItem;
+                            if (!cur) return;
+                            CMTime t = [g_mac_vid_output itemTimeForHostTime:CACurrentMediaTime()];
+                            if ([g_mac_vid_output hasNewPixelBufferForItemTime:t]) {
+                                CVPixelBufferRef pb = [g_mac_vid_output copyPixelBufferForItemTime:t itemTimeForDisplay:nil];
+                                if (pb) {
+                                    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+                                    uint32_t w = static_cast<uint32_t>(CVPixelBufferGetWidth(pb));
+                                    uint32_t h = static_cast<uint32_t>(CVPixelBufferGetHeight(pb));
+                                    size_t stride = CVPixelBufferGetBytesPerRow(pb);
+                                    const uint8_t* src = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(pb));
+                                    if (src && w > 0 && h > 0) {
+                                        g_mac_vid_rgba.resize(static_cast<size_t>(w) * h * 4u);
+                                        for (uint32_t y = 0; y < h; ++y) {
+                                            const uint8_t* row = src + y * stride;
+                                            uint8_t* dst = g_mac_vid_rgba.data() + static_cast<size_t>(y) * w * 4u;
+                                            for (uint32_t x = 0; x < w; ++x) {
+                                                dst[x*4+0] = row[x*4+2];
+                                                dst[x*4+1] = row[x*4+1];
+                                                dst[x*4+2] = row[x*4+0];
+                                                dst[x*4+3] = 255;
+                                            }
+                                        }
+                                        VideoPlayer::instance().push_frame_rgba(g_mac_vid_rgba.data(), w, h);
+                                    }
+                                    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+                                    CVPixelBufferRelease(pb);
+                                }
+                            }
+                            float pos = static_cast<float>(CMTimeGetSeconds(g_mac_vid_player.currentTime));
+                            double durD = CMTimeGetSeconds(cur.duration);
+                            bool isLive = isnan(durD) || isinf(durD) || durD <= 0.0;
+                            float dur = isLive ? 0.0f : static_cast<float>(durD);
+                            CGSize ps = cur.presentationSize;
+                            if (!isLive && dur > 0.1f && pos >= dur - 0.05f && g_mac_vid_looping.load()) {
+                                [g_mac_vid_player seekToTime:kCMTimeZero];
+                                [g_mac_vid_player play];
+                            }
+                            VideoPlayer::instance().update_playback_metrics(
+                                g_mac_vid_player.rate > 0.01f, cur.playbackBufferEmpty, isLive,
+                                isnan(pos) ? 0.0f : pos, dur, dur,
+                                static_cast<uint32_t>(std::max(0.0, ps.width)),
+                                static_cast<uint32_t>(std::max(0.0, ps.height)), 60.0f);
+                        }
+                    });
+                    dispatch_resume(g_mac_vid_timer);
+                }
+            });
+        },
+        .set_playing = [](bool p) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!g_mac_vid_player) return;
+                if (p) { [g_mac_vid_player play]; g_mac_vid_player.rate = g_mac_vid_rate.load(); }
+                else { [g_mac_vid_player pause]; }
+            });
+        },
+        .seek = [](float sec) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (g_mac_vid_player) [g_mac_vid_player seekToTime:CMTimeMakeWithSeconds(sec, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+            });
+        },
+        .set_volume = [](float v) { dispatch_async(dispatch_get_main_queue(), ^{ if (g_mac_vid_player) g_mac_vid_player.volume = v; }); },
+        .set_muted = [](bool m) { dispatch_async(dispatch_get_main_queue(), ^{ if (g_mac_vid_player) g_mac_vid_player.muted = m; }); },
+        .set_looping = [](bool l) { g_mac_vid_looping.store(l); },
+        .set_playback_rate = [](float r) {
+            g_mac_vid_rate.store(r);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (g_mac_vid_player && g_mac_vid_player.rate > 0.01f) g_mac_vid_player.rate = r;
+            });
+        },
+        .stop = []() {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (g_mac_vid_timer) { dispatch_source_cancel(g_mac_vid_timer); g_mac_vid_timer = nil; }
+                if (g_mac_vid_player) { [g_mac_vid_player pause]; g_mac_vid_player = nil; }
+                g_mac_vid_output = nil;
+            });
         }
     });
 

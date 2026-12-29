@@ -561,7 +561,7 @@ int cmd_create(const fs::path& sdk_root, const std::vector<std::string>& args) {
         auto bridge_src = sdk_root / "packages" / "foundation" / "android" / "java" / "com" / "pixelzero" / "bridge";
         auto bridge_dst = app_dir / "android" / "java" / "com" / "pixelzero" / "bridge";
         std::error_code ec;
-        for (const char* jf : {"Pixel0ImeBridge.java", "Pixel0NativeBridge.java", "Pixel0FileProvider.java", "Pixel0PickerActivity.java"}) {
+        for (const char* jf : {"Pixel0ImeBridge.java", "Pixel0NativeBridge.java", "Pixel0FileProvider.java", "Pixel0PickerActivity.java", "Pixel0VideoBridge.java"}) {
             if (fs::exists(bridge_src / jf, ec)) {
                 fs::create_directories(bridge_dst, ec);
                 fs::copy_file(bridge_src / jf, bridge_dst / jf, fs::copy_options::overwrite_existing, ec);
