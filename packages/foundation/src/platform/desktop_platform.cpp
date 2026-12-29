@@ -407,7 +407,7 @@ void DesktopApplication::wire_window_events() {
                 SoftKeyboard::delete_forward();
                 widget_tree_dirty_ = true;
             } else if (ke.key == 257 || ke.key == 335) { // Enter
-                SoftKeyboard::submit();
+                SoftKeyboard::commit_text("\n");
                 widget_tree_dirty_ = true;
             } else if (ke.key == 263) { // Left
                 SoftKeyboard::move_cursor_left(shift);
