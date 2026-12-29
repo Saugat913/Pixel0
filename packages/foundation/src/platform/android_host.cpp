@@ -1347,6 +1347,41 @@ bool launch_android_picker_activity(ANativeActivity* act, const char* method_nam
     return launched;
 }
 
+bool call_android_file_bridge(ANativeActivity* act, const char* method_name, const std::string& path) {
+    if (!act || !act->vm || !act->clazz || path.empty()) return false;
+    ScopedJniEnv jni(act->vm);
+    JNIEnv* env = jni.env;
+    if (!env) return false;
+    bool ok = false;
+    jclass ctx_cls = env->GetObjectClass(act->clazz);
+    jmethodID get_cl = env->GetMethodID(ctx_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jobject cl = get_cl ? env->CallObjectMethod(act->clazz, get_cl) : nullptr;
+    if (cl && !env->ExceptionCheck()) {
+        jclass cl_cls = env->GetObjectClass(cl);
+        jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+        jstring cname = env->NewStringUTF("com.pixelzero.bridge.Pixel0NativeBridge");
+        auto cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, cname));
+        env->DeleteLocalRef(cname);
+        if (env->ExceptionCheck()) { env->ExceptionClear(); cls = nullptr; }
+        if (cls) {
+            jmethodID mid = env->GetStaticMethodID(cls, method_name, "(Landroid/content/Context;Ljava/lang/String;)Z");
+            if (mid && !env->ExceptionCheck()) {
+                jstring jpath = env->NewStringUTF(path.c_str());
+                jboolean res = env->CallStaticBooleanMethod(cls, mid, act->clazz, jpath);
+                ok = (!env->ExceptionCheck() && res == JNI_TRUE);
+                env->DeleteLocalRef(jpath);
+            }
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(cls);
+        }
+        env->DeleteLocalRef(cl_cls);
+        env->DeleteLocalRef(cl);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(ctx_cls);
+    return ok;
+}
+
 bool show_android_notification(ANativeActivity* act, const std::string& id, const std::string& title, const std::string& body) {
     if (!act || !act->vm || !act->clazz) return false;
     ScopedJniEnv jni(act->vm);
@@ -1832,6 +1867,19 @@ struct AndroidHost {
                     : Status::Unsupported("Android notification bridge not bundled");
             }
         });
+
+        native::FileSystem::set_open_handlers(
+            [this](const std::string& path) -> Status {
+                return call_android_file_bridge(activity, "openFile", path)
+                    ? Status::Ok()
+                    : Status::Internal("Could not open file on Android");
+            },
+            [this](const std::string& path) -> Status {
+                return call_android_file_bridge(activity, "revealInExplorer", path)
+                    ? Status::Ok()
+                    : Status::Internal("Could not open folder on Android");
+            }
+        );
 
         if (auto entry = registered_app_entry()) {
             entry(app);

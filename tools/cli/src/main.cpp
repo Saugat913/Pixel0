@@ -544,16 +544,23 @@ int cmd_create(const fs::path& sdk_root, const std::vector<std::string>& args) {
         "                <category android:name=\"android.intent.category.LAUNCHER\" />\n"
         "            </intent-filter>\n"
         "        </activity>\n"
+        "        <provider\n"
+        "            android:name=\"com.pixelzero.bridge.Pixel0FileProvider\"\n"
+        "            android:authorities=\"com.pixelzero." + app_name + ".fileprovider\"\n"
+        "            android:exported=\"false\"\n"
+        "            android:grantUriPermissions=\"true\" />\n"
         "    </application>\n"
         "</manifest>\n");
 
     {
-        auto ime_src = sdk_root / "packages" / "foundation" / "android" / "java" / "com" / "pixelzero" / "bridge" / "Pixel0ImeBridge.java";
-        auto ime_dst = app_dir / "android" / "java" / "com" / "pixelzero" / "bridge" / "Pixel0ImeBridge.java";
+        auto bridge_src = sdk_root / "packages" / "foundation" / "android" / "java" / "com" / "pixelzero" / "bridge";
+        auto bridge_dst = app_dir / "android" / "java" / "com" / "pixelzero" / "bridge";
         std::error_code ec;
-        if (fs::exists(ime_src, ec)) {
-            fs::create_directories(ime_dst.parent_path(), ec);
-            fs::copy_file(ime_src, ime_dst, fs::copy_options::overwrite_existing, ec);
+        for (const char* jf : {"Pixel0ImeBridge.java", "Pixel0NativeBridge.java", "Pixel0FileProvider.java"}) {
+            if (fs::exists(bridge_src / jf, ec)) {
+                fs::create_directories(bridge_dst, ec);
+                fs::copy_file(bridge_src / jf, bridge_dst / jf, fs::copy_options::overwrite_existing, ec);
+            }
         }
     }
 
