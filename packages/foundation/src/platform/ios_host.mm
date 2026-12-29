@@ -1562,12 +1562,29 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
     SoftKeyboard::set_platform_handlers(
         [weakImeSelf, applyIosCursor]() {
             std::string curStd = SoftKeyboard::current_text();
+            auto cfg = SoftKeyboard::current_config();
             NSString* cur = std_to_ns(curStd);
             size_t curU16 = SoftKeyboard::utf8_to_utf16_index(curStd, curStd.size());
             void (^doOpen)(void) = ^{
                 PixelZeroMetalViewController* s = weakImeSelf;
                 if (!s || !s->_imeField) return;
                 s->_imeSuppress = YES;
+                s->_imeField.secureTextEntry = (cfg.input_type == TextInputType::Password) ? YES : NO;
+                switch (cfg.input_type) {
+                    case TextInputType::Number:  s->_imeField.keyboardType = UIKeyboardTypeNumberPad; break;
+                    case TextInputType::Decimal: s->_imeField.keyboardType = UIKeyboardTypeDecimalPad; break;
+                    case TextInputType::Phone:   s->_imeField.keyboardType = UIKeyboardTypePhonePad; break;
+                    case TextInputType::Email:   s->_imeField.keyboardType = UIKeyboardTypeEmailAddress; break;
+                    case TextInputType::Url:     s->_imeField.keyboardType = UIKeyboardTypeURL; break;
+                    default:                     s->_imeField.keyboardType = UIKeyboardTypeDefault; break;
+                }
+                switch (cfg.action) {
+                    case TextInputAction::Search: s->_imeField.returnKeyType = UIReturnKeySearch; break;
+                    case TextInputAction::Go:     s->_imeField.returnKeyType = UIReturnKeyGo; break;
+                    case TextInputAction::Send:   s->_imeField.returnKeyType = UIReturnKeySend; break;
+                    case TextInputAction::Next:   s->_imeField.returnKeyType = UIReturnKeyNext; break;
+                    default:                      s->_imeField.returnKeyType = UIReturnKeyDone; break;
+                }
                 s->_imeField.text = cur ? cur : @"";
                 applyIosCursor(s->_imeField, curU16);
                 s->_imeSuppress = NO;

@@ -9,6 +9,31 @@
 
 namespace pixelzero {
 
+enum class TextInputType : uint8_t {
+    Text      = 0,
+    Multiline = 1,
+    Number    = 2,
+    Decimal   = 3,
+    Phone     = 4,
+    Email     = 5,
+    Url       = 6,
+    Password  = 7,
+};
+
+enum class TextInputAction : uint8_t {
+    Done   = 0,
+    Search = 1,
+    Go     = 2,
+    Send   = 3,
+    Next   = 4,
+};
+
+struct TextInputConfig {
+    TextInputType input_type = TextInputType::Text;
+    TextInputAction action = TextInputAction::Done;
+    bool autocorrect = false;
+};
+
 struct TextSelection {
     size_t base = 0;
     size_t extent = 0;
@@ -145,15 +170,26 @@ public:
         return i;
     }
 
-    static void focus(std::string key, std::string initial_text, TextCallback on_changed, TextCallback on_submit = {}) {
+    static void focus(std::string key, std::string initial_text, TextCallback on_changed,
+                      TextCallback on_submit = {},
+                      TextInputConfig config = {},
+                      std::function<void()> on_focus_enter = {},
+                      std::function<void()> on_focus_exit = {}) {
         std::function<void()> show_fn_copy;
+        std::function<void()> prev_exit_cb;
+        std::function<void()> enter_cb;
         {
             std::lock_guard<std::mutex> lk(mu());
             auto& s = state();
             const bool same_field = s.active && !key.empty() && s.focused_key == key;
+            if (!same_field && s.active && s.on_focus_exit) {
+                prev_exit_cb = std::move(s.on_focus_exit);
+            }
             s.focused_key = std::move(key);
             s.on_changed = std::move(on_changed);
             s.on_submit = std::move(on_submit);
+            s.config = config;
+            s.on_focus_exit = std::move(on_focus_exit);
             if (same_field) {
                 show_fn_copy = s.show_fn;
             } else {
@@ -161,14 +197,18 @@ public:
                 s.cursor_pos = s.text.size();
                 s.selection_anchor = s.cursor_pos;
                 s.active = true;
+                enter_cb = std::move(on_focus_enter);
                 show_fn_copy = s.show_fn;
             }
         }
+        if (prev_exit_cb) prev_exit_cb();
+        if (enter_cb) enter_cb();
         if (show_fn_copy) show_fn_copy();
     }
 
     static void unfocus() {
         std::function<void()> hide_fn_copy;
+        std::function<void()> exit_cb;
         {
             std::lock_guard<std::mutex> lk(mu());
             auto& s = state();
@@ -179,9 +219,58 @@ public:
             s.selection_anchor = 0;
             s.on_changed = nullptr;
             s.on_submit = nullptr;
+            exit_cb = std::move(s.on_focus_exit);
             hide_fn_copy = s.hide_fn;
         }
+        if (exit_cb) exit_cb();
         if (hide_fn_copy) hide_fn_copy();
+    }
+
+    static TextInputConfig current_config() noexcept {
+        std::lock_guard<std::mutex> lk(mu());
+        return state().config;
+    }
+
+    static void set_selection_from_utf16(int u16_start, int u16_end) {
+        std::lock_guard<std::mutex> lk(mu());
+        auto& s = state();
+        if (!s.active) return;
+        size_t a = utf16_to_utf8_index(s.text, static_cast<size_t>(std::max(0, u16_start)));
+        size_t b = utf16_to_utf8_index(s.text, static_cast<size_t>(std::max(0, u16_end)));
+        s.selection_anchor = std::min(a, s.text.size());
+        s.cursor_pos = std::min(b, s.text.size());
+    }
+
+    static void select_word_at(size_t byte_pos) {
+        std::function<void(size_t)> cfn;
+        size_t u16_pos = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu());
+            auto& s = state();
+            if (!s.active || s.text.empty()) return;
+            size_t p = std::min(byte_pos, s.text.size());
+            auto is_word = [](char c) {
+                unsigned char u = static_cast<unsigned char>(c);
+                return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
+                       (u >= '0' && u <= '9') || u == '_' || u >= 0x80;
+            };
+            size_t start = p;
+            size_t end = p;
+            if (p < s.text.size() && is_word(s.text[p])) {
+                while (start > 0 && is_word(s.text[start - 1])) --start;
+                while (end < s.text.size() && is_word(s.text[end])) ++end;
+            } else if (p > 0 && is_word(s.text[p - 1])) {
+                while (start > 0 && is_word(s.text[start - 1])) --start;
+            } else {
+                start = 0;
+                end = s.text.size();
+            }
+            s.selection_anchor = start;
+            s.cursor_pos = end;
+            u16_pos = utf8_to_utf16_index(s.text, s.cursor_pos);
+            cfn = s.cursor_fn;
+        }
+        if (cfn) cfn(u16_pos);
     }
 
     static bool is_active() noexcept {
@@ -527,8 +616,10 @@ private:
         std::string text{};
         size_t cursor_pos = 0;
         size_t selection_anchor = 0;
+        TextInputConfig config{};
         TextCallback on_changed{};
         TextCallback on_submit{};
+        std::function<void()> on_focus_exit{};
         std::function<void()> show_fn{};
         std::function<void()> hide_fn{};
         std::function<void(size_t)> cursor_fn{};

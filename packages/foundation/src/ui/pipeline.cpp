@@ -1762,6 +1762,69 @@ void UiPipeline::build_frame_into(uint32_t viewport_w, uint32_t viewport_h, Fram
     if (root_.is_valid()) {
         auto t0 = std::chrono::steady_clock::now();
         layout_node(root_, BoxConstraints::tight(static_cast<float>(viewport_w), static_cast<float>(viewport_h)), {0.0f, 0.0f});
+
+        // Framework-level Flutter-style Scrollable.ensureVisible for focused TextField:
+        // Whenever the soft keyboard is visible, automatically scroll the enclosing vertical
+        // ScrollView/ListView so the focused TextField is NEVER hidden beneath the keyboard!
+        if (SoftKeyboard::is_active() && PlatformInsets::get().keyboard_height > 1.0f) {
+            ElementId focused_id{};
+            std::function<void(ElementId)> find_focused = [&](ElementId cur) {
+                if (focused_id.is_valid() || !cur.is_valid()) return;
+                auto r = elements_.get(cur);
+                if (!r.has_value()) return;
+                const auto* n = r.value();
+                if ((n->widget.kind == WidgetKind::TextField || n->widget.kind == WidgetKind::TextArea) &&
+                    SoftKeyboard::is_focused(n->widget.key)) {
+                    focused_id = cur;
+                    return;
+                }
+                for (ElementId c : n->children) find_focused(c);
+            };
+            find_focused(root_);
+
+            if (focused_id.is_valid()) {
+                auto fr = elements_.get(focused_id);
+                if (fr.has_value()) {
+                    const Rect tf_rect = fr.value()->layout_rect;
+                    ElementId anc = fr.value()->parent;
+                    while (anc.is_valid()) {
+                        auto ar = elements_.get(anc);
+                        if (!ar.has_value()) break;
+                        auto* sv = ar.value();
+                        if ((sv->widget.kind == WidgetKind::ScrollView || sv->widget.kind == WidgetKind::ListView) &&
+                            !sv->widget.scroll_horizontal) {
+                            const float kb_margin = 20.0f;
+                            const float vis_bottom = sv->layout_rect.bottom() - kb_margin;
+                            const float vis_top = sv->layout_rect.y + 12.0f;
+                            float delta = 0.0f;
+                            if (tf_rect.bottom() > vis_bottom) {
+                                delta = tf_rect.bottom() - vis_bottom;
+                            } else if (tf_rect.y < vis_top) {
+                                delta = tf_rect.y - vis_top;
+                            }
+                            if (std::abs(delta) > 0.5f) {
+                                float max_s = std::max(0.0f, sv->max_scroll_extent);
+                                float new_s = std::clamp(sv->live_scroll_offset + delta, 0.0f, max_s);
+                                float applied = new_s - sv->live_scroll_offset;
+                                if (std::abs(applied) > 0.5f) {
+                                    sv->live_scroll_offset = new_s;
+                                    sv->scroll_velocity = 0.0f;
+                                    if (!sv->widget.key.empty()) {
+                                        persisted_scroll_offsets_[sv->widget.key] = new_s;
+                                    }
+                                    for (ElementId ch : sv->children) {
+                                        shift_subtree(ch, 0.0f, -applied);
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        anc = sv->parent;
+                    }
+                }
+            }
+        }
+
         auto t1 = std::chrono::steady_clock::now();
         // Root viewport frustum clip enables game-engine occlusion & frustum culling across the entire tree!
         paint_node(root_, snap, 0, Rect{0.0f, 0.0f, static_cast<float>(viewport_w), static_cast<float>(viewport_h)});
@@ -1963,42 +2026,65 @@ void UiPipeline::dispatch_pointer(const PointerEvent& ev) {
         reorder_hold_sec_ = 0.0f;
         last_slide_idx_ = -1;
 
-        // 0) TextField IME focus management: focus tapped TextField, or unfocus if tapped elsewhere
+        // 0) TextField IME focus management: focus tapped TextField, tap-to-cursor, double-tap word select,
+        //    or unfocus (hiding keyboard & firing on_focus_exit) if tapped elsewhere.
+        auto hit_test_tf_byte = [&](const ElementNode* tnode, float px) -> size_t {
+            const auto& tw = tnode->widget;
+            std::string cur_txt = SoftKeyboard::current_text();
+            if (cur_txt.empty() || !default_font_.is_valid()) return 0;
+            float text_left = tnode->layout_rect.x + tw.padding.left;
+            if (tw.leading_icon.is_valid()) text_left += 18.0f + 10.0f;
+            float max_w = std::max(1.0f, tnode->layout_rect.right() - tw.padding.right - text_left);
+            auto measure_pref = [&](size_t byte_end) -> float {
+                std::string p = tw.secure ? std::string(byte_end, '*') : cur_txt.substr(0, byte_end);
+                if (p.empty()) return 0.0f;
+                auto sh = text_engine_.shape_and_rasterize_cached(default_font_, p, 15);
+                return sh.has_value() ? sh.value()->total_width : 0.0f;
+            };
+            float cur_cx = measure_pref(SoftKeyboard::cursor_pos());
+            float scroll_x = (cur_cx > max_w - 6.0f) ? (cur_cx - (max_w - 6.0f)) : 0.0f;
+            float rel_x = (px - text_left) + scroll_x;
+            size_t best_byte = 0;
+            float best_dist = std::abs(rel_x);
+            size_t byte_i = 0;
+            while (byte_i < cur_txt.size()) {
+                unsigned char c = static_cast<unsigned char>(cur_txt[byte_i]);
+                size_t adv = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0 ? 2 : ((c & 0xF0) == 0xE0 ? 3 : 4));
+                byte_i = std::min(cur_txt.size(), byte_i + adv);
+                float pw = measure_pref(byte_i);
+                float d = std::abs(rel_x - pw);
+                if (d <= best_dist) {
+                    best_dist = d;
+                    best_byte = byte_i;
+                }
+            }
+            return best_byte;
+        };
+
         ElementId tf_hit = find_innermost(ev.x, ev.y, [](const ElementNode& n) {
             return n.widget.kind == WidgetKind::TextField || n.widget.kind == WidgetKind::TextArea;
         });
+        active_textfield_id_ = ElementId{};
         if (tf_hit.is_valid()) {
             if (auto res = elements_.get(tf_hit); res.has_value()) {
                 auto* tnode = res.value();
                 const auto& tw = tnode->widget;
                 const bool was_focused = SoftKeyboard::is_focused(tw.key);
-                SoftKeyboard::focus(tw.key, tw.text, tw.on_text_changed, tw.on_text_submit);
-                // Tap-to-position cursor at exact character under finger!
-                std::string cur_txt = SoftKeyboard::current_text();
-                if (!cur_txt.empty() && default_font_.is_valid()) {
-                    float text_left = tnode->layout_rect.x + tw.padding.left;
-                    if (tw.leading_icon.is_valid()) text_left += 18.0f + 10.0f;
-                    float rel_x = ev.x - text_left;
-                    size_t best_byte = 0;
-                    float best_dist = std::abs(rel_x);
-                    size_t byte_i = 0;
-                    while (byte_i < cur_txt.size()) {
-                        unsigned char c = static_cast<unsigned char>(cur_txt[byte_i]);
-                        size_t adv = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0 ? 2 : ((c & 0xF0) == 0xE0 ? 3 : 4));
-                        byte_i = std::min(cur_txt.size(), byte_i + adv);
-                        std::string pref = tw.secure ? std::string(byte_i, '*') : cur_txt.substr(0, byte_i);
-                        auto psh = text_engine_.shape_and_rasterize_cached(default_font_, pref, 15);
-                        float pw = psh.has_value() ? psh.value()->total_width : 0.0f;
-                        float d = std::abs(rel_x - pw);
-                        if (d <= best_dist) {
-                            best_dist = d;
-                            best_byte = byte_i;
-                        }
-                    }
-                    SoftKeyboard::set_cursor(best_byte, true);
-                } else if (!was_focused) {
-                    SoftKeyboard::set_cursor(0, true);
+                TextInputConfig cfg{tw.keyboard_type, tw.text_input_action, false};
+                SoftKeyboard::focus(tw.key, tw.text, tw.on_text_changed, tw.on_text_submit,
+                                    cfg, tw.on_focus_enter, tw.on_focus_exit);
+                size_t best_byte = hit_test_tf_byte(tnode, ev.x);
+                const bool is_double_tap = (was_focused && last_tf_tap_id_ == tf_hit &&
+                                            ev.timestamp_ms >= last_tf_tap_ms_ &&
+                                            (ev.timestamp_ms - last_tf_tap_ms_) <= 360);
+                last_tf_tap_id_ = tf_hit;
+                last_tf_tap_ms_ = ev.timestamp_ms;
+                if (is_double_tap) {
+                    SoftKeyboard::select_word_at(best_byte);
+                } else {
+                    SoftKeyboard::set_cursor(best_byte, true, false);
                 }
+                active_textfield_id_ = tf_hit;
                 tnode->dirty |= DirtyNeedsPaint;
             }
         } else if (SoftKeyboard::is_active()) {
@@ -2198,6 +2284,45 @@ void UiPipeline::dispatch_pointer(const PointerEvent& ev) {
             if (pointer_dragged_) return;
         }
 
+        // Native horizontal drag-to-select inside focused TextField!
+        if (active_textfield_id_.is_valid() && std::abs(ev.x - pointer_down_x_) > 8.0f &&
+            std::abs(ev.x - pointer_down_x_) > std::abs(ev.y - pointer_down_y_)) {
+            if (auto res = elements_.get(active_textfield_id_); res.has_value()) {
+                auto* tnode = res.value();
+                const auto& tw = tnode->widget;
+                std::string cur_txt = SoftKeyboard::current_text();
+                if (!cur_txt.empty() && default_font_.is_valid()) {
+                    float text_left = tnode->layout_rect.x + tw.padding.left;
+                    if (tw.leading_icon.is_valid()) text_left += 18.0f + 10.0f;
+                    float max_w = std::max(1.0f, tnode->layout_rect.right() - tw.padding.right - text_left);
+                    auto measure_pref = [&](size_t byte_end) -> float {
+                        std::string p = tw.secure ? std::string(byte_end, '*') : cur_txt.substr(0, byte_end);
+                        if (p.empty()) return 0.0f;
+                        auto sh = text_engine_.shape_and_rasterize_cached(default_font_, p, 15);
+                        return sh.has_value() ? sh.value()->total_width : 0.0f;
+                    };
+                    float cur_cx = measure_pref(SoftKeyboard::cursor_pos());
+                    float scroll_x = (cur_cx > max_w - 6.0f) ? (cur_cx - (max_w - 6.0f)) : 0.0f;
+                    float rel_x = (ev.x - text_left) + scroll_x;
+                    size_t best_byte = 0;
+                    float best_dist = std::abs(rel_x);
+                    size_t byte_i = 0;
+                    while (byte_i < cur_txt.size()) {
+                        unsigned char c = static_cast<unsigned char>(cur_txt[byte_i]);
+                        size_t adv = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0 ? 2 : ((c & 0xF0) == 0xE0 ? 3 : 4));
+                        byte_i = std::min(cur_txt.size(), byte_i + adv);
+                        float pw = measure_pref(byte_i);
+                        float d = std::abs(rel_x - pw);
+                        if (d <= best_dist) { best_dist = d; best_byte = byte_i; }
+                    }
+                    SoftKeyboard::set_cursor(best_byte, true, /*extend_selection=*/true);
+                    tnode->dirty |= DirtyNeedsPaint;
+                }
+            }
+            pointer_dragged_ = true;
+            return;
+        }
+
         float dist = std::hypot(ev.x - pointer_down_x_, ev.y - pointer_down_y_);
         if (!pointer_dragged_ && dist > 8.0f) {
             pointer_dragged_ = true;
@@ -2269,6 +2394,7 @@ void UiPipeline::dispatch_pointer(const PointerEvent& ev) {
         last_pointer_y_ = ev.y;
         last_pointer_ms_ = ev.timestamp_ms;
     } else if (ev.type == PointerEventType::Up || ev.type == PointerEventType::Cancel) {
+        active_textfield_id_ = ElementId{};
         if (active_reorder_id_.is_valid()) {
             ElementId rid = active_reorder_id_;
             ElementId lid = active_reorder_list_id_;

@@ -156,6 +156,10 @@ struct Widget {
     std::function<void()> on_reorder_end{};
     std::function<void(const std::string&)> on_text_changed{};
     std::function<void(const std::string&)> on_text_submit{};
+    TextInputType keyboard_type = TextInputType::Text;
+    TextInputAction text_input_action = TextInputAction::Done;
+    std::function<void()> on_focus_enter{};
+    std::function<void()> on_focus_exit{};
     std::vector<Widget> children;
 };
 
@@ -323,9 +327,13 @@ struct TextFieldProps {
     bool multiline = false;
     bool secure = false;
     bool focused = false;
+    TextInputType keyboard_type = TextInputType::Text;
+    TextInputAction text_input_action = TextInputAction::Done;
     std::function<void()> on_tap{};
     std::function<void(const std::string&)> on_changed{};
     std::function<void(const std::string&)> on_submit{};
+    std::function<void()> on_focus_enter{};
+    std::function<void()> on_focus_exit{};
 };
 
 struct ScrollProps {
@@ -865,6 +873,11 @@ inline Widget Scaffold(ScaffoldProps p) {
 
 inline Widget TextField(TextFieldProps p) {
     bool is_focused = p.focused || SoftKeyboard::is_focused(p.key);
+    TextInputType resolved_type = p.keyboard_type;
+    if (resolved_type == TextInputType::Text) {
+        if (p.secure) resolved_type = TextInputType::Password;
+        else if (p.multiline) resolved_type = TextInputType::Multiline;
+    }
     return Widget{
         .kind = p.multiline ? WidgetKind::TextArea : WidgetKind::TextField,
         .key = std::move(p.key),
@@ -881,7 +894,11 @@ inline Widget TextField(TextFieldProps p) {
         .leading_icon = p.leading_icon,
         .gestures = GestureCallbacks{.on_tap = std::move(p.on_tap)},
         .on_text_changed = std::move(p.on_changed),
-        .on_text_submit = std::move(p.on_submit)
+        .on_text_submit = std::move(p.on_submit),
+        .keyboard_type = resolved_type,
+        .text_input_action = p.text_input_action,
+        .on_focus_enter = std::move(p.on_focus_enter),
+        .on_focus_exit = std::move(p.on_focus_exit)
     };
 }
 
@@ -1271,6 +1288,9 @@ private:
     ElementId active_slide_id_{};
     ElementId active_sheet_id_{};
     ElementId active_scroll_id_{};
+    ElementId active_textfield_id_{};
+    ElementId last_tf_tap_id_{};
+    uint64_t last_tf_tap_ms_ = 0;
     ElementId active_reorder_id_{};
     ElementId active_reorder_list_id_{};
     ElementId active_reorder_item_id_{};

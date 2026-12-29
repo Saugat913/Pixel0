@@ -25,6 +25,7 @@ public final class Pixel0ImeBridge {
 
     public static native void nativeOnImeText(String text);
     public static native void nativeOnImeCursor(int cursorPos);
+    public static native void nativeOnImeSelection(int selStart, int selEnd);
     public static native void nativeOnImeSubmit();
     public static native void nativeOnKeyboardHeight(int heightPx);
     public static native void nativeOnSafeInsets(int leftPx, int topPx, int rightPx, int bottomPx);
@@ -87,7 +88,8 @@ public final class Pixel0ImeBridge {
             super.onSelectionChanged(selStart, selEnd);
             if (!sSuppressCallback && selStart >= 0) {
                 try {
-                    nativeOnImeCursor(selStart);
+                    nativeOnImeSelection(selStart, Math.max(selStart, selEnd));
+                    nativeOnImeCursor(selEnd >= 0 ? selEnd : selStart);
                 } catch (Throwable ignored) {}
             }
         }
@@ -152,13 +154,50 @@ public final class Pixel0ImeBridge {
         return et;
     }
 
+    private static int mapInputType(int inputTypeCode) {
+        switch (inputTypeCode) {
+            case 1: return InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+            case 2: return InputType.TYPE_CLASS_NUMBER;
+            case 3: return InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL;
+            case 4: return InputType.TYPE_CLASS_PHONE;
+            case 5: return InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            case 6: return InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            case 7: return InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            default: return InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+        }
+    }
+
+    private static int mapImeAction(int actionCode) {
+        switch (actionCode) {
+            case 1: return EditorInfo.IME_ACTION_SEARCH | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+            case 2: return EditorInfo.IME_ACTION_GO | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+            case 3: return EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+            case 4: return EditorInfo.IME_ACTION_NEXT | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+            default: return EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+        }
+    }
+
     public static void showKeyboard(final Activity activity, final String initialText) {
+        showKeyboard(activity, initialText, 0, 0);
+    }
+
+    public static void showKeyboard(final Activity activity, final String initialText, final int inputTypeCode, final int imeActionCode) {
         if (activity == null) return;
         activity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 try {
                     final EditText et = ensureEditText(activity);
+                    int desiredType = mapInputType(inputTypeCode);
+                    int desiredAction = mapImeAction(imeActionCode);
+                    boolean typeChanged = (et.getInputType() != desiredType) || (et.getImeOptions() != desiredAction);
+                    if (typeChanged) {
+                        sSuppressCallback = true;
+                        et.setSingleLine(inputTypeCode != 1);
+                        et.setInputType(desiredType);
+                        et.setImeOptions(desiredAction);
+                        sSuppressCallback = false;
+                    }
                     String safe = initialText != null ? initialText : "";
                     String cur = et.getText() != null ? et.getText().toString() : "";
                     if (!et.hasFocus() || !cur.equals(safe)) {
@@ -176,6 +215,7 @@ public final class Pixel0ImeBridge {
                                 et.requestFocus();
                                 InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
                                 if (imm != null) {
+                                    if (typeChanged) imm.restartInput(et);
                                     imm.showSoftInput(et, InputMethodManager.SHOW_IMPLICIT);
                                 }
                                 if (Build.VERSION.SDK_INT >= 30) {

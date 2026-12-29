@@ -1077,11 +1077,25 @@ static void JNICALL pz_native_on_ime_text(JNIEnv* env, jclass /*clazz*/, jstring
     wake_looper_thread();
 }
 
+static bool g_ime_has_sel = false;
+static int g_ime_sel_start = -1;
+static int g_ime_sel_end = -1;
+
 static void JNICALL pz_native_on_ime_cursor(JNIEnv* /*env*/, jclass /*clazz*/, jint cursor_pos) {
     {
         std::lock_guard<std::mutex> lk(g_ime_mu);
         g_ime_cursor = static_cast<int>(cursor_pos);
         g_ime_has_cursor = true;
+    }
+    wake_looper_thread();
+}
+
+static void JNICALL pz_native_on_ime_selection(JNIEnv* /*env*/, jclass /*clazz*/, jint sel_start, jint sel_end) {
+    {
+        std::lock_guard<std::mutex> lk(g_ime_mu);
+        g_ime_sel_start = static_cast<int>(sel_start);
+        g_ime_sel_end = static_cast<int>(sel_end);
+        g_ime_has_sel = true;
     }
     wake_looper_thread();
 }
@@ -1131,6 +1145,43 @@ static jclass load_android_ime_bridge_class(JNIEnv* env, jobject cl, jmethodID l
         if (cls) return cls;
     }
     return nullptr;
+}
+
+static void call_java_ime_show(ANativeActivity* act, const std::string& initial_text, int input_type, int ime_action) {
+    if (!act || !act->vm || !act->clazz) return;
+    ScopedJniEnv jni(act->vm);
+    JNIEnv* env = jni.env;
+    if (!env) return;
+    jclass ctx_cls = env->GetObjectClass(act->clazz);
+    jmethodID get_cl = env->GetMethodID(ctx_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jobject cl = get_cl ? env->CallObjectMethod(act->clazz, get_cl) : nullptr;
+    if (cl && !env->ExceptionCheck()) {
+        jclass cl_cls = env->GetObjectClass(cl);
+        jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+        jclass cls = load_android_ime_bridge_class(env, cl, load_cls);
+        if (cls && !env->ExceptionCheck()) {
+            jmethodID mid = env->GetStaticMethodID(cls, "showKeyboard", "(Landroid/app/Activity;Ljava/lang/String;II)V");
+            if (mid && !env->ExceptionCheck()) {
+                jstring jtxt = env->NewStringUTF(initial_text.c_str());
+                env->CallStaticVoidMethod(cls, mid, act->clazz, jtxt, static_cast<jint>(input_type), static_cast<jint>(ime_action));
+                env->DeleteLocalRef(jtxt);
+            } else {
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                jmethodID fallback = env->GetStaticMethodID(cls, "showKeyboard", "(Landroid/app/Activity;Ljava/lang/String;)V");
+                if (fallback && !env->ExceptionCheck()) {
+                    jstring jtxt = env->NewStringUTF(initial_text.c_str());
+                    env->CallStaticVoidMethod(cls, fallback, act->clazz, jtxt);
+                    env->DeleteLocalRef(jtxt);
+                }
+            }
+            env->DeleteLocalRef(cls);
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cl_cls);
+        env->DeleteLocalRef(cl);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(ctx_cls);
 }
 
 static void call_java_ime_bridge(ANativeActivity* act, const char* method, const char* sig, const std::string* arg_str = nullptr) {
@@ -2033,7 +2084,8 @@ struct AndroidHost {
             [this]() {
                 if (activity) {
                     std::string cur = SoftKeyboard::current_text();
-                    call_java_ime_bridge(activity, "showKeyboard", "(Landroid/app/Activity;Ljava/lang/String;)V", &cur);
+                    auto cfg = SoftKeyboard::current_config();
+                    call_java_ime_show(activity, cur, static_cast<int>(cfg.input_type), static_cast<int>(cfg.action));
                 }
             },
             [this]() {
@@ -2192,11 +2244,12 @@ struct AndroidHost {
                             static const JNINativeMethod kImeMethods[] = {
                                 {"nativeOnImeText", "(Ljava/lang/String;)V", reinterpret_cast<void*>(&pz_native_on_ime_text)},
                                 {"nativeOnImeCursor", "(I)V", reinterpret_cast<void*>(&pz_native_on_ime_cursor)},
+                                {"nativeOnImeSelection", "(II)V", reinterpret_cast<void*>(&pz_native_on_ime_selection)},
                                 {"nativeOnImeSubmit", "()V", reinterpret_cast<void*>(&pz_native_on_ime_submit)},
                                 {"nativeOnKeyboardHeight", "(I)V", reinterpret_cast<void*>(&pz_native_on_keyboard_height)},
                                 {"nativeOnSafeInsets", "(IIII)V", reinterpret_cast<void*>(&pz_native_on_safe_insets)}
                             };
-                            env->RegisterNatives(ime_cls, kImeMethods, 5);
+                            env->RegisterNatives(ime_cls, kImeMethods, 6);
                             if (env->ExceptionCheck()) env->ExceptionClear();
                             jmethodID inst_mid = env->GetStaticMethodID(ime_cls, "install", "(Landroid/app/Activity;)V");
                             if (inst_mid && !env->ExceptionCheck()) {
@@ -2375,9 +2428,9 @@ int on_tick_fd(int fd, int /*events*/, void* data) {
     auto* host = static_cast<AndroidHost*>(data);
     if (!host) return 1;
 
-    bool has_text = false, has_cursor = false, do_submit = false, has_kb = false, has_safe = false;
+    bool has_text = false, has_cursor = false, has_sel = false, do_submit = false, has_kb = false, has_safe = false;
     std::string new_text;
-    int new_cursor = -1;
+    int new_cursor = -1, sel_s = -1, sel_e = -1;
     int kb_px = 0, sl = 0, st = 0, sr = 0, sb = 0;
     {
         std::lock_guard<std::mutex> lk(g_ime_mu);
@@ -2385,6 +2438,7 @@ int on_tick_fd(int fd, int /*events*/, void* data) {
         if (g_ime_has_safe) { has_safe = true; sl = g_ime_safe_l; st = g_ime_safe_t; sr = g_ime_safe_r; sb = g_ime_safe_b; g_ime_has_safe = false; }
         if (g_ime_has_text) { has_text = true; new_text = std::move(g_ime_text); g_ime_has_text = false; }
         if (g_ime_has_cursor) { has_cursor = true; new_cursor = g_ime_cursor; g_ime_has_cursor = false; }
+        if (g_ime_has_sel) { has_sel = true; sel_s = g_ime_sel_start; sel_e = g_ime_sel_end; g_ime_has_sel = false; }
         if (g_ime_submit) { do_submit = true; g_ime_submit = false; }
     }
     if (has_safe) {
@@ -2407,13 +2461,15 @@ int on_tick_fd(int fd, int /*events*/, void* data) {
     }
     if (has_text) {
         SoftKeyboard::set_text_and_cursor(std::move(new_text), has_cursor ? new_cursor : -1);
+    } else if (has_sel && sel_s != sel_e) {
+        SoftKeyboard::set_selection_from_utf16(sel_s, sel_e);
     } else if (has_cursor) {
         SoftKeyboard::set_cursor_from_utf16(new_cursor);
     }
     if (do_submit) {
         SoftKeyboard::submit();
     }
-    if (has_safe || has_kb || has_text || has_cursor || do_submit) {
+    if (has_safe || has_kb || has_text || has_cursor || has_sel || do_submit) {
         host->widget_tree_dirty.store(true, std::memory_order_release);
         host->mark_dirty(true);
     }
