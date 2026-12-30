@@ -138,7 +138,10 @@ public:
 
         uint32_t fi = cur_frame_;
         VkResult wr = vkWaitForFences(device_, 1, &in_flight_[fi], VK_TRUE, 200'000'000ULL);
-        if (wr != VK_SUCCESS) return false;
+        if (wr != VK_SUCCESS) {
+            std::fprintf(stderr, "[pixelzero vulkan] vkWaitForFences failed: %d\n", static_cast<int>(wr));
+            return false;
+        }
 
         uint32_t img_idx = 0;
         VkResult acq = vkAcquireNextImageKHR(device_, swapchain_, 100'000'000ULL, img_avail_[fi], VK_NULL_HANDLE, &img_idx);
@@ -148,9 +151,11 @@ public:
             }
             return false;
         }
-        if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) return false;
+        if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
+            std::fprintf(stderr, "[pixelzero vulkan] vkAcquireNextImageKHR failed: %d\n", static_cast<int>(acq));
+            return false;
+        }
 
-        vkResetFences(device_, 1, &in_flight_[fi]);
         vkResetCommandBuffer(cmd_bufs_[fi], 0);
 
         // Build vertex geometry on CPU into persistent scratch vector
@@ -240,7 +245,12 @@ public:
         si.pCommandBuffers = &cb;
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &render_done_[fi];
-        if (vkQueueSubmit(queue_, 1, &si, in_flight_[fi]) != VK_SUCCESS) return false;
+        vkResetFences(device_, 1, &in_flight_[fi]);
+        VkResult sub = vkQueueSubmit(queue_, 1, &si, in_flight_[fi]);
+        if (sub != VK_SUCCESS) {
+            std::fprintf(stderr, "[pixelzero vulkan] vkQueueSubmit failed: %d\n", static_cast<int>(sub));
+            return false;
+        }
 
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1;
@@ -253,6 +263,8 @@ public:
             if (window_ && window_->framebuffer_width() > 0 && window_->framebuffer_height() > 0) {
                 resize(window_->framebuffer_width(), window_->framebuffer_height(), dpr_);
             }
+        } else if (pr != VK_SUCCESS) {
+            std::fprintf(stderr, "[pixelzero vulkan] vkQueuePresentKHR failed: %d\n", static_cast<int>(pr));
         }
 
         cur_frame_ = (cur_frame_ + 1) % kMaxFrames;
