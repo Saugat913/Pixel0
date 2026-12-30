@@ -65,12 +65,12 @@ One shared C++23 application codebase compiles natively across all five targets:
 
 Want to see what full cross-platform apps built with Pixel0 look like? Check out our official Pixel0 tech demos:
 
-### [Pixel0Music](https://github.com/sudarshan0sharma/Pixel0Music)
-- **Repository**: [github.com/sudarshan0sharma/Pixel0Music](https://github.com/sudarshan0sharma/Pixel0Music)
+### [Pixel0Music](https://github.com/Saugat913/Pixel0Music)
+- **Repository**: [github.com/Saugat913/Pixel0Music](https://github.com/Saugat913/Pixel0Music)
 - **What it showcases**: One shared C++23 media application running natively on Android (Vulkan), iOS (Metal), Windows (Vulkan + WASAPI), macOS (Metal + AVFoundation), and Linux (Vulkan) with a sub-10 MB footprint, custom traffic-light desktop chrome, native system tray menu, live audio output device switching, synchronized lyrics, and a local SQLite3 library.
 
-### [Infinity](https://github.com/sudarshan0sharma/Infinity)
-- **Repository**: [github.com/sudarshan0sharma/Infinity](https://github.com/sudarshan0sharma/Infinity)
+### [Infinity](https://github.com/Saugat913/Infinity)
+- **Repository**: [github.com/Saugat913/Infinity](https://github.com/Saugat913/Infinity)
 - **What it showcases**: Zero-cloud local network file sharing across Windows, macOS, Linux, Android, and iOS from one C++23 codebase (~2.3 MB on macOS/iOS, ~6.7 MB on Windows/Android), featuring multi-NIC LAN discovery, parallel multi-stream TCP transfers, Group Sharing lobby & fan-out, native OS Share Sheets (Windows 11 Share Target, macOS Share Extension, iOS Document Types, Android `ACTION_SEND`), drag-and-drop, and UUID device trust.
 
 ---
