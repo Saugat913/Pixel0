@@ -741,6 +741,9 @@ int cmd_build(const fs::path& sdk_root, const std::vector<std::string>& args) {
     } else {
         cfg << " -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++";
     }
+    if (!sdk_root.empty() && fs::exists(sdk_root / "CMakeLists.txt")) {
+        cfg << " -DPIXELZERO_SDK_DIR=\"" << sdk_root.generic_string() << "\"";
+    }
     cfg << " -DCMAKE_BUILD_TYPE=" << build_type;
 
     std::cout << "[pixelzero build] platform=" << platform
@@ -749,10 +752,10 @@ int cmd_build(const fs::path& sdk_root, const std::vector<std::string>& args) {
               << (release_bundle ? " releaseBundle=true" : "") << "\n";
 
     int rc = std::system(cfg.str().c_str());
-    if (rc != 0) return rc;
+    if (rc != 0) return 1;
 
     std::string bcmd = "cmake --build \"" + build_dir.generic_string() + "\"";
-    return std::system(bcmd.c_str());
+    return std::system(bcmd.c_str()) == 0 ? 0 : 1;
 }
 
 int cmd_run(const fs::path& sdk_root, const std::vector<std::string>& args) {
@@ -772,6 +775,30 @@ int cmd_run(const fs::path& sdk_root, const std::vector<std::string>& args) {
     std::cout << "[pixelzero run] Launching on " << platform << " (device=" << device << ")\n";
     if (profiler) {
         std::cout << "[profiler] Frame budget: 8.33ms (120Hz adaptive) | Idle: 0 FPS | Layout: <0.4ms | Draw calls: batched SDF\n";
+    }
+
+    if (platform == "linux" || platform == "macos" || platform == "windows") {
+        fs::path out_dir = fs::current_path() / "builds" / "debug" / platform;
+        fs::path exe_path;
+        if (fs::exists(out_dir) && fs::is_directory(out_dir)) {
+            for (const auto& entry : fs::directory_iterator(out_dir)) {
+                if (entry.is_regular_file()) {
+                    auto perms = entry.status().permissions();
+                    bool is_exec = (perms & fs::perms::owner_exec) != fs::perms::none;
+                    if (is_exec || entry.path().extension() == ".exe") {
+                        exe_path = entry.path();
+                        break;
+                    }
+                }
+            }
+        }
+        if (exe_path.empty()) {
+            std::cerr << "Error: no runnable executable found in " << out_dir.generic_string() << "\n";
+            return 1;
+        }
+        std::cout << "[pixelzero run] Executable: " << exe_path.generic_string() << "\n";
+        std::string rcmd = "\"" + exe_path.generic_string() + "\"";
+        return std::system(rcmd.c_str()) == 0 ? 0 : 1;
     }
     return 0;
 }
