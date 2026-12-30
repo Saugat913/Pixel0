@@ -182,6 +182,13 @@ if(NOT ANDROID AND NOT IOS)
     elseif(UNIX)
       find_package(Vulkan QUIET)
       list(APPEND _PZ_DESKTOP_SRCS src/platform/desktop_linux_ext.cpp)
+      if(GLFW_BUILD_WAYLAND)
+        list(APPEND _PZ_DESKTOP_DEFS PIXELZERO_LINUX_WAYLAND=1)
+      endif()
+      if(GLFW_BUILD_X11)
+        list(APPEND _PZ_DESKTOP_DEFS PIXELZERO_LINUX_X11=1)
+      endif()
+      list(APPEND _PZ_DESKTOP_LIBS pthread m dl)
       if(Vulkan_FOUND)
         list(APPEND _PZ_DESKTOP_SRCS src/render/vulkan_desktop_gpu.cpp)
         list(APPEND _PZ_DESKTOP_DEFS PIXELZERO_DESKTOP_VULKAN=1)
@@ -192,6 +199,7 @@ if(NOT ANDROID AND NOT IOS)
     add_library(pixelzero_desktop_host OBJECT ${_PZ_DESKTOP_SRCS})
     target_include_directories(pixelzero_desktop_host PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/include"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../../vendor/miniaudio"
       "${_SHADER_OUT_DIR}"
     )
     target_compile_definitions(pixelzero_desktop_host PUBLIC ${_PZ_DESKTOP_DEFS})

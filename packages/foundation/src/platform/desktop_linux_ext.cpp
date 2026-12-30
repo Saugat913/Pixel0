@@ -12,6 +12,17 @@
 #include <GLFW/glfw3.h>
 #include <GLFW/glfw3native.h>
 
+// X11 headers pollute the global namespace with macros that collide with PixelZero enums/types.
+#undef Status
+#undef Success
+#undef None
+#undef Bool
+#undef True
+#undef False
+#undef Font
+
+#include "pixelzero/foundation/assets/cache_manager.hpp"
+#include "pixelzero/foundation/audio/audio_player.hpp"
 #include "pixelzero/foundation/platform/native_modules.hpp"
 #include "pixelzero/foundation/video/video_player.hpp"
 
@@ -22,11 +33,21 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
+
+#define MINIAUDIO_IMPLEMENTATION
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wpedantic"
+#include "miniaudio.h"
+#pragma GCC diagnostic pop
 
 namespace pixelzero::platform {
 
@@ -60,10 +81,146 @@ bool run_capture(const std::string& cmd, std::string& out) {
     return rc == 0;
 }
 
+HttpRawResponse linux_http_request(const std::string& url,
+                                   const std::vector<std::string>& headers,
+                                   const std::string* post_body,
+                                   int timeout_s) {
+    HttpRawResponse resp;
+    if (url.empty() || !has_tool("curl")) return resp;
+
+    static std::atomic<uint64_t> seq{0};
+    const uint64_t id = ++seq;
+    const std::string hdr_path = "/tmp/pz_hdr_" + std::to_string(id) + ".txt";
+    const std::string body_path = "/tmp/pz_body_" + std::to_string(id) + ".bin";
+
+    std::ostringstream cmd;
+    cmd << "curl -sS -L --max-time " << std::max(1, timeout_s)
+        << " -D " << sh_quote(hdr_path);
+    for (const auto& h : headers) {
+        if (!h.empty()) cmd << " -H " << sh_quote(h);
+    }
+    if (post_body) {
+        std::ofstream ofs(body_path, std::ios::binary | std::ios::trunc);
+        ofs.write(post_body->data(), static_cast<std::streamsize>(post_body->size()));
+        ofs.close();
+        cmd << " --data-binary @" << sh_quote(body_path);
+    }
+    cmd << " " << sh_quote(url);
+
+    FILE* p = popen(cmd.str().c_str(), "r");
+    if (p) {
+        char buf[4096];
+        while (size_t n = std::fread(buf, 1, sizeof(buf), p)) {
+            resp.body.append(buf, n);
+        }
+        pclose(p);
+    }
+
+    std::ifstream hfs(hdr_path);
+    std::string line;
+    while (std::getline(hfs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("HTTP/", 0) == 0) {
+            auto sp = line.find(' ');
+            if (sp != std::string::npos) {
+                resp.status = std::atoi(line.c_str() + sp + 1);
+            }
+        } else if (line.size() > 11 &&
+                   strncasecmp(line.c_str(), "set-cookie:", 11) == 0) {
+            std::string val = line.substr(11);
+            auto first = val.find_first_not_of(" \t");
+            if (first != std::string::npos) resp.set_cookies.push_back(val.substr(first));
+        }
+    }
+    hfs.close();
+
+    std::remove(hdr_path.c_str());
+    if (post_body) std::remove(body_path.c_str());
+    return resp;
+}
+
+std::optional<DecodedImage> linux_decode_image_rgba(const std::string& path) {
+    if (path.empty() || !has_tool("ffmpeg")) return std::nullopt;
+
+    std::string cmd = "ffmpeg -v error -i " + sh_quote(path) +
+                      " -frames:v 1 -f image2pipe -vcodec pam - 2>/dev/null";
+    FILE* p = popen(cmd.c_str(), "r");
+    if (!p) return std::nullopt;
+
+    std::string data;
+    char buf[8192];
+    while (size_t n = std::fread(buf, 1, sizeof(buf), p)) {
+        data.append(buf, n);
+    }
+    int rc = pclose(p);
+    if (rc != 0 || data.size() < 16 || data.rfind("P7\n", 0) != 0) return std::nullopt;
+
+    size_t hdr_end = data.find("\nENDHDR\n");
+    if (hdr_end == std::string::npos) return std::nullopt;
+
+    uint32_t w = 0, h = 0, depth = 0, maxval = 255;
+    std::istringstream iss(data.substr(3, hdr_end - 3));
+    std::string key;
+    while (iss >> key) {
+        if (key == "WIDTH") iss >> w;
+        else if (key == "HEIGHT") iss >> h;
+        else if (key == "DEPTH") iss >> depth;
+        else if (key == "MAXVAL") iss >> maxval;
+        else {
+            std::string rest;
+            std::getline(iss, rest);
+        }
+    }
+    if (w == 0 || h == 0 || w > 4096 || h > 4096 || maxval == 0) return std::nullopt;
+
+    size_t px_offset = hdr_end + 8; // strlen("\nENDHDR\n")
+    size_t expected = static_cast<size_t>(w) * h * depth;
+    if (depth < 1 || depth > 4 || data.size() < px_offset + expected) return std::nullopt;
+
+    DecodedImage img{};
+    img.width = w;
+    img.height = h;
+    img.rgba.resize(static_cast<size_t>(w) * h * 4);
+    const unsigned char* src = reinterpret_cast<const unsigned char*>(data.data() + px_offset);
+    for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i) {
+        unsigned char r = 0, g = 0, b = 0, a = 255;
+        if (depth == 1) { r = g = b = src[i]; }
+        else if (depth == 2) { r = g = b = src[i * 2]; a = src[i * 2 + 1]; }
+        else if (depth == 3) { r = src[i * 3]; g = src[i * 3 + 1]; b = src[i * 3 + 2]; }
+        else { r = src[i * 4]; g = src[i * 4 + 1]; b = src[i * 4 + 2]; a = src[i * 4 + 3]; }
+        img.rgba[i * 4 + 0] = r;
+        img.rgba[i * 4 + 1] = g;
+        img.rgba[i * 4 + 2] = b;
+        img.rgba[i * 4 + 3] = a;
+    }
+    detail::detect_content_crop(img);
+    return img;
+}
+
 void init_linux_native_bridges_once() {
     static bool done = false;
     if (done) return;
     done = true;
+
+    CacheManager::instance().set_image_decoder(linux_decode_image_rgba);
+
+    std::string cdir = CacheManager::instance().cache_dir();
+    if (cdir.empty()) cdir = native::FileSystem::app_cache_dir();
+    CacheManager::instance().configure(
+        cdir,
+        [](const std::string& url, const std::string& dst) -> bool {
+            auto r = linux_http_request(url, {"User-Agent: Mozilla/5.0 (X11; Linux x86_64)"}, nullptr, 15);
+            if (r.status < 200 || r.status >= 300 || r.body.empty()) return false;
+            std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
+            if (!ofs) return false;
+            ofs.write(r.body.data(), static_cast<std::streamsize>(r.body.size()));
+            return ofs.good();
+        },
+        [](const std::string& url) -> std::string {
+            auto r = linux_http_request(url, {"User-Agent: Mozilla/5.0 (X11; Linux x86_64)"}, nullptr, 15);
+            return (r.status >= 200 && r.status < 300) ? r.body : std::string{};
+        },
+        linux_http_request);
 
     native::UrlLauncher::set_handler([](const std::string& url) -> Status {
         if (url.empty()) return Status::InvalidArgument("Empty URL");
@@ -306,6 +463,179 @@ void init_linux_native_bridges_once() {
         .stop = []() { LinuxVideoEngine::instance().stop(); },
         .dispose = []() { LinuxVideoEngine::instance().stop(); }
     });
+
+    class LinuxAudioEngine {
+    public:
+        static LinuxAudioEngine& instance() {
+            static LinuxAudioEngine inst;
+            return inst;
+        }
+
+        ~LinuxAudioEngine() {
+            shutdown();
+        }
+
+        void load(const std::string& url, float duration_sec) {
+            uint64_t gen = ++gen_;
+            stop_sound();
+            duration_sec_ = duration_sec;
+            if (url.empty()) return;
+
+            const bool is_remote = (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0);
+            if (!is_remote) {
+                play_local_file(url, gen);
+                return;
+            }
+
+            std::thread([this, url, gen]() {
+                std::string tmp_path = "/tmp/pz_audio_" + std::to_string(gen) + ".bin";
+                auto r = linux_http_request(url, {"User-Agent: Mozilla/5.0 (X11; Linux x86_64)"}, nullptr, 180);
+                if (gen != gen_.load() || r.status < 200 || r.status >= 300 || r.body.empty()) {
+                    if (gen == gen_.load()) AudioPlayer::instance().set_buffering(false);
+                    return;
+                }
+                std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+                if (!ofs) return;
+                ofs.write(r.body.data(), static_cast<std::streamsize>(r.body.size()));
+                ofs.close();
+                if (gen != gen_.load()) {
+                    std::remove(tmp_path.c_str());
+                    return;
+                }
+                play_local_file(tmp_path, gen, true);
+            }).detach();
+        }
+
+        void set_playing(bool playing) {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!sound_ready_) return;
+            if (playing) {
+                ma_sound_start(&sound_);
+            } else {
+                ma_sound_stop(&sound_);
+            }
+            AudioPlayer::instance().sync_native_state(-1.0f, duration_sec_, playing);
+        }
+
+        void seek(float sec) {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!sound_ready_) return;
+            ma_uint32 sr = ma_engine_get_sample_rate(&engine_);
+            if (sr == 0) sr = 48000;
+            ma_uint64 frame = static_cast<ma_uint64>(std::max(0.0f, sec) * static_cast<float>(sr));
+            ma_sound_seek_to_pcm_frame(&sound_, frame);
+        }
+
+        void shutdown() {
+            stop_sound();
+            std::lock_guard<std::mutex> lock(mu_);
+            if (engine_ready_) {
+                ma_engine_uninit(&engine_);
+                engine_ready_ = false;
+            }
+        }
+
+    private:
+        bool ensure_engine_locked() {
+            if (engine_ready_) return true;
+            if (ma_engine_init(nullptr, &engine_) == MA_SUCCESS) {
+                engine_ready_ = true;
+                return true;
+            }
+            return false;
+        }
+
+        void stop_sound() {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (sound_ready_) {
+                ma_sound_stop(&sound_);
+                ma_sound_uninit(&sound_);
+                sound_ready_ = false;
+            }
+            if (!temp_file_.empty()) {
+                std::remove(temp_file_.c_str());
+                temp_file_.clear();
+            }
+        }
+
+        void play_local_file(const std::string& path, uint64_t gen, bool is_temp = false) {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (gen != gen_.load()) {
+                if (is_temp) std::remove(path.c_str());
+                return;
+            }
+            if (!ensure_engine_locked()) {
+                if (is_temp) std::remove(path.c_str());
+                return;
+            }
+            if (sound_ready_) {
+                ma_sound_stop(&sound_);
+                ma_sound_uninit(&sound_);
+                sound_ready_ = false;
+            }
+            if (!temp_file_.empty()) {
+                std::remove(temp_file_.c_str());
+                temp_file_.clear();
+            }
+            ma_result mr = ma_sound_init_from_file(&engine_, path.c_str(), MA_SOUND_FLAG_STREAM, nullptr, nullptr, &sound_);
+            std::string active_path = path;
+            std::string wav_path;
+            if (mr != MA_SUCCESS && has_tool("ffmpeg")) {
+                wav_path = path + ".wav";
+                std::string fcmd = "ffmpeg -y -v error -i " + sh_quote(path) +
+                                   " -vn -acodec pcm_s16le -ar 48000 -ac 2 " + sh_quote(wav_path) + " 2>/dev/null";
+                if (std::system(fcmd.c_str()) == 0) {
+                    mr = ma_sound_init_from_file(&engine_, wav_path.c_str(), MA_SOUND_FLAG_STREAM, nullptr, nullptr, &sound_);
+                    if (mr == MA_SUCCESS) {
+                        if (is_temp) std::remove(path.c_str());
+                        active_path = wav_path;
+                    } else {
+                        std::remove(wav_path.c_str());
+                    }
+                }
+            }
+            if (mr == MA_SUCCESS) {
+                sound_ready_ = true;
+                if (is_temp || !wav_path.empty()) temp_file_ = active_path;
+                ma_sound_start(&sound_);
+                float dur = duration_sec_;
+                ma_uint64 len_frames = 0;
+                if (ma_sound_get_length_in_pcm_frames(&sound_, &len_frames) == MA_SUCCESS && len_frames > 0) {
+                    ma_uint32 sr = ma_engine_get_sample_rate(&engine_);
+                    if (sr > 0) dur = static_cast<float>(len_frames) / static_cast<float>(sr);
+                }
+                duration_sec_ = dur;
+                AudioPlayer::instance().sync_native_state(0.0f, dur, true);
+            } else {
+                std::fprintf(stderr, "[pixelzero audio] miniaudio failed to decode %s (err=%d)\n", path.c_str(), static_cast<int>(mr));
+                if (is_temp) std::remove(path.c_str());
+                AudioPlayer::instance().set_buffering(false);
+            }
+        }
+
+        std::mutex mu_;
+        std::atomic<uint64_t> gen_{0};
+        ma_engine engine_{};
+        ma_sound sound_{};
+        bool engine_ready_ = false;
+        bool sound_ready_ = false;
+        std::string temp_file_;
+        float duration_sec_ = 0.0f;
+    };
+
+    AudioPlayer::instance().set_platform_bridge(
+        [](const std::string& stream_url, const MediaMetadata& meta) {
+            LinuxAudioEngine::instance().load(stream_url, meta.duration_sec);
+        },
+        [](bool playing) {
+            LinuxAudioEngine::instance().set_playing(playing);
+        },
+        [](float seek_sec) {
+            LinuxAudioEngine::instance().seek(seek_sec);
+        },
+        [](const MediaMetadata&, const PlaybackState&) {
+            // Optional MPRIS integration
+        });
 }
 } // namespace
 
