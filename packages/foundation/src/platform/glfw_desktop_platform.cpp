@@ -755,6 +755,10 @@ Status GLFWRuntime::initialize() {
             }
         }
 #endif
+#if defined(__linux__) && defined(GLFW_WAYLAND_LIBDECOR)
+        // Avoid libdecor-gtk/Pango colliding with PixelZero's vendored FreeType/HarfBuzz symbols.
+        glfwInitHint(GLFW_WAYLAND_LIBDECOR, GLFW_WAYLAND_DISABLE_LIBDECOR);
+#endif
         if (glfwInit() != GLFW_TRUE) {
             return Status::Internal("glfwInit() failed (no display or GLFW backend unavailable)");
         }
