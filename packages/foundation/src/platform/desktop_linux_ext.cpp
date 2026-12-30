@@ -49,6 +49,15 @@
 #include "miniaudio.h"
 #pragma GCC diagnostic pop
 
+#if defined(PIXELZERO_LINUX_LIBAV)
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/opt.h>
+#include <libswresample/swresample.h>
+}
+#endif
+
 namespace pixelzero::platform {
 
 namespace {
@@ -475,157 +484,261 @@ void init_linux_native_bridges_once() {
             shutdown();
         }
 
-        void load(const std::string& url, float duration_sec) {
+        void load(const std::string& url, float duration_sec, const std::string& user_agent = {}) {
             uint64_t gen = ++gen_;
-            stop_sound();
-            duration_sec_ = duration_sec;
+            stop_stream();
             if (url.empty()) return;
 
-            const bool is_remote = (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0);
-            if (!is_remote) {
-                play_local_file(url, gen);
-                return;
-            }
+            url_ = url;
+            duration_sec_ = duration_sec;
+            user_agent_ = user_agent.empty() ? "Mozilla/5.0 (X11; Linux x86_64)" : user_agent;
+            position_sec_.store(0.0f);
+            playing_.store(true);
 
-            std::thread([this, url, gen]() {
-                std::string tmp_path = "/tmp/pz_audio_" + std::to_string(gen) + ".bin";
-                auto r = linux_http_request(url, {"User-Agent: Mozilla/5.0 (X11; Linux x86_64)"}, nullptr, 180);
-                if (gen != gen_.load() || r.status < 200 || r.status >= 300 || r.body.empty()) {
-                    if (gen == gen_.load()) AudioPlayer::instance().set_buffering(false);
-                    return;
-                }
-                std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-                if (!ofs) return;
-                ofs.write(r.body.data(), static_cast<std::streamsize>(r.body.size()));
-                ofs.close();
-                if (gen != gen_.load()) {
-                    std::remove(tmp_path.c_str());
-                    return;
-                }
-                play_local_file(tmp_path, gen, true);
-            }).detach();
+            start_stream_at(0.0f, gen);
         }
 
         void set_playing(bool playing) {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (!sound_ready_) return;
-            if (playing) {
-                ma_sound_start(&sound_);
-            } else {
-                ma_sound_stop(&sound_);
-            }
-            AudioPlayer::instance().sync_native_state(-1.0f, duration_sec_, playing);
+            playing_.store(playing);
+            AudioPlayer::instance().sync_native_state(position_sec_.load(), duration_sec_, playing);
         }
 
         void seek(float sec) {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (!sound_ready_) return;
-            ma_uint32 sr = ma_engine_get_sample_rate(&engine_);
-            if (sr == 0) sr = 48000;
-            ma_uint64 frame = static_cast<ma_uint64>(std::max(0.0f, sec) * static_cast<float>(sr));
-            ma_sound_seek_to_pcm_frame(&sound_, frame);
+            float target = std::max(0.0f, sec);
+            position_sec_.store(target);
+            if (url_.empty()) return;
+            uint64_t gen = ++gen_;
+            stop_stream();
+            playing_.store(true);
+            start_stream_at(target, gen);
         }
 
         void shutdown() {
-            stop_sound();
-            std::lock_guard<std::mutex> lock(mu_);
-            if (engine_ready_) {
-                ma_engine_uninit(&engine_);
-                engine_ready_ = false;
-            }
+            ++gen_;
+            stop_stream();
         }
 
     private:
-        bool ensure_engine_locked() {
-            if (engine_ready_) return true;
-            if (ma_engine_init(nullptr, &engine_) == MA_SUCCESS) {
-                engine_ready_ = true;
-                return true;
-            }
-            return false;
-        }
-
-        void stop_sound() {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (sound_ready_) {
-                ma_sound_stop(&sound_);
-                ma_sound_uninit(&sound_);
-                sound_ready_ = false;
-            }
-            if (!temp_file_.empty()) {
-                std::remove(temp_file_.c_str());
-                temp_file_.clear();
-            }
-        }
-
-        void play_local_file(const std::string& path, uint64_t gen, bool is_temp = false) {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (gen != gen_.load()) {
-                if (is_temp) std::remove(path.c_str());
+        static void audio_callback(ma_device* dev, void* output, const void*, ma_uint32 frame_count) {
+            auto* self = static_cast<LinuxAudioEngine*>(dev->pUserData);
+            auto* out = static_cast<int16_t*>(output);
+            const size_t samples = static_cast<size_t>(frame_count) * 2;
+            if (!self || !self->playing_.load(std::memory_order_relaxed)) {
+                std::memset(out, 0, samples * sizeof(int16_t));
                 return;
             }
-            if (!ensure_engine_locked()) {
-                if (is_temp) std::remove(path.c_str());
-                return;
-            }
-            if (sound_ready_) {
-                ma_sound_stop(&sound_);
-                ma_sound_uninit(&sound_);
-                sound_ready_ = false;
-            }
-            if (!temp_file_.empty()) {
-                std::remove(temp_file_.c_str());
-                temp_file_.clear();
-            }
-            ma_result mr = ma_sound_init_from_file(&engine_, path.c_str(), MA_SOUND_FLAG_STREAM, nullptr, nullptr, &sound_);
-            std::string active_path = path;
-            std::string wav_path;
-            if (mr != MA_SUCCESS && has_tool("ffmpeg")) {
-                wav_path = path + ".wav";
-                std::string fcmd = "ffmpeg -y -v error -i " + sh_quote(path) +
-                                   " -vn -acodec pcm_s16le -ar 48000 -ac 2 " + sh_quote(wav_path) + " 2>/dev/null";
-                if (std::system(fcmd.c_str()) == 0) {
-                    mr = ma_sound_init_from_file(&engine_, wav_path.c_str(), MA_SOUND_FLAG_STREAM, nullptr, nullptr, &sound_);
-                    if (mr == MA_SUCCESS) {
-                        if (is_temp) std::remove(path.c_str());
-                        active_path = wav_path;
-                    } else {
-                        std::remove(wav_path.c_str());
+            const float vol = std::clamp(AudioPlayer::instance().state().volume, 0.0f, 1.0f);
+            const size_t bytes_needed = samples * sizeof(int16_t);
+            std::lock_guard<std::mutex> lock(self->rb_mu_);
+            size_t avail = self->rb_.size() - self->rb_read_;
+            size_t to_copy = std::min(bytes_needed, avail);
+            if (to_copy > 0) {
+                std::memcpy(out, self->rb_.data() + self->rb_read_, to_copy);
+                if (vol < 0.999f) {
+                    size_t copied_samples = to_copy / sizeof(int16_t);
+                    for (size_t i = 0; i < copied_samples; ++i) {
+                        out[i] = static_cast<int16_t>(static_cast<float>(out[i]) * vol);
                     }
                 }
-            }
-            if (mr == MA_SUCCESS) {
-                sound_ready_ = true;
-                if (is_temp || !wav_path.empty()) temp_file_ = active_path;
-                ma_sound_start(&sound_);
-                float dur = duration_sec_;
-                ma_uint64 len_frames = 0;
-                if (ma_sound_get_length_in_pcm_frames(&sound_, &len_frames) == MA_SUCCESS && len_frames > 0) {
-                    ma_uint32 sr = ma_engine_get_sample_rate(&engine_);
-                    if (sr > 0) dur = static_cast<float>(len_frames) / static_cast<float>(sr);
+                self->rb_read_ += to_copy;
+                if (self->rb_read_ > 65536 && self->rb_read_ * 2 >= self->rb_.size()) {
+                    self->rb_.erase(self->rb_.begin(), self->rb_.begin() + static_cast<std::ptrdiff_t>(self->rb_read_));
+                    self->rb_read_ = 0;
                 }
-                duration_sec_ = dur;
-                AudioPlayer::instance().sync_native_state(0.0f, dur, true);
-            } else {
-                std::fprintf(stderr, "[pixelzero audio] miniaudio failed to decode %s (err=%d)\n", path.c_str(), static_cast<int>(mr));
-                if (is_temp) std::remove(path.c_str());
-                AudioPlayer::instance().set_buffering(false);
+                float frames_played = static_cast<float>(to_copy) / static_cast<float>(2 * sizeof(int16_t));
+                self->position_sec_.store(self->position_sec_.load() + frames_played / 48000.0f);
+            }
+            if (to_copy < bytes_needed) {
+                std::memset(reinterpret_cast<uint8_t*>(out) + to_copy, 0, bytes_needed - to_copy);
             }
         }
 
-        std::mutex mu_;
+        void stop_stream() {
+            stop_flag_.store(true);
+            {
+                std::lock_guard<std::mutex> lock(dev_mu_);
+                if (device_ready_) {
+                    ma_device_uninit(&device_);
+                    device_ready_ = false;
+                }
+            }
+            if (reader_thread_.joinable()) {
+                // Never block the UI thread waiting on a stalled ffmpeg fread().
+                reader_thread_.detach();
+            }
+            std::lock_guard<std::mutex> lock(rb_mu_);
+            rb_.clear();
+            rb_read_ = 0;
+        }
+
+        void start_stream_at(float start_sec, uint64_t gen) {
+#if !defined(PIXELZERO_LINUX_LIBAV)
+            (void)start_sec; (void)gen;
+            AudioPlayer::instance().set_buffering(false);
+            return;
+#else
+            stop_flag_.store(false);
+            std::string url = url_;
+            std::string ua = user_agent_;
+            float dur = duration_sec_;
+            const bool is_remote = (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0);
+
+            reader_thread_ = std::thread([this, url, ua, start_sec, dur, is_remote, gen]() {
+                {
+                    std::lock_guard<std::mutex> lock(dev_mu_);
+                    if (gen != gen_.load()) return;
+                    if (!device_ready_) {
+                        ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
+                        cfg.playback.format = ma_format_s16;
+                        cfg.playback.channels = 2;
+                        cfg.sampleRate = 48000;
+                        cfg.dataCallback = audio_callback;
+                        cfg.pUserData = this;
+                        if (ma_device_init(nullptr, &cfg, &device_) != MA_SUCCESS) {
+                            AudioPlayer::instance().set_buffering(false);
+                            return;
+                        }
+                        device_ready_ = true;
+                    }
+                }
+
+                AVFormatContext* fmt = nullptr;
+                AVDictionary* opts = nullptr;
+                if (is_remote) {
+                    av_dict_set(&opts, "user_agent", ua.c_str(), 0);
+                    av_dict_set(&opts, "reconnect", "1", 0);
+                    av_dict_set(&opts, "reconnect_streamed", "1", 0);
+                }
+                if (avformat_open_input(&fmt, url.c_str(), nullptr, &opts) != 0) {
+                    av_dict_free(&opts);
+                    if (gen == gen_.load()) AudioPlayer::instance().set_buffering(false);
+                    return;
+                }
+                av_dict_free(&opts);
+
+                if (avformat_find_stream_info(fmt, nullptr) < 0) {
+                    avformat_close_input(&fmt);
+                    if (gen == gen_.load()) AudioPlayer::instance().set_buffering(false);
+                    return;
+                }
+
+                int stream_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+                if (stream_idx < 0) {
+                    avformat_close_input(&fmt);
+                    if (gen == gen_.load()) AudioPlayer::instance().set_buffering(false);
+                    return;
+                }
+
+                AVCodecParameters* par = fmt->streams[stream_idx]->codecpar;
+                const AVCodec* codec = avcodec_find_decoder(par->codec_id);
+                AVCodecContext* ctx = codec ? avcodec_alloc_context3(codec) : nullptr;
+                if (!ctx || avcodec_parameters_to_context(ctx, par) < 0 || avcodec_open2(ctx, codec, nullptr) < 0) {
+                    if (ctx) avcodec_free_context(&ctx);
+                    avformat_close_input(&fmt);
+                    if (gen == gen_.load()) AudioPlayer::instance().set_buffering(false);
+                    return;
+                }
+
+                if (start_sec > 0.1f) {
+                    int64_t ts = static_cast<int64_t>(start_sec * AV_TIME_BASE);
+                    av_seek_frame(fmt, -1, ts, AVSEEK_FLAG_BACKWARD);
+                    avcodec_flush_buffers(ctx);
+                }
+
+                SwrContext* swr = nullptr;
+                AVChannelLayout out_ch = AV_CHANNEL_LAYOUT_STEREO;
+                if (swr_alloc_set_opts2(&swr, &out_ch, AV_SAMPLE_FMT_S16, 48000,
+                                        &ctx->ch_layout, ctx->sample_fmt, ctx->sample_rate, 0, nullptr) < 0 ||
+                    swr_init(swr) < 0) {
+                    if (swr) swr_free(&swr);
+                    avcodec_free_context(&ctx);
+                    avformat_close_input(&fmt);
+                    if (gen == gen_.load()) AudioPlayer::instance().set_buffering(false);
+                    return;
+                }
+
+                float actual_dur = dur;
+                if (fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0) {
+                    actual_dur = static_cast<float>(fmt->duration) / static_cast<float>(AV_TIME_BASE);
+                }
+
+                AVPacket* pkt = av_packet_alloc();
+                AVFrame* frame = av_frame_alloc();
+                bool started_playback = false;
+                std::vector<uint8_t> out_buf;
+
+                while (!stop_flag_.load() && gen == gen_.load() && av_read_frame(fmt, pkt) >= 0) {
+                    if (pkt->stream_index == stream_idx && avcodec_send_packet(ctx, pkt) == 0) {
+                        while (!stop_flag_.load() && gen == gen_.load() && avcodec_receive_frame(ctx, frame) == 0) {
+                            int out_samples = swr_get_out_samples(swr, frame->nb_samples);
+                            out_buf.resize(static_cast<size_t>(std::max(0, out_samples)) * 2 * sizeof(int16_t));
+                            uint8_t* dst = out_buf.data();
+                            int converted = swr_convert(swr, &dst, out_samples,
+                                                        const_cast<const uint8_t**>(frame->data), frame->nb_samples);
+                            if (converted > 0) {
+                                size_t nbytes = static_cast<size_t>(converted) * 2 * sizeof(int16_t);
+                                {
+                                    std::lock_guard<std::mutex> lock(rb_mu_);
+                                    rb_.insert(rb_.end(), out_buf.data(), out_buf.data() + nbytes);
+                                }
+                                if (!started_playback) {
+                                    std::lock_guard<std::mutex> lock(dev_mu_);
+                                    if (gen == gen_.load() && device_ready_ && ma_device_start(&device_) == MA_SUCCESS) {
+                                        started_playback = true;
+                                        AudioPlayer::instance().sync_native_state(position_sec_.load(), actual_dur, true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    av_packet_unref(pkt);
+
+                    // Backpressure (~2s buffer max) + UI position sync
+                    while (!stop_flag_.load() && gen == gen_.load()) {
+                        if (started_playback) {
+                            AudioPlayer::instance().sync_native_position(position_sec_.load());
+                        }
+                        size_t buffered = 0;
+                        {
+                            std::lock_guard<std::mutex> lock(rb_mu_);
+                            buffered = rb_.size() - rb_read_;
+                        }
+                        if (buffered < 48000 * 4 * 2) break;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                }
+
+                av_frame_free(&frame);
+                av_packet_free(&pkt);
+                swr_free(&swr);
+                avcodec_free_context(&ctx);
+                avformat_close_input(&fmt);
+                if (!started_playback && gen == gen_.load()) {
+                    AudioPlayer::instance().set_buffering(false);
+                }
+            });
+#endif
+        }
+
+        std::mutex dev_mu_;
+        std::mutex rb_mu_;
+        std::vector<uint8_t> rb_;
+        size_t rb_read_ = 0;
         std::atomic<uint64_t> gen_{0};
-        ma_engine engine_{};
-        ma_sound sound_{};
-        bool engine_ready_ = false;
-        bool sound_ready_ = false;
-        std::string temp_file_;
+        std::atomic<bool> stop_flag_{false};
+        std::atomic<bool> playing_{false};
+        std::atomic<float> position_sec_{0.0f};
+        std::thread reader_thread_;
+        ma_device device_{};
+        bool device_ready_ = false;
+        std::string url_;
+        std::string user_agent_;
         float duration_sec_ = 0.0f;
     };
 
     AudioPlayer::instance().set_platform_bridge(
         [](const std::string& stream_url, const MediaMetadata& meta) {
-            LinuxAudioEngine::instance().load(stream_url, meta.duration_sec);
+            LinuxAudioEngine::instance().load(stream_url, meta.duration_sec, meta.user_agent);
         },
         [](bool playing) {
             LinuxAudioEngine::instance().set_playing(playing);
