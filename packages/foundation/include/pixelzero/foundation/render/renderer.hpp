@@ -53,12 +53,13 @@ public:
     virtual void shutdown() = 0;
 };
 
-// Shared AOT SPIR-V bytecode and MSL shader sources consumed by Vulkan & Metal backends.
+// Shared AOT SPIR-V bytecode, precompiled .metallib, and fallback MSL shader sources.
 struct AotShaders {
     [[nodiscard]] static std::span<const uint32_t> ui_quad_vert_spv() noexcept;
     [[nodiscard]] static std::span<const uint32_t> ui_quad_frag_spv() noexcept;
     [[nodiscard]] static std::span<const uint32_t> liquid_glass_vert_spv() noexcept;
     [[nodiscard]] static std::span<const uint32_t> liquid_glass_frag_spv() noexcept;
+    [[nodiscard]] static std::span<const uint8_t> shared_metallib() noexcept;
     [[nodiscard]] static std::string_view shared_metal_msl() noexcept;
 };
 

@@ -123,7 +123,7 @@ int main() {
     auto nested2 = resolve_effective_glass(frosted, {}, 2);
     assert(nested2.mode == GlassMode::None);
 
-    // 4) Shared AOT Shaders (SPIR-V + MSL)
+    // 4) Shared AOT Shaders (SPIR-V + MSL / .metallib) + Impeller Pipeline Precompilation & Warmup
     assert(AotShaders::shared_metal_msl().find("uiQuadFragment") != std::string_view::npos);
     assert(AotShaders::shared_metal_msl().find("liquidGlassFragment") != std::string_view::npos);
 #if defined(PIXELZERO_HAS_AOT_SPIRV) && PIXELZERO_HAS_AOT_SPIRV
@@ -132,8 +132,17 @@ int main() {
     assert(!AotShaders::liquid_glass_vert_spv().empty());
     assert(!AotShaders::liquid_glass_frag_spv().empty());
 #endif
+#if defined(PIXELZERO_HAS_AOT_METALLIB) && PIXELZERO_HAS_AOT_METALLIB
+    assert(!AotShaders::shared_metallib().empty());
+#endif
+    assert(kAllPipelineVariants.size() == 4);
+    assert(kUiQuadBlendModes.size() == 3);
 
-    // 5) Unified IRenderer contract validation
+    FrameSnapshot warmup_snap = build_shader_warmup_snapshot(64, 64);
+    assert(warmup_snap.commands.size() == 5);
+    assert(!warmup_snap.glass_regions.empty());
+
+    // 5) Unified IRenderer contract validation + warmup verification
     HeadlessRenderer tri_renderer(QuadTopology::Triangles6, true);
     assert(!tri_renderer.is_ready());
     assert(!tri_renderer.initialize(SurfaceHandle{nullptr, 0, 0, 1.0f}).ok());
@@ -141,6 +150,13 @@ int main() {
 
     assert(tri_renderer.initialize(SurfaceHandle{nullptr, 780, 1688, 2.0f}).ok());
     assert(tri_renderer.is_ready());
+    assert(tri_renderer.warmup_stats().warmup_executed);
+    assert(tri_renderer.warmup_stats().variants_precompiled == kAllPipelineVariants.size());
+    assert(tri_renderer.warmup_stats().warmup_draw_calls > 0);
+    assert(tri_renderer.warmup_stats().warmup_vertices > 0);
+#if defined(PIXELZERO_HAS_AOT_SPIRV) && PIXELZERO_HAS_AOT_SPIRV
+    assert(tri_renderer.warmup_stats().used_aot_shaders);
+#endif
     assert(tri_renderer.configure_pacing(pacer).ok());
     assert(!tri_renderer.display_link_paused() && tri_renderer.configured_hz() == 120);
 

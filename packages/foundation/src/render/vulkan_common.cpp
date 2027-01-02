@@ -7,6 +7,10 @@
 #include "ui_quad_vert_spv.hpp"
 #endif
 
+#if defined(PIXELZERO_HAS_AOT_METALLIB) && PIXELZERO_HAS_AOT_METALLIB
+#include "pixelzero_metallib.hpp"
+#endif
+
 #include "ft2build.h"
 #include "google_sans_embedded.hpp"
 #include "lucide_icons.hpp"
@@ -50,6 +54,14 @@ std::span<const uint32_t> AotShaders::liquid_glass_vert_spv() noexcept {
 std::span<const uint32_t> AotShaders::liquid_glass_frag_spv() noexcept {
 #if defined(PIXELZERO_HAS_AOT_SPIRV) && PIXELZERO_HAS_AOT_SPIRV
     return pixelzero::shaders::kLiquidGlassFragSpv;
+#else
+    return {};
+#endif
+}
+
+std::span<const uint8_t> AotShaders::shared_metallib() noexcept {
+#if defined(PIXELZERO_HAS_AOT_METALLIB) && PIXELZERO_HAS_AOT_METALLIB
+    return pixelzero::shaders::kPixelZeroMetalLib;
 #else
     return {};
 #endif
@@ -1100,6 +1112,26 @@ Status HeadlessRenderer::initialize(const SurfaceHandle& surface) {
     dpr_ = std::max(0.5f, surface.dpr);
     initialized_ = true;
     surface_valid_ = true;
+
+    // Impeller-style precompile & 1-frame offscreen shader/atlas warmup
+    const auto t0 = std::chrono::steady_clock::now();
+    warmup_stats_ = PipelineWarmupStats{};
+    warmup_stats_.variants_precompiled = static_cast<uint32_t>(kAllPipelineVariants.size());
+    warmup_stats_.used_aot_shaders =
+        !AotShaders::ui_quad_vert_spv().empty() || !AotShaders::shared_metallib().empty();
+    const auto t1 = std::chrono::steady_clock::now();
+    warmup_stats_.precompile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    FrameSnapshot warmup_snap = build_shader_warmup_snapshot(64, 64);
+    FrameCompilerCallbacks cbs{};
+    cbs.enable_glass_steps = enable_glass_steps_;
+    CompiledFrame warmup_compiled{};
+    compile_frame_snapshot(warmup_snap, 64, 64, 1.0f, topology_, atlas_, cbs, warmup_compiled);
+    const auto t2 = std::chrono::steady_clock::now();
+    warmup_stats_.warmup_draw_calls = static_cast<uint32_t>(warmup_compiled.steps.size());
+    warmup_stats_.warmup_vertices = static_cast<uint32_t>(warmup_compiled.vertices.size());
+    warmup_stats_.warmup_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    warmup_stats_.warmup_executed = true;
     return Status::Ok();
 }
 

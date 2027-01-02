@@ -79,6 +79,15 @@ public:
             shutdown();
             return Status::Internal("Failed to initialize desktop Vulkan renderer pipeline");
         }
+        // Impeller-style shader/atlas warmup pass before first visible frame
+        {
+            FrameSnapshot warmup = pixelzero::render::build_shader_warmup_snapshot(64, 64);
+            pixelzero::render::FrameCompilerCallbacks cbs{};
+            cbs.enable_glass_steps = false;
+            pixelzero::render::CompiledFrame wframe{};
+            pixelzero::render::compile_frame_snapshot(
+                warmup, 64, 64, 1.0f, pixelzero::render::QuadTopology::Triangles6, atlas_, cbs, wframe);
+        }
         ready_ = true;
         return Status::Ok();
     }
@@ -330,7 +339,11 @@ public:
             if (white_img_) vkDestroyImage(device_, white_img_, nullptr);
             if (white_mem_) vkFreeMemory(device_, white_mem_, nullptr);
             if (sampler_) vkDestroySampler(device_, sampler_, nullptr);
-            if (ui_pipeline_) vkDestroyPipeline(device_, ui_pipeline_, nullptr);
+            for (auto& p : ui_pipelines_) {
+                if (p) { vkDestroyPipeline(device_, p, nullptr); p = VK_NULL_HANDLE; }
+            }
+            ui_pipeline_ = VK_NULL_HANDLE;
+            if (pipeline_cache_) { vkDestroyPipelineCache(device_, pipeline_cache_, nullptr); pipeline_cache_ = VK_NULL_HANDLE; }
             if (ui_pipe_layout_) vkDestroyPipelineLayout(device_, ui_pipe_layout_, nullptr);
             if (desc_pool_) vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
             if (desc_layout_) vkDestroyDescriptorSetLayout(device_, desc_layout_, nullptr);
@@ -603,34 +616,66 @@ private:
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 
-        VkPipelineColorBlendAttachmentState cba{};
-        cba.blendEnable = VK_TRUE;
-        cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-        cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        cba.colorBlendOp = VK_BLEND_OP_ADD;
-        cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-        cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        cba.alphaBlendOp = VK_BLEND_OP_ADD;
-        cba.colorWriteMask = 0xF;
+        // Create VkPipelineCache and pre-instantiate all UiQuad blend-mode PSOs upfront (zero runtime PSO stalls)
+        VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        (void)vkCreatePipelineCache(device_, &pcci, nullptr, &pipeline_cache_);
 
-        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        cb.attachmentCount = 1; cb.pAttachments = &cba;
+        auto make_blend = [](pixelzero::render::BlendMode mode) {
+            VkPipelineColorBlendAttachmentState b{};
+            b.colorWriteMask = 0xF;
+            if (mode == pixelzero::render::BlendMode::Opaque) {
+                b.blendEnable = VK_FALSE;
+            } else if (mode == pixelzero::render::BlendMode::Additive) {
+                b.blendEnable = VK_TRUE;
+                b.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+                b.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                b.colorBlendOp = VK_BLEND_OP_ADD;
+                b.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                b.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                b.alphaBlendOp = VK_BLEND_OP_ADD;
+            } else {
+                b.blendEnable = VK_TRUE;
+                b.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+                b.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                b.colorBlendOp = VK_BLEND_OP_ADD;
+                b.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                b.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                b.alphaBlendOp = VK_BLEND_OP_ADD;
+            }
+            return b;
+        };
+
+        std::array<VkPipelineColorBlendAttachmentState, 3> cbas = {
+            make_blend(pixelzero::render::BlendMode::SrcOver),
+            make_blend(pixelzero::render::BlendMode::Additive),
+            make_blend(pixelzero::render::BlendMode::Opaque),
+        };
+        std::array<VkPipelineColorBlendStateCreateInfo, 3> cbs{};
+        std::array<VkGraphicsPipelineCreateInfo, 3> gpcis{};
 
         VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
         VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
         ds.dynamicStateCount = 2; ds.pDynamicStates = dyn;
 
-        VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-        gpci.stageCount = 2; gpci.pStages = stages;
-        gpci.pVertexInputState = &vi; gpci.pInputAssemblyState = &ia;
-        gpci.pViewportState = &vps; gpci.pRasterizationState = &rs;
-        gpci.pMultisampleState = &ms; gpci.pColorBlendState = &cb;
-        gpci.pDynamicState = &ds; gpci.layout = ui_pipe_layout_;
-        gpci.renderPass = render_pass_;
-        VkResult r = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gpci, nullptr, &ui_pipeline_);
+        for (size_t i = 0; i < 3; ++i) {
+            cbs[i] = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+            cbs[i].attachmentCount = 1;
+            cbs[i].pAttachments = &cbas[i];
+
+            gpcis[i] = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+            gpcis[i].stageCount = 2; gpcis[i].pStages = stages;
+            gpcis[i].pVertexInputState = &vi; gpcis[i].pInputAssemblyState = &ia;
+            gpcis[i].pViewportState = &vps; gpcis[i].pRasterizationState = &rs;
+            gpcis[i].pMultisampleState = &ms; gpcis[i].pColorBlendState = &cbs[i];
+            gpcis[i].pDynamicState = &ds; gpcis[i].layout = ui_pipe_layout_;
+            gpcis[i].renderPass = render_pass_;
+        }
+
+        VkResult r = vkCreateGraphicsPipelines(device_, pipeline_cache_, 3, gpcis.data(), nullptr, ui_pipelines_.data());
         vkDestroyShaderModule(device_, vm, nullptr);
         vkDestroyShaderModule(device_, fm, nullptr);
         if (r != VK_SUCCESS) return false;
+        ui_pipeline_ = ui_pipelines_[0];
         return true;
     }
 
@@ -1063,6 +1108,8 @@ private:
     VkDescriptorSetLayout desc_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
     VkPipelineLayout ui_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+    std::array<VkPipeline, 3> ui_pipelines_{};
     VkPipeline ui_pipeline_ = VK_NULL_HANDLE;
     VkSampler sampler_ = VK_NULL_HANDLE;
 

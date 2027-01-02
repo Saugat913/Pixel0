@@ -44,6 +44,48 @@ if(PIXELZERO_GLSLC)
     )
     list(APPEND _GENERATED_SHADER_HEADERS "${_out_hpp}")
   endforeach()
+endif()
+
+# ---------------------------------------------------------------------------
+# AOT Metal MSL -> .air -> .metallib compilation via xcrun metal (Apple)
+# Eliminates runtime newLibraryWithSource: startup cost (10-40ms)
+# ---------------------------------------------------------------------------
+if(APPLE)
+  find_program(PIXELZERO_XCRUN NAMES xcrun)
+  if(PIXELZERO_XCRUN)
+    if(IOS)
+      if(CMAKE_OSX_SYSROOT MATCHES "iphonesimulator")
+        set(_MTL_SDK "iphonesimulator")
+      else()
+        set(_MTL_SDK "iphoneos")
+      endif()
+    else()
+      set(_MTL_SDK "macosx")
+    endif()
+    set(_in_msl "${CMAKE_CURRENT_SOURCE_DIR}/shaders/pixelzero_ui.metal")
+    set(_out_air "${_SHADER_OUT_DIR}/pixelzero_ui.air")
+    set(_out_metallib "${_SHADER_OUT_DIR}/pixelzero_ui.metallib")
+    set(_out_metallib_hpp "${_SHADER_OUT_DIR}/pixelzero_metallib.hpp")
+
+    add_custom_command(
+      OUTPUT "${_out_air}" "${_out_metallib}" "${_out_metallib_hpp}"
+      COMMAND "${PIXELZERO_XCRUN}" -sdk "${_MTL_SDK}" metal -O2 -c "${_in_msl}" -o "${_out_air}"
+      COMMAND "${PIXELZERO_XCRUN}" -sdk "${_MTL_SDK}" metallib "${_out_air}" -o "${_out_metallib}"
+      COMMAND "${CMAKE_COMMAND}"
+              "-DINPUT_BIN=${_out_metallib}"
+              "-DOUTPUT_HPP=${_out_metallib_hpp}"
+              "-DARRAY_NAME=kPixelZeroMetalLib"
+              -P "${CMAKE_CURRENT_SOURCE_DIR}/shaders/embed_bytes.cmake"
+      DEPENDS "${_in_msl}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/embed_bytes.cmake"
+      COMMENT "Compiling AOT Metal library pixelzero_ui.metal -> pixelzero_metallib.hpp (${_MTL_SDK})"
+      VERBATIM
+    )
+    list(APPEND _GENERATED_SHADER_HEADERS "${_out_metallib_hpp}")
+    set(PIXELZERO_HAS_AOT_METALLIB_FOUND ON)
+  endif()
+endif()
+
+if(_GENERATED_SHADER_HEADERS)
   add_custom_target(pixelzero_shaders DEPENDS ${_GENERATED_SHADER_HEADERS})
 endif()
 
@@ -54,6 +96,7 @@ add_library(pixelzero_foundation STATIC
   src/platform/desktop_platform.cpp
   src/platform/host_coordinator.cpp
   src/platform/native_modules.cpp
+  src/render/pipeline_precompile.cpp
   src/render/threaded_renderer.cpp
   src/render/vulkan_common.cpp
   src/render/text_engine.cpp
@@ -68,6 +111,9 @@ target_include_directories(pixelzero_foundation PUBLIC
 
 if(PIXELZERO_GLSLC)
   target_compile_definitions(pixelzero_foundation PUBLIC PIXELZERO_HAS_AOT_SPIRV=1)
+endif()
+if(PIXELZERO_HAS_AOT_METALLIB_FOUND)
+  target_compile_definitions(pixelzero_foundation PUBLIC PIXELZERO_HAS_AOT_METALLIB=1)
 endif()
 
 target_link_libraries(pixelzero_foundation PUBLIC

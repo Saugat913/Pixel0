@@ -80,29 +80,60 @@ public:
         queue_ = [dev newCommandQueue];
         if (!queue_) return Status::Internal("Failed to create Metal command queue");
 
-        std::string_view msl_sv = AotShaders::shared_metal_msl();
-        NSString* msl_src = [[NSString alloc] initWithBytes:msl_sv.data()
-                                                     length:msl_sv.size()
-                                                   encoding:NSUTF8StringEncoding];
         NSError* err = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithSource:msl_src options:nil error:&err];
+        id<MTLLibrary> lib = nil;
+        // Impeller-style AOT .metallib load (zero runtime MSL compilation cost!)
+        std::span<const uint8_t> metallib_bytes = AotShaders::shared_metallib();
+        if (!metallib_bytes.empty()) {
+            dispatch_data_t libData = dispatch_data_create(
+                metallib_bytes.data(), metallib_bytes.size(),
+                dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
+                DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            if (libData) {
+                lib = [dev newLibraryWithData:libData error:&err];
+            }
+        }
+        // Fallback to embedded MSL source only when AOT .metallib was not compiled into the binary
+        if (!lib) {
+            std::string_view msl_sv = AotShaders::shared_metal_msl();
+            NSString* msl_src = [[NSString alloc] initWithBytes:msl_sv.data()
+                                                         length:msl_sv.size()
+                                                       encoding:NSUTF8StringEncoding];
+            lib = [dev newLibraryWithSource:msl_src options:nil error:&err];
+        }
         if (!lib) {
             return Status::Internal(err ? std::string([[err localizedDescription] UTF8String])
-                                        : "Failed to compile macOS Metal shaders");
+                                        : "Failed to load/compile macOS Metal shaders");
         }
 
-        // UI Quad pipeline
-        MTLRenderPipelineDescriptor* uiDesc = [[MTLRenderPipelineDescriptor alloc] init];
-        uiDesc.vertexFunction = [lib newFunctionWithName:@"uiQuadVertex"];
-        uiDesc.fragmentFunction = [lib newFunctionWithName:@"uiQuadFragment"];
-        uiDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        uiDesc.colorAttachments[0].blendingEnabled = YES;
-        uiDesc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-        uiDesc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        uiDesc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
-        uiDesc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        ui_pipe_ = [dev newRenderPipelineStateWithDescriptor:uiDesc error:&err];
-        if (!ui_pipe_) return Status::Internal("Failed to create macOS UI Metal pipeline");
+        // Pre-instantiate ALL UI Quad blend-mode pipeline states upfront (SrcOver, Additive, Opaque)
+        id<MTLFunction> uiVertFn = [lib newFunctionWithName:@"uiQuadVertex"];
+        id<MTLFunction> uiFragFn = [lib newFunctionWithName:@"uiQuadFragment"];
+        for (size_t i = 0; i < pixelzero::render::kUiQuadBlendModes.size(); ++i) {
+            auto mode = pixelzero::render::kUiQuadBlendModes[i];
+            MTLRenderPipelineDescriptor* uiDesc = [[MTLRenderPipelineDescriptor alloc] init];
+            uiDesc.vertexFunction = uiVertFn;
+            uiDesc.fragmentFunction = uiFragFn;
+            uiDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            if (mode == pixelzero::render::BlendMode::Opaque) {
+                uiDesc.colorAttachments[0].blendingEnabled = NO;
+            } else if (mode == pixelzero::render::BlendMode::Additive) {
+                uiDesc.colorAttachments[0].blendingEnabled = YES;
+                uiDesc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+                uiDesc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+                uiDesc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+                uiDesc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+            } else {
+                uiDesc.colorAttachments[0].blendingEnabled = YES;
+                uiDesc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+                uiDesc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                uiDesc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+                uiDesc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            }
+            ui_pipes_[i] = [dev newRenderPipelineStateWithDescriptor:uiDesc error:&err];
+            if (!ui_pipes_[i]) return Status::Internal("Failed to precompile macOS UI Metal pipeline variant");
+        }
+        ui_pipe_ = ui_pipes_[0];
 
         // Liquid Glass pipeline
         MTLRenderPipelineDescriptor* gDesc = [[MTLRenderPipelineDescriptor alloc] init];
@@ -139,6 +170,10 @@ public:
         fb_h_ = fb_h;
         dpr_ = std::max(1.0f, surface.dpr > 0.0f ? surface.dpr : window->content_scale_x());
         ensure_backdrop_tex(fb_w_, fb_h_);
+
+        // Impeller-style 1-frame offscreen Metal warmup pass covering every shader mode & glass effect
+        run_offscreen_warmup();
+
         ready_ = true;
         return Status::Ok();
     }
@@ -337,6 +372,7 @@ public:
         white_tex_ = nil;
         glass_pipe_ = nil;
         ui_pipe_ = nil;
+        for (int i = 0; i < 3; ++i) ui_pipes_[i] = nil;
         queue_ = nil;
         layer_ = nil;
         device_ = nil;
@@ -415,8 +451,62 @@ private:
         return &ins->second;
     }
 
+    void run_offscreen_warmup() {
+        if (!device_ || !queue_ || !ui_pipe_) return;
+        @autoreleasepool {
+            constexpr uint32_t kW = 64, kH = 64;
+            MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:kW height:kH mipmapped:NO];
+            td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            td.storageMode = MTLStorageModePrivate;
+            id<MTLTexture> rt = [device_ newTextureWithDescriptor:td];
+            id<MTLTexture> bd = [device_ newTextureWithDescriptor:td];
+            if (!rt || !bd) return;
+
+            FrameSnapshot warmup = pixelzero::render::build_shader_warmup_snapshot(kW, kH);
+            pixelzero::render::FrameCompilerCallbacks cbs{};
+            cbs.enable_glass_steps = (glass_pipe_ != nil);
+            pixelzero::render::CompiledFrame wf{};
+            pixelzero::render::compile_frame_snapshot(
+                warmup, kW, kH, 1.0f, pixelzero::render::QuadTopology::Triangles6, atlas_, cbs, wf);
+            if (wf.vertices.empty()) return;
+
+            id<MTLBuffer> wvbo = [device_ newBufferWithBytes:wf.vertices.data()
+                                                      length:wf.vertices.size() * sizeof(pixelzero::render::UiVertex)
+                                                     options:MTLResourceStorageModeShared];
+            if (!wvbo) return;
+
+            id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.colorAttachments[0].texture = rt;
+            rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.04, 0.04, 0.05, 1.0);
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+            simd_float2 vp = simd_make_float2((float)kW, (float)kH);
+            for (const auto& st : wf.steps) {
+                if (st.kind == pixelzero::render::RenderStep::Kind::Quads && st.vertex_count > 0) {
+                    [enc setRenderPipelineState:ui_pipe_];
+                    [enc setVertexBuffer:wvbo offset:0 atIndex:0];
+                    [enc setVertexBytes:&vp length:sizeof(vp) atIndex:1];
+                    [enc setFragmentTexture:(st.use_atlas ? atlas_tex_ : white_tex_) atIndex:0];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:st.first_vertex vertexCount:st.vertex_count];
+                } else if (st.kind == pixelzero::render::RenderStep::Kind::Glass && glass_pipe_) {
+                    [enc setRenderPipelineState:glass_pipe_];
+                    [enc setVertexBytes:&st.glass length:sizeof(st.glass) atIndex:0];
+                    [enc setFragmentBytes:&st.glass length:sizeof(st.glass) atIndex:0];
+                    [enc setFragmentTexture:bd atIndex:0];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                }
+            }
+            [enc endEncoding];
+            [cb commit];
+        }
+    }
+
     id<MTLDevice> device_ = nil;
     id<MTLCommandQueue> queue_ = nil;
+    id<MTLRenderPipelineState> ui_pipes_[3] = {nil, nil, nil};
     id<MTLRenderPipelineState> ui_pipe_ = nil;
     id<MTLRenderPipelineState> glass_pipe_ = nil;
     id<MTLBuffer> vbo_ = nil;

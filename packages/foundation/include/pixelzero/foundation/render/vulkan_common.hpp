@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pixelzero/foundation/render/frame_snapshot.hpp"
+#include "pixelzero/foundation/render/pipeline_precompile.hpp"
 #include "pixelzero/foundation/render/renderer.hpp"
 
 #include <cstdint>
@@ -224,6 +225,7 @@ public:
     [[nodiscard]] bool display_link_paused() const noexcept { return display_link_paused_; }
     [[nodiscard]] const CompiledFrame& last_compiled_frame() const noexcept { return compiled_; }
     [[nodiscard]] uint64_t last_geometry_hash() const noexcept { return compiled_.geometry_hash(); }
+    [[nodiscard]] const PipelineWarmupStats& warmup_stats() const noexcept { return warmup_stats_; }
 
 private:
     QuadTopology topology_;
@@ -237,6 +239,7 @@ private:
     bool display_link_paused_ = true;
     GpuGlyphAtlas atlas_;
     CompiledFrame compiled_;
+    PipelineWarmupStats warmup_stats_{};
     DeferredDestructionQueue deferred_destroy_;
 };
 

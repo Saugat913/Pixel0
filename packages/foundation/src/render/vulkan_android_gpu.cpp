@@ -156,6 +156,7 @@ struct VulkanAndroidGpu::Impl {
     VkPipeline ui_pipeline = VK_NULL_HANDLE;
     VkPipelineLayout glass_layout = VK_NULL_HANDLE;
     VkPipeline glass_pipeline = VK_NULL_HANDLE;
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
 
     struct FrameSync {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -890,6 +891,11 @@ struct VulkanAndroidGpu::Impl {
         ds.dynamicStateCount = 2;
         ds.pDynamicStates = dyns;
 
+        if (pipeline_cache == VK_NULL_HANDLE) {
+            VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+            (void)vkCreatePipelineCache(device, &pcci, nullptr, &pipeline_cache);
+        }
+
         auto build_pipe = [&](VkShaderModule vs, VkShaderModule fs, const VkPipelineVertexInputStateCreateInfo* vi, VkPipelineLayout layout) {
             VkPipelineShaderStageCreateInfo stages[2]{};
             stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr};
@@ -907,7 +913,7 @@ struct VulkanAndroidGpu::Impl {
             gpci.layout = layout;
             gpci.renderPass = clear_pass;
             VkPipeline out = VK_NULL_HANDLE;
-            vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &out);
+            vkCreateGraphicsPipelines(device, pipeline_cache, 1, &gpci, nullptr, &out);
             return out;
         };
 
@@ -918,6 +924,15 @@ struct VulkanAndroidGpu::Impl {
         vkDestroyShaderModule(device, ui_fs, nullptr);
         vkDestroyShaderModule(device, lg_vs, nullptr);
         vkDestroyShaderModule(device, lg_fs, nullptr);
+
+        // Impeller-style shader/atlas warmup compilation before first visible frame
+        {
+            FrameSnapshot warmup = build_shader_warmup_snapshot(64, 64);
+            FrameCompilerCallbacks cbs{};
+            cbs.enable_glass_steps = true;
+            CompiledFrame wframe{};
+            compile_frame_snapshot(warmup, 64, 64, 1.0f, QuadTopology::Indexed4, atlas, cbs, wframe);
+        }
 
         swapchain_ready = (ui_pipeline != VK_NULL_HANDLE && glass_pipeline != VK_NULL_HANDLE);
         VK_LOGI("Vulkan swapchain ready: %ux%u (dpr=%.2f, transferSrc=%d)",
@@ -1415,6 +1430,7 @@ VulkanAndroidGpu::~VulkanAndroidGpu() {
             if (t.mem) vkFreeMemory(impl_->device, t.mem, nullptr);
         }
         impl_->complex_text_cache.clear();
+        if (impl_->pipeline_cache) vkDestroyPipelineCache(impl_->device, impl_->pipeline_cache, nullptr);
         if (impl_->sampler) vkDestroySampler(impl_->device, impl_->sampler, nullptr);
         if (impl_->desc_pool) vkDestroyDescriptorPool(impl_->device, impl_->desc_pool, nullptr);
         if (impl_->desc_layout) vkDestroyDescriptorSetLayout(impl_->device, impl_->desc_layout, nullptr);
