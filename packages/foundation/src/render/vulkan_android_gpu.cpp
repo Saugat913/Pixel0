@@ -172,6 +172,7 @@ struct VulkanAndroidGpu::Impl {
         VkImageView backdrop_view = VK_NULL_HANDLE;
         VkDescriptorSet backdrop_desc = VK_NULL_HANDLE;
         bool backdrop_valid = false;
+        uint64_t backdrop_gen = 0;
         std::vector<VkBuffer> retired_buffers;
         std::vector<VkDeviceMemory> retired_memories;
         std::vector<VkImage> retired_images;
@@ -275,6 +276,7 @@ struct VulkanAndroidGpu::Impl {
     bool swapchain_ready = false;
     bool swapchain_dirty = false;
     uint32_t last_glass_passes = 0;
+    uint64_t backdrop_generation = 0;
 
     uint32_t find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags props) {
         VkPhysicalDeviceMemoryProperties mp{};
@@ -639,6 +641,7 @@ struct VulkanAndroidGpu::Impl {
             if (f.backdrop_img)  { vkDestroyImage(device, f.backdrop_img, nullptr); f.backdrop_img = VK_NULL_HANDLE; }
             if (f.backdrop_mem)  { vkFreeMemory(device, f.backdrop_mem, nullptr); f.backdrop_mem = VK_NULL_HANDLE; }
             f.backdrop_valid = false;
+            f.backdrop_gen = 0;
         }
 
         if (ui_pipeline)    { vkDestroyPipeline(device, ui_pipeline, nullptr); ui_pipeline = VK_NULL_HANDLE; }
@@ -807,6 +810,7 @@ struct VulkanAndroidGpu::Impl {
                                 f.backdrop_img, f.backdrop_mem, f.backdrop_view);
                 f.backdrop_desc = alloc_texture_desc(f.backdrop_view);
                 f.backdrop_valid = false;
+            f.backdrop_gen = 0;
             }
         }
 
@@ -1743,14 +1747,18 @@ Result<RenderFrameStats> VulkanAndroidGpu::render_frame(const FrameSnapshot& sna
             ++draw_calls;
             ++si;
         } else {
-            // Merge consecutive glass steps into a SINGLE render-pass break & union backdrop copy!
+            // Merge consecutive glass steps into a SINGLE render-pass break & union backdrop copy,
+            // and SKIP the backdrop copy completely when all steps are cached (backdrop_dirty == false)
+            // and this frame slot's backdrop matches the latest backdrop_generation!
             size_t glass_end = si;
+            bool any_backdrop_dirty = false;
             int32_t ux0 = static_cast<int32_t>(d.swap_extent.width);
             int32_t uy0 = static_cast<int32_t>(d.swap_extent.height);
             int32_t ux1 = 0;
             int32_t uy1 = 0;
             while (glass_end < steps.size() && steps[glass_end].kind == RenderStep::Kind::Glass) {
                 const auto& g = steps[glass_end];
+                if (g.backdrop_dirty) any_backdrop_dirty = true;
                 float pad = std::ceil(g.glass.optics_b[0] * 3.0f + g.glass.optics_b[2] +
                                       g.glass.optics_a[1] + 16.0f);
                 int32_t gx0 = std::clamp<int32_t>(static_cast<int32_t>(std::floor(g.glass.rect[0] - pad)),
@@ -1768,64 +1776,73 @@ Result<RenderFrameStats> VulkanAndroidGpu::render_frame(const FrameSnapshot& sna
                 ++glass_end;
             }
 
-            ui_bound = false;
-            ++glass_passes;
-            vkCmdEndRenderPass(f.cmd);
-
-            VkImageMemoryBarrier pre[2]{};
-            pre[0] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            pre[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-            pre[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            pre[0].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            pre[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            pre[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            pre[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            pre[0].image = d.swap_images[img_idx];
-            pre[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-
-            pre[1] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            pre[1].srcAccessMask = f.backdrop_valid ? VK_ACCESS_SHADER_READ_BIT : 0;
-            pre[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            pre[1].oldLayout = f.backdrop_valid ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
-            pre[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            pre[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            pre[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            pre[1].image = f.backdrop_img;
-            pre[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-
-            vkCmdPipelineBarrier(f.cmd,
-                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 2, pre);
-
-            if (ux1 > ux0 && uy1 > uy0) {
-                VkImageCopy ic{};
-                ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                ic.srcOffset = {ux0, uy0, 0};
-                ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                ic.dstOffset = {ux0, uy0, 0};
-                ic.extent = {static_cast<uint32_t>(ux1 - ux0), static_cast<uint32_t>(uy1 - uy0), 1};
-                vkCmdCopyImage(f.cmd, d.swap_images[img_idx], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                               f.backdrop_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+            if (any_backdrop_dirty) {
+                ++d.backdrop_generation;
             }
-            f.backdrop_valid = true;
+            const bool need_backdrop_copy =
+                any_backdrop_dirty || !f.backdrop_valid || (f.backdrop_gen != d.backdrop_generation);
 
-            VkImageMemoryBarrier post[2] = {pre[0], pre[1]};
-            post[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            post[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-            post[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            post[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            ui_bound = false;
+            if (need_backdrop_copy) {
+                ++glass_passes;
+                vkCmdEndRenderPass(f.cmd);
 
-            post[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            post[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            post[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            post[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                VkImageMemoryBarrier pre[2]{};
+                pre[0] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                pre[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                pre[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                pre[0].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                pre[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                pre[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                pre[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                pre[0].image = d.swap_images[img_idx];
+                pre[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
-            vkCmdPipelineBarrier(f.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 2, post);
+                pre[1] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                pre[1].srcAccessMask = f.backdrop_valid ? VK_ACCESS_SHADER_READ_BIT : 0;
+                pre[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                pre[1].oldLayout = f.backdrop_valid ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+                pre[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                pre[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                pre[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                pre[1].image = f.backdrop_img;
+                pre[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
-            begin_pass(d.load_pass, false);
+                vkCmdPipelineBarrier(f.cmd,
+                                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 2, pre);
+
+                if (ux1 > ux0 && uy1 > uy0) {
+                    VkImageCopy ic{};
+                    ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    ic.srcOffset = {ux0, uy0, 0};
+                    ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    ic.dstOffset = {ux0, uy0, 0};
+                    ic.extent = {static_cast<uint32_t>(ux1 - ux0), static_cast<uint32_t>(uy1 - uy0), 1};
+                    vkCmdCopyImage(f.cmd, d.swap_images[img_idx], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   f.backdrop_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+                }
+                f.backdrop_valid = true;
+                f.backdrop_gen = d.backdrop_generation;
+
+                VkImageMemoryBarrier post[2] = {pre[0], pre[1]};
+                post[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                post[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                post[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                post[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+                post[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                post[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                post[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                post[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+                vkCmdPipelineBarrier(f.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 2, post);
+
+                begin_pass(d.load_pass, false);
+            }
             vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.glass_pipeline);
             vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.glass_layout,
                                     0, 1, &f.backdrop_desc, 0, nullptr);
@@ -1894,6 +1911,7 @@ Result<RenderFrameStats> VulkanAndroidGpu::render_frame(const FrameSnapshot& sna
     stats.glass_blur_passes = glass_passes;
     stats.glass_cached_hits = d.compiled_frame.glass_cached_hits;
     stats.damage_rect_count = d.compiled_frame.damage_rect_count;
+    stats.damage_culled_commands = d.compiled_frame.damage_culled_commands;
     stats.dynamic_texture_count = dynamic_texture_count();
     stats.gpu_submit_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return stats;

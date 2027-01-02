@@ -284,6 +284,7 @@ public:
         stats.glass_blur_passes = compiled_.glass_passes;
         stats.glass_cached_hits = compiled_.glass_cached_hits;
         stats.damage_rect_count = compiled_.damage_rect_count;
+        stats.damage_culled_commands = compiled_.damage_culled_commands;
         stats.dynamic_texture_count = static_cast<uint32_t>(img_cache_.size());
         stats.gpu_submit_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         return stats;

@@ -1339,6 +1339,9 @@ private:
     float last_pointer_y_ = 0.0f;
     uint64_t last_pointer_ms_ = 0;
     bool pointer_dragged_ = false;
+    bool has_previous_frame_ = false;
+    uint32_t last_viewport_w_ = 0;
+    uint32_t last_viewport_h_ = 0;
     std::unordered_map<std::string, float> persisted_scroll_offsets_{};
 };
 

@@ -207,6 +207,7 @@ public:
         }
         const auto t0 = std::chrono::steady_clock::now();
         uint32_t draw_calls = 0;
+        uint32_t stats_glass_passes = 0;
 
         @autoreleasepool {
             id<CAMetalDrawable> drawable = [layer_ nextDrawable];
@@ -280,33 +281,76 @@ public:
             bool uiBound = false;
             id<MTLTexture> boundTex = nil;
             MTLScissorRect boundSc{UINT32_MAX, UINT32_MAX, 0, 0};
+            uint32_t metal_glass_passes = 0;
 
-            for (const auto& st : compiled_.steps) {
-                MTLScissorRect sc{
-                    static_cast<NSUInteger>(std::max<int32_t>(0, st.scissor.x)),
-                    static_cast<NSUInteger>(std::max<int32_t>(0, st.scissor.y)),
-                    static_cast<NSUInteger>(std::max<uint32_t>(1, st.scissor.w)),
-                    static_cast<NSUInteger>(std::max<uint32_t>(1, st.scissor.h))
-                };
+            for (size_t si = 0; si < compiled_.steps.size(); ) {
+                const auto& st = compiled_.steps[si];
                 if (st.kind == pixelzero::render::RenderStep::Kind::Glass && glass_pipe_ && backdrop_tex_) {
+                    // Merge consecutive glass steps and skip the backdrop blit when all regions are cached!
+                    size_t glass_end = si;
+                    bool any_dirty = false;
+                    uint32_t ux0 = pw, uy0 = ph, ux1 = 0, uy1 = 0;
+                    while (glass_end < compiled_.steps.size() &&
+                           compiled_.steps[glass_end].kind == pixelzero::render::RenderStep::Kind::Glass) {
+                        const auto& g = compiled_.steps[glass_end];
+                        if (g.backdrop_dirty) any_dirty = true;
+                        float pad = std::ceil(g.glass.optics_b[0] * 3.0f + g.glass.optics_b[2] +
+                                              g.glass.optics_a[1] + 16.0f);
+                        uint32_t gx0 = static_cast<uint32_t>(std::clamp<int32_t>(static_cast<int32_t>(std::floor(g.glass.rect[0] - pad)), 0, static_cast<int32_t>(pw)));
+                        uint32_t gy0 = static_cast<uint32_t>(std::clamp<int32_t>(static_cast<int32_t>(std::floor(g.glass.rect[1] - pad)), 0, static_cast<int32_t>(ph)));
+                        uint32_t gx1 = static_cast<uint32_t>(std::clamp<int32_t>(static_cast<int32_t>(std::ceil(g.glass.rect[2] + pad)), static_cast<int32_t>(gx0), static_cast<int32_t>(pw)));
+                        uint32_t gy1 = static_cast<uint32_t>(std::clamp<int32_t>(static_cast<int32_t>(std::ceil(g.glass.rect[3] + pad)), static_cast<int32_t>(gy0), static_cast<int32_t>(ph)));
+                        ux0 = std::min(ux0, gx0);
+                        uy0 = std::min(uy0, gy0);
+                        ux1 = std::max(ux1, gx1);
+                        uy1 = std::max(uy1, gy1);
+                        ++glass_end;
+                    }
+
                     uiBound = false;
                     boundTex = nil;
-                    [enc endEncoding];
-                    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                    [blit copyFromTexture:drawable.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                               sourceSize:MTLSizeMake(pw, ph, 1)
-                                toTexture:backdrop_tex_ destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-                    [blit endEncoding];
+                    boundSc = {UINT32_MAX, UINT32_MAX, 0, 0};
 
-                    enc = beginPass(false);
-                    [enc setScissorRect:sc];
+                    if (any_dirty || !backdrop_valid_) {
+                        [enc endEncoding];
+                        if (ux1 > ux0 && uy1 > uy0) {
+                            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                            [blit copyFromTexture:drawable.texture sourceSlice:0 sourceLevel:0
+                                     sourceOrigin:MTLOriginMake(ux0, uy0, 0)
+                                       sourceSize:MTLSizeMake(ux1 - ux0, uy1 - uy0, 1)
+                                        toTexture:backdrop_tex_ destinationSlice:0 destinationLevel:0
+                                destinationOrigin:MTLOriginMake(ux0, uy0, 0)];
+                            [blit endEncoding];
+                        }
+                        backdrop_valid_ = true;
+                        ++metal_glass_passes;
+                        enc = beginPass(false);
+                    }
+
                     [enc setRenderPipelineState:glass_pipe_];
-                    [enc setVertexBytes:&st.glass length:sizeof(st.glass) atIndex:0];
-                    [enc setFragmentBytes:&st.glass length:sizeof(st.glass) atIndex:0];
                     [enc setFragmentTexture:backdrop_tex_ atIndex:0];
-                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-                    ++draw_calls;
+                    for (size_t gi = si; gi < glass_end; ++gi) {
+                        const auto& gs = compiled_.steps[gi];
+                        MTLScissorRect gsc{
+                            static_cast<NSUInteger>(std::max<int32_t>(0, gs.scissor.x)),
+                            static_cast<NSUInteger>(std::max<int32_t>(0, gs.scissor.y)),
+                            static_cast<NSUInteger>(std::max<uint32_t>(1, gs.scissor.w)),
+                            static_cast<NSUInteger>(std::max<uint32_t>(1, gs.scissor.h))
+                        };
+                        [enc setScissorRect:gsc];
+                        [enc setVertexBytes:&gs.glass length:sizeof(gs.glass) atIndex:0];
+                        [enc setFragmentBytes:&gs.glass length:sizeof(gs.glass) atIndex:0];
+                        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                        ++draw_calls;
+                    }
+                    si = glass_end;
                 } else if (st.kind == pixelzero::render::RenderStep::Kind::Quads && st.vertex_count > 0 && vbo_) {
+                    MTLScissorRect sc{
+                        static_cast<NSUInteger>(std::max<int32_t>(0, st.scissor.x)),
+                        static_cast<NSUInteger>(std::max<int32_t>(0, st.scissor.y)),
+                        static_cast<NSUInteger>(std::max<uint32_t>(1, st.scissor.w)),
+                        static_cast<NSUInteger>(std::max<uint32_t>(1, st.scissor.h))
+                    };
                     if (!uiBound) {
                         [enc setRenderPipelineState:ui_pipe_];
                         [enc setVertexBuffer:vbo_ offset:0 atIndex:0];
@@ -328,12 +372,16 @@ public:
                     }
                     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:st.first_vertex vertexCount:st.vertex_count];
                     ++draw_calls;
+                    ++si;
+                } else {
+                    ++si;
                 }
             }
 
             [enc endEncoding];
             [cb presentDrawable:drawable];
             [cb commit];
+            stats_glass_passes = metal_glass_passes;
         }
 
         const auto t1 = std::chrono::steady_clock::now();
@@ -341,9 +389,10 @@ public:
         stats.frame_index = snap.frame_index;
         stats.draw_calls = draw_calls;
         stats.vertex_count = static_cast<uint32_t>(compiled_.vertices.size());
-        stats.glass_blur_passes = compiled_.glass_passes;
+        stats.glass_blur_passes = stats_glass_passes;
         stats.glass_cached_hits = compiled_.glass_cached_hits;
         stats.damage_rect_count = compiled_.damage_rect_count;
+        stats.damage_culled_commands = compiled_.damage_culled_commands;
         stats.dynamic_texture_count = static_cast<uint32_t>(image_cache_.size());
         stats.gpu_submit_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         return stats;
@@ -368,6 +417,7 @@ public:
         }
         vbo_ = nil;
         backdrop_tex_ = nil;
+        backdrop_valid_ = false;
         atlas_tex_ = nil;
         white_tex_ = nil;
         glass_pipe_ = nil;
@@ -389,6 +439,7 @@ private:
         td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
         td.storageMode = MTLStorageModePrivate;
         backdrop_tex_ = [device_ newTextureWithDescriptor:td];
+        backdrop_valid_ = false;
     }
 
     const MetalTexEntry* get_or_upload_image(const std::string& path) {
@@ -513,6 +564,7 @@ private:
     id<MTLTexture> white_tex_ = nil;
     id<MTLTexture> atlas_tex_ = nil;
     id<MTLTexture> backdrop_tex_ = nil;
+    bool backdrop_valid_ = false;
     CAMetalLayer* layer_ = nil;
 
     pixelzero::render::GpuGlyphAtlas atlas_;

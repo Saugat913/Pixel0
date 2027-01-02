@@ -750,25 +750,48 @@ void compile_frame_snapshot(const FrameSnapshot& snapshot,
     if (fb_width == 0 || fb_height == 0) return;
 
     out.damage_rect_count = static_cast<uint32_t>(snapshot.damage_rects.size());
-    for (const auto& reg : snapshot.glass_regions) {
-        if (!reg.backdrop_dirty) {
-            ++out.glass_cached_hits;
-        }
-    }
 
     float s = (snapshot.viewport_width > 0)
         ? (static_cast<float>(fb_width) / static_cast<float>(snapshot.viewport_width))
         : dpr;
     if (s < 0.5f || !std::isfinite(s)) s = std::max(0.5f, dpr);
 
+    // Precompute physical-pixel damage rects for optional vertex-build culling
+    std::vector<Rect> phys_damage;
+    if (callbacks.enable_damage_culling && !snapshot.damage_rects.empty()) {
+        phys_damage.reserve(snapshot.damage_rects.size());
+        for (const auto& dr : snapshot.damage_rects) {
+            if (dr.empty()) continue;
+            phys_damage.push_back(Rect{dr.x * s, dr.y * s, dr.w * s, dr.h * s});
+        }
+    }
+
     const ScissorRect full_sc{0, 0, fb_width, fb_height};
     std::vector<ScissorRect> clip_stack{full_sc};
     std::vector<float> op_stack{1.0f};
     std::vector<RotXform> rot_stack;
+    std::vector<uint8_t> glass_region_consumed(snapshot.glass_regions.size(), 0);
+    size_t glass_region_cursor = 0;
+    std::vector<uint32_t> captured_morph_groups;
 
-    auto push_quad_step = [&](bool use_atlas, uint32_t fv, uint64_t tex_id = 0, uint64_t pipe_tag = 0) {
+    auto intersects_damage = [&](float x, float y, float w, float h) noexcept -> bool {
+        if (phys_damage.empty() || !rot_stack.empty()) return true;
+        const Rect r{x, y, w, h};
+        for (const auto& d : phys_damage) {
+            if (!r.intersect(d).empty()) return true;
+        }
+        return false;
+    };
+
+    auto push_quad_step = [&](bool use_atlas, uint32_t fv, uint64_t tex_id = 0, uint64_t pipe_tag = 0,
+                              bool invalidates_morph_cache = true) {
         const uint32_t cnt = static_cast<uint32_t>(out.vertices.size()) - fv;
         if (cnt == 0) return;
+
+        // Any newly drawn non-shadow quad invalidates active morph-group captures for subsequent glass layers
+        if (invalidates_morph_cache) {
+            captured_morph_groups.clear();
+        }
 
         if (!rot_stack.empty()) {
             for (auto it = rot_stack.rbegin(); it != rot_stack.rend(); ++it) {
@@ -857,6 +880,10 @@ void compile_frame_snapshot(const FrameSnapshot& snapshot,
 
         if (cmd.type == DrawCommandType::RoundedRect ||
             (cmd.type == DrawCommandType::LiquidGlassPanel && !callbacks.enable_glass_steps)) {
+            if (!intersects_damage(pr.x, pr.y, pr.w, pr.h)) {
+                ++out.damage_culled_commands;
+                continue;
+            }
             const uint32_t fv = static_cast<uint32_t>(out.vertices.size());
             const auto c0 = to_f4(cmd.fill_color, op);
             const auto bc = to_f4(cmd.border_color, op);
@@ -882,6 +909,14 @@ void compile_frame_snapshot(const FrameSnapshot& snapshot,
             push_quad_step(false, fv, 0);
         } else if (cmd.type == DrawCommandType::LiquidGlassPanel) {
             const auto& g = cmd.glass;
+            const float shadow_pad = (g.lighting.show_shadow && g.lighting.shadow_opacity > 0.005f)
+                ? (g.lighting.shadow_blur * s * 1.5f)
+                : 0.0f;
+            if (!intersects_damage(pr.x - shadow_pad, pr.y - shadow_pad,
+                                   pr.w + shadow_pad * 2.0f, pr.h + shadow_pad * 2.0f)) {
+                ++out.damage_culled_commands;
+                continue;
+            }
             if (g.lighting.show_shadow && g.lighting.shadow_opacity > 0.005f) {
                 const uint32_t sfv = static_cast<uint32_t>(out.vertices.size());
                 const float soft = g.lighting.shadow_blur * s;
@@ -893,7 +928,7 @@ void compile_frame_snapshot(const FrameSnapshot& snapshot,
                                0.0f, 0.0f, 1.0f, 1.0f,
                                sc_col, sc_col, sc_col, sc_col, zc,
                                cmd.radii.tl * s, 0.0f, soft, 0.0f);
-                push_quad_step(false, sfv, 0);
+                push_quad_step(false, sfv, 0, 0, false);
             }
 
             LiquidGlassUniforms u{};
@@ -926,13 +961,61 @@ void compile_frame_snapshot(const FrameSnapshot& snapshot,
             u.optics_d[2] = g.lighting.border_alpha;
             u.optics_d[3] = g.lighting.border_is_light ? 1.0f : 0.0f;
 
+            // Match against snapshot.glass_regions to honor backdrop_dirty & morph_group_id caches
+            const GlassBackdropRegion* matched_region = nullptr;
+            auto rect_matches = [&](const Rect& a, const Rect& b) noexcept {
+                return std::abs(a.x - b.x) <= 2.0f && std::abs(a.y - b.y) <= 2.0f &&
+                       std::abs(a.w - b.w) <= 2.0f && std::abs(a.h - b.h) <= 2.0f;
+            };
+            if (glass_region_cursor < snapshot.glass_regions.size() &&
+                !glass_region_consumed[glass_region_cursor] &&
+                rect_matches(snapshot.glass_regions[glass_region_cursor].capture_rect, cmd.bounds)) {
+                glass_region_consumed[glass_region_cursor] = 1;
+                matched_region = &snapshot.glass_regions[glass_region_cursor++];
+            } else {
+                for (size_t ri = 0; ri < snapshot.glass_regions.size(); ++ri) {
+                    if (!glass_region_consumed[ri] &&
+                        rect_matches(snapshot.glass_regions[ri].capture_rect, cmd.bounds)) {
+                        glass_region_consumed[ri] = 1;
+                        matched_region = &snapshot.glass_regions[ri];
+                        break;
+                    }
+                }
+            }
+
+            const uint32_t morph_group = (g.morph_group_id != 0)
+                ? g.morph_group_id
+                : (matched_region ? matched_region->morph_group_id : 0u);
+            bool needs_capture = matched_region ? matched_region->backdrop_dirty : true;
+            if (needs_capture && morph_group != 0) {
+                for (uint32_t cg : captured_morph_groups) {
+                    if (cg == morph_group) {
+                        needs_capture = false;
+                        break;
+                    }
+                }
+            }
+
             RenderStep st{};
             st.kind = RenderStep::Kind::Glass;
             st.scissor = clip_stack.back();
             st.glass = u;
+            st.backdrop_dirty = needs_capture;
+            st.morph_group_id = morph_group;
             out.steps.push_back(st);
-            ++out.glass_passes;
+            if (needs_capture) {
+                ++out.glass_passes;
+                if (morph_group != 0) {
+                    captured_morph_groups.push_back(morph_group);
+                }
+            } else {
+                ++out.glass_cached_hits;
+            }
         } else if (cmd.type == DrawCommandType::ImageQuad && !cmd.image_path.empty()) {
+            if (!intersects_damage(pr.x, pr.y, pr.w, pr.h)) {
+                ++out.damage_culled_commands;
+                continue;
+            }
             if (callbacks.resolve_image) {
                 ResolvedTexture tex{};
                 if (callbacks.resolve_image(cmd.image_path, tex) && tex.texture_id != 0) {
@@ -952,6 +1035,10 @@ void compile_frame_snapshot(const FrameSnapshot& snapshot,
                 }
             }
         } else if (cmd.type == DrawCommandType::GlyphRun) {
+            if (!intersects_damage(pr.x, pr.y, std::max(pr.w, cmd.font_size * s), std::max(pr.h, cmd.font_size * s * 1.5f))) {
+                ++out.damage_culled_commands;
+                continue;
+            }
             const uint16_t px = static_cast<uint16_t>(std::max(10, static_cast<int>(std::round(cmd.font_size * s))));
             const float gs = (cmd.glyph_scale > 0.05f) ? cmd.glyph_scale : 1.0f;
             const auto fg = to_f4(cmd.fill_color, op);
@@ -1000,6 +1087,11 @@ void compile_frame_snapshot(const FrameSnapshot& snapshot,
             }
             push_quad_step(true, fv, 0);
         } else if (cmd.type == DrawCommandType::VectorIcon) {
+            const float icon_pad = std::max(2.0f, cmd.stroke_width * s);
+            if (!intersects_damage(pr.x - icon_pad, pr.y - icon_pad, pr.w + icon_pad * 2.0f, pr.h + icon_pad * 2.0f)) {
+                ++out.damage_culled_commands;
+                continue;
+            }
             const auto prims = vendor::lucide::get_primitives(static_cast<vendor::lucide::LucideId>(cmd.icon_id));
             if (prims.empty()) continue;
 
@@ -1053,6 +1145,11 @@ void compile_frame_snapshot(const FrameSnapshot& snapshot,
             }
             push_quad_step(false, fv, 0);
         } else if (cmd.type == DrawCommandType::CircularArc) {
+            const float arc_pad = std::max(2.0f, cmd.stroke_width * s);
+            if (!intersects_damage(pr.x - arc_pad, pr.y - arc_pad, pr.w + arc_pad * 2.0f, pr.h + arc_pad * 2.0f)) {
+                ++out.damage_culled_commands;
+                continue;
+            }
             const uint32_t fv = static_cast<uint32_t>(out.vertices.size());
             const float sw = std::max(2.0f, cmd.stroke_width * s);
             const auto track_c = to_f4(cmd.border_color, op);
@@ -1085,6 +1182,13 @@ void compile_frame_snapshot(const FrameSnapshot& snapshot,
                 }
             }
             push_quad_step(false, fv, 0);
+        }
+    }
+
+    // Account for any declared non-dirty glass regions that had no matching command
+    for (size_t ri = 0; ri < snapshot.glass_regions.size(); ++ri) {
+        if (!glass_region_consumed[ri] && !snapshot.glass_regions[ri].backdrop_dirty) {
+            ++out.glass_cached_hits;
         }
     }
 }
@@ -1166,6 +1270,7 @@ Result<RenderFrameStats> HeadlessRenderer::render_frame(const FrameSnapshot& sna
 
     FrameCompilerCallbacks cbs{};
     cbs.enable_glass_steps = enable_glass_steps_;
+    cbs.enable_damage_culling = enable_damage_culling_;
     compile_frame_snapshot(snapshot, width_, height_, dpr_, topology_, atlas_, cbs, compiled_);
     atlas_.clear_dirty();
 
@@ -1176,6 +1281,7 @@ Result<RenderFrameStats> HeadlessRenderer::render_frame(const FrameSnapshot& sna
     stats.glass_blur_passes = compiled_.glass_passes;
     stats.glass_cached_hits = compiled_.glass_cached_hits;
     stats.damage_rect_count = compiled_.damage_rect_count;
+    stats.damage_culled_commands = compiled_.damage_culled_commands;
 
     const auto t1 = std::chrono::steady_clock::now();
     stats.gpu_submit_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();

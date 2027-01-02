@@ -4,6 +4,7 @@
 #include "pixelzero/foundation/render/renderer.hpp"
 #include "pixelzero/foundation/render/text_engine.hpp"
 #include "pixelzero/foundation/render/vulkan_common.hpp"
+#include "pixelzero/foundation/ui/widgets.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -231,6 +232,115 @@ int main() {
     auto rtl_run = text_engine.shape_and_rasterize(font.value(), "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7", 16);
     assert(rtl_run.has_value() && rtl_run->is_rtl);
 
-    std::cout << "[PASS] M2 Unified IRenderer, Golden-Hash Parity (Triangles6 == Indexed4), Liquid Glass & Text Engine tests passed!\n";
+    // 9) Damage & Glass Cache Golden Tests (Item #5)
+    {
+        HeadlessRenderer cache_tri(QuadTopology::Triangles6, true);
+        HeadlessRenderer cache_idx(QuadTopology::Indexed4, true);
+        assert(cache_tri.initialize(SurfaceHandle{nullptr, 400, 600, 1.0f}).ok());
+        assert(cache_idx.initialize(SurfaceHandle{nullptr, 400, 600, 1.0f}).ok());
+
+        // 9a) Static glass backdrop_dirty=false drops blur passes from 2 -> 0
+        auto make_two_glass_scene = [](bool dirty) {
+            FrameSnapshot s{};
+            s.frame_index = dirty ? 20 : 21;
+            s.viewport_width = 400;
+            s.viewport_height = 600;
+            GlassStyle st = GlassStyle::frosted(18.0f);
+            Rect r1{16, 16, 368, 64};
+            Rect r2{16, 500, 368, 64};
+            s.glass_regions.push_back(GlassBackdropRegion{.capture_rect = r1, .blur_radius = 18.0f, .backdrop_dirty = dirty});
+            s.glass_regions.push_back(GlassBackdropRegion{.capture_rect = r2, .blur_radius = 18.0f, .backdrop_dirty = dirty});
+            s.commands.push_back(DrawCommand{.type = DrawCommandType::LiquidGlassPanel, .bounds = r1, .radii = CornerRadii::all(16.0f), .glass = st});
+            s.commands.push_back(DrawCommand{.type = DrawCommandType::LiquidGlassPanel, .bounds = r2, .radii = CornerRadii::all(16.0f), .glass = st});
+            return s;
+        };
+
+        auto dirty_stats = cache_tri.render_frame(make_two_glass_scene(true));
+        auto clean_stats = cache_tri.render_frame(make_two_glass_scene(false));
+        auto clean_idx   = cache_idx.render_frame(make_two_glass_scene(false));
+        assert(dirty_stats.has_value() && clean_stats.has_value() && clean_idx.has_value());
+        assert(dirty_stats->glass_blur_passes == 2 && dirty_stats->glass_cached_hits == 0);
+        assert(clean_stats->glass_blur_passes == 0 && clean_stats->glass_cached_hits == 2);
+        assert(clean_idx->glass_blur_passes == 0 && clean_idx->glass_cached_hits == 2);
+        assert(cache_tri.last_geometry_hash() == cache_idx.last_geometry_hash());
+
+        // 9b) Morph-group coalescing: 3 panels sharing morph_group_id=7 -> 1 blur pass, 2 cache hits
+        FrameSnapshot morph_snap{};
+        morph_snap.frame_index = 22;
+        morph_snap.viewport_width = 400;
+        morph_snap.viewport_height = 600;
+        GlassStyle mg = GlassStyle::frosted(16.0f);
+        mg.morph_group_id = 7;
+        for (int i = 0; i < 3; ++i) {
+            Rect mr{16.0f + i * 120.0f, 100.0f, 104.0f, 56.0f};
+            morph_snap.glass_regions.push_back(GlassBackdropRegion{
+                .capture_rect = mr, .blur_radius = 16.0f, .morph_group_id = 7, .backdrop_dirty = true});
+            morph_snap.commands.push_back(DrawCommand{
+                .type = DrawCommandType::LiquidGlassPanel, .bounds = mr, .radii = CornerRadii::all(14.0f), .glass = mg});
+        }
+        auto morph_stats = cache_tri.render_frame(morph_snap);
+        assert(morph_stats.has_value());
+        assert(morph_stats->glass_blur_passes == 1);
+        assert(morph_stats->glass_cached_hits == 2);
+
+        // An intervening opaque quad invalidates the active morph-group capture
+        morph_snap.frame_index = 23;
+        morph_snap.commands.insert(morph_snap.commands.begin() + 2, DrawCommand{
+            .type = DrawCommandType::RoundedRect, .bounds = Rect{0, 0, 400, 40}, .fill_color = Color::from_rgb(0x111116)});
+        auto split_morph_stats = cache_tri.render_frame(morph_snap);
+        assert(split_morph_stats.has_value());
+        assert(split_morph_stats->glass_blur_passes == 2);
+        assert(split_morph_stats->glass_cached_hits == 1);
+
+        // 9c) Damage-rect vertex culling skips untouched quads while preserving cross-topology parity
+        FrameSnapshot quad_snap{};
+        quad_snap.frame_index = 24;
+        quad_snap.viewport_width = 400;
+        quad_snap.viewport_height = 600;
+        quad_snap.damage_rects.push_back(Rect{0, 0, 150, 150});
+        quad_snap.commands.push_back(DrawCommand{.type = DrawCommandType::RoundedRect, .bounds = Rect{10, 10, 80, 80}, .fill_color = Color::from_rgb(0x222222)});
+        quad_snap.commands.push_back(DrawCommand{.type = DrawCommandType::RoundedRect, .bounds = Rect{250, 10, 80, 80}, .fill_color = Color::from_rgb(0x333333)});
+        quad_snap.commands.push_back(DrawCommand{.type = DrawCommandType::RoundedRect, .bounds = Rect{10, 300, 80, 80}, .fill_color = Color::from_rgb(0x444444)});
+        quad_snap.commands.push_back(DrawCommand{.type = DrawCommandType::RoundedRect, .bounds = Rect{250, 300, 80, 80}, .fill_color = Color::from_rgb(0x555555)});
+
+        cache_tri.set_damage_culling_enabled(false);
+        auto full_quads = cache_tri.render_frame(quad_snap);
+        assert(full_quads.has_value() && full_quads->vertex_count == 24 && full_quads->damage_culled_commands == 0);
+
+        cache_tri.set_damage_culling_enabled(true);
+        cache_idx.set_damage_culling_enabled(true);
+        auto culled_tri = cache_tri.render_frame(quad_snap);
+        auto culled_idx = cache_idx.render_frame(quad_snap);
+        assert(culled_tri.has_value() && culled_idx.has_value());
+        assert(culled_tri->damage_culled_commands == 3 && culled_idx->damage_culled_commands == 3);
+        assert(culled_tri->vertex_count == 6 && culled_idx->vertex_count == 4);
+        assert(cache_tri.last_geometry_hash() == cache_idx.last_geometry_hash());
+
+        // 9d) End-to-end UiPipeline: static glass backdrop_dirty transitions true (frame 1) -> false (frame 2)
+        UiPipeline ui;
+        Widget root = Column({
+            .key = "root",
+            .children = {
+                Container({.key = "glass_hdr", .width = 400.0f, .height = 60.0f, .glass = GlassStyle::frosted(16.0f)}),
+                Container({.key = "body_box", .width = 400.0f, .height = 400.0f, .color = Color::from_rgb(0x101018)})
+            }
+        });
+        ui.mount_or_update(root);
+        FrameSnapshot f1 = ui.build_frame(400, 600);
+        FrameSnapshot f2 = ui.build_frame(400, 600);
+        cache_tri.set_damage_culling_enabled(false);
+        auto ui_s1 = cache_tri.render_frame(f1);
+        auto ui_s2 = cache_tri.render_frame(f2);
+        assert(ui_s1.has_value() && ui_s2.has_value());
+        assert(!f1.glass_regions.empty() && f1.glass_regions[0].backdrop_dirty);
+        assert(!f2.glass_regions.empty() && !f2.glass_regions[0].backdrop_dirty);
+        assert(ui_s1->glass_blur_passes == 1);
+        assert(ui_s2->glass_blur_passes == 0 && ui_s2->glass_cached_hits >= 1);
+
+        cache_tri.shutdown();
+        cache_idx.shutdown();
+    }
+
+    std::cout << "[PASS] M2 Unified IRenderer, Golden-Hash Parity (Triangles6 == Indexed4), Damage & Glass Caches, and Text Engine tests passed!\n";
     return 0;
 }

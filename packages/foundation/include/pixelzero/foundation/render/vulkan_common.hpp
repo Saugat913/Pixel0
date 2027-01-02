@@ -158,6 +158,8 @@ struct RenderStep {
     uint64_t pipeline_tag = 0; // 0 = default UI pipeline
     ScissorRect scissor{};
     LiquidGlassUniforms glass{};
+    bool backdrop_dirty = true;   // For Kind::Glass: false when static glass reuses cached backdrop
+    uint32_t morph_group_id = 0;  // For Kind::Glass: non-zero groups coalesce into one backdrop capture
 };
 
 struct CompiledFrame {
@@ -167,6 +169,7 @@ struct CompiledFrame {
     uint32_t glass_passes = 0;
     uint32_t glass_cached_hits = 0;
     uint32_t damage_rect_count = 0;
+    uint32_t damage_culled_commands = 0;
 
     void clear(QuadTopology topo) {
         topology = topo;
@@ -175,6 +178,7 @@ struct CompiledFrame {
         glass_passes = 0;
         glass_cached_hits = 0;
         damage_rect_count = 0;
+        damage_culled_commands = 0;
     }
 
     // Topology-normalized deterministic FNV-1a 64-bit hash of the compiled geometry & glass steps.
@@ -191,6 +195,8 @@ struct FrameCompilerCallbacks {
     bool enable_glass_steps = true;
     // If true, snaps glyph positions to integer physical pixels for crisp 1:1 desktop rendering.
     bool snap_glyph_pixels = true;
+    // If true and snapshot.damage_rects is non-empty, skips vertex emission for commands outside damage rects.
+    bool enable_damage_culling = false;
 };
 
 // Compiles a declarative FrameSnapshot into GPU vertices and batched RenderSteps.
@@ -226,10 +232,13 @@ public:
     [[nodiscard]] const CompiledFrame& last_compiled_frame() const noexcept { return compiled_; }
     [[nodiscard]] uint64_t last_geometry_hash() const noexcept { return compiled_.geometry_hash(); }
     [[nodiscard]] const PipelineWarmupStats& warmup_stats() const noexcept { return warmup_stats_; }
+    void set_damage_culling_enabled(bool enabled) noexcept { enable_damage_culling_ = enabled; }
+    [[nodiscard]] bool damage_culling_enabled() const noexcept { return enable_damage_culling_; }
 
 private:
     QuadTopology topology_;
     bool enable_glass_steps_;
+    bool enable_damage_culling_ = false;
     bool initialized_ = false;
     bool surface_valid_ = false;
     uint32_t width_ = 0;

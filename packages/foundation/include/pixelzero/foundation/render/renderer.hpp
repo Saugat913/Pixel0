@@ -32,6 +32,7 @@ struct RenderFrameStats {
     uint32_t glass_blur_passes = 0;
     uint32_t glass_cached_hits = 0;
     uint32_t damage_rect_count = 0;
+    uint32_t damage_culled_commands = 0;
     uint32_t dynamic_texture_count = 0;
     double gpu_submit_ms = 0.0;
 };
