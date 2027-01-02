@@ -1,6 +1,7 @@
 #include "pixelzero/foundation/ui/ime.hpp"
 #include "pixelzero/foundation/ui/widgets.hpp"
 #include "pixelzero/testing/widget_tester.hpp"
+#include "pixelzero/foundation/ui/components.hpp"
 
 #include <cassert>
 #include <iostream>
@@ -177,6 +178,165 @@ int main() {
     assert(glass_tester.pipeline().find_by_key("glass_cta").value()->glow_spring.value > 0.1f);
     assert(glass_tester.pipeline().find_by_key("glass_cta").value()->scale_spring.value < 0.99f);
 
-    std::cout << "[PASS] M3 Retained UI, Custom Layout, Gestures, IME, Lucide SystemIcons, Spring Physics & Software Renderer tests passed!\n";
+    // 8) Sliver Protocol (CustomScrollView, SliverAppBar pinned collapse, lazy 10k SliverList, SliverGrid, SliverFillRemaining, SliverTree)
+    {
+        // 8a) Pinned collapsible SliverAppBar + SliverToBoxAdapter + lazy 10,000-item SliverList
+        int list_builds = 0;
+        auto make_sliver_page = [&](float scroll_off) {
+            return CustomScrollView({
+                .key = "main_slivers",
+                .scroll_offset = scroll_off,
+                .cache_extent = 100.0f,
+                .slivers = {
+                    SliverAppBar({
+                        .key = "hero_bar",
+                        .title = "Library",
+                        .subtitle = "10,000 tracks",
+                        .collapsed_height = 56.0f,
+                        .expanded_height = 160.0f,
+                        .pinned = true
+                    }),
+                    SliverToBoxAdapter(
+                        Container({.key = "banner", .width = 400.0f, .height = 80.0f, .color = Color::from_rgb(0x1E293B)}),
+                        "banner_sliver"
+                    ),
+                    SliverList({
+                        .key = "big_list",
+                        .item_extent = 50.0f,
+                        .item_count = 10000,
+                        .item_builder = [&](size_t idx) {
+                            ++list_builds;
+                            return Container({
+                                .key = "row_" + std::to_string(idx),
+                                .height = 50.0f,
+                                .color = (idx % 2 == 0) ? Color::from_rgb(0x111827) : Color::from_rgb(0x1F2937),
+                                .children = { Text("Item " + std::to_string(idx)) }
+                            });
+                        }
+                    })
+                }
+            });
+        };
+
+        UiPipeline sliver_ui(ExpressiveTheme::dark());
+        sliver_ui.mount_or_update(make_sliver_page(0.0f));
+        auto s_top = sliver_ui.build_frame(400, 600);
+        assert(!s_top.commands.empty());
+
+        const auto* hdr0 = sliver_ui.find_by_key("hero_bar").value();
+        assert(std::abs(hdr0->sliver_geometry.scroll_extent - 160.0f) < 0.5f);
+        assert(std::abs(hdr0->sliver_geometry.paint_extent - 160.0f) < 0.5f);
+        assert(hdr0->sliver_geometry.first_progress < 0.01f);
+        assert(std::abs(hdr0->layout_rect.y - 0.0f) < 0.5f);
+
+        const auto* list0 = sliver_ui.find_by_key("big_list").value();
+        assert(std::abs(list0->sliver_geometry.scroll_extent - 500000.0f) < 1.0f);
+        assert(list0->sliver_geometry.first_visible_index == 0);
+        assert(list0->sliver_geometry.visible_count > 0 && list0->sliver_geometry.visible_count <= 10);
+        assert(list0->children.size() < 25 && "10,000-item SliverList must only materialize visible + cache items!");
+
+        // Scroll past the app bar & banner into the middle of the 10,000-item list
+        int builds_before_scroll = list_builds;
+        UiPipeline scrolled_ui(ExpressiveTheme::dark());
+        scrolled_ui.mount_or_update(make_sliver_page(160.0f + 80.0f + 250000.0f));
+        (void)scrolled_ui.build_frame(400, 600);
+
+        const auto* hdr_pinned = scrolled_ui.find_by_key("hero_bar").value();
+        assert(std::abs(hdr_pinned->sliver_geometry.paint_extent - 56.0f) < 0.5f);
+        assert(hdr_pinned->sliver_geometry.first_progress > 0.99f);
+        assert(std::abs(hdr_pinned->layout_rect.y - 0.0f) < 0.5f);
+
+        const auto* list_mid = scrolled_ui.find_by_key("big_list").value();
+        assert(list_mid->sliver_geometry.first_visible_index == 5000);
+        assert(list_mid->children.size() < 25);
+        assert(list_builds - builds_before_scroll < 25);
+
+        // 8b) Lazy 1,000-item 3-column SliverGrid + SliverFillRemaining
+        UiPipeline grid_ui(ExpressiveTheme::dark());
+        grid_ui.mount_or_update(CustomScrollView({
+            .key = "grid_sv",
+            .cache_extent = 100.0f,
+            .slivers = {
+                SliverGrid({
+                    .key = "album_grid",
+                    .cross_axis_count = 3,
+                    .main_axis_spacing = 10.0f,
+                    .cross_axis_spacing = 8.0f,
+                    .item_extent = 100.0f,
+                    .item_count = 1000,
+                    .item_builder = [](size_t idx) {
+                        return Container({
+                            .key = "cell_" + std::to_string(idx),
+                            .color = Color::from_rgb(0x2563EB)
+                        });
+                    }
+                })
+            }
+        }));
+        (void)grid_ui.build_frame(400, 600);
+        const auto* grid_node = grid_ui.find_by_key("album_grid").value();
+        assert(grid_node->children.size() < 40 && "1,000-item SliverGrid must virtualize rows!");
+        assert(grid_node->sliver_geometry.visible_count == 18); // 6 visible rows * 3 cols
+        const auto* cell1 = grid_ui.find_by_key("cell_1").value();
+        assert(std::abs(cell1->layout_rect.w - 128.0f) < 0.5f);
+        assert(std::abs(cell1->layout_rect.x - 136.0f) < 0.5f); // 128 + 8 spacing
+
+        // 8c) SliverFillRemaining fills remaining viewport height below short slivers
+        UiPipeline fill_ui(ExpressiveTheme::dark());
+        fill_ui.mount_or_update(CustomScrollView({
+            .key = "fill_sv",
+            .slivers = {
+                SliverToBoxAdapter(Container({.key = "top_box", .width = 400.0f, .height = 120.0f}), "top_sliver"),
+                SliverFillRemaining(Container({.key = "empty_state", .color = Color::from_rgb(0x0F172A)}), "fill_sliver")
+            }
+        }));
+        (void)fill_ui.build_frame(400, 600);
+        const auto* fill_node = fill_ui.find_by_key("fill_sliver").value();
+        assert(std::abs(fill_node->sliver_geometry.paint_extent - 480.0f) < 0.5f);
+
+        // 8d) SliverTree expand/collapse virtualization
+        std::vector<SliverTreeNode> tree_roots = {
+            SliverTreeNode{
+                .id = "src", .label = "src", .expanded = true,
+                .children = {
+                    SliverTreeNode{.id = "main", .label = "main.cpp"},
+                    SliverTreeNode{.id = "app", .label = "app.cpp"}
+                }
+            },
+            SliverTreeNode{
+                .id = "tests", .label = "tests", .expanded = false,
+                .children = {
+                    SliverTreeNode{.id = "t1", .label = "test1.cpp"},
+                    SliverTreeNode{.id = "t2", .label = "test2.cpp"},
+                    SliverTreeNode{.id = "t3", .label = "test3.cpp"}
+                }
+            }
+        };
+        UiPipeline tree_ui(ExpressiveTheme::dark());
+        tree_ui.mount_or_update(CustomScrollView({
+            .key = "tree_sv",
+            .slivers = { SliverTree({.key = "file_tree", .roots = tree_roots, .row_height = 40.0f}) }
+        }));
+        (void)tree_ui.build_frame(320, 400);
+        const auto* tree_n1 = tree_ui.find_by_key("file_tree").value();
+        assert(std::abs(tree_n1->sliver_geometry.scroll_extent - 160.0f) < 0.5f); // 4 visible nodes * 40px
+
+        tree_roots[1].expanded = true;
+        tree_ui.mount_or_update(CustomScrollView({
+            .key = "tree_sv",
+            .slivers = { SliverTree({.key = "file_tree", .roots = tree_roots, .row_height = 40.0f}) }
+        }));
+        (void)tree_ui.build_frame(320, 400);
+        const auto* tree_n2 = tree_ui.find_by_key("file_tree").value();
+        assert(std::abs(tree_n2->sliver_geometry.scroll_extent - 280.0f) < 0.5f); // 7 visible nodes * 40px
+
+        // 8e) Scroll wheel physics on CustomScrollView advances live_scroll_offset
+        sliver_ui.dispatch_scroll(200.0f, 300.0f, 0.0f, -2.0f);
+        for (int s = 0; s < 10; ++s) sliver_ui.step_animations(0.016f);
+        (void)sliver_ui.build_frame(400, 600);
+        assert(sliver_ui.find_by_key("main_slivers").value()->live_scroll_offset > 10.0f);
+    }
+
+    std::cout << "[PASS] M3 Retained UI, Sliver Protocol, Custom Layout, Gestures, IME, Lucide SystemIcons, Spring Physics & Software Renderer tests passed!\n";
     return 0;
 }

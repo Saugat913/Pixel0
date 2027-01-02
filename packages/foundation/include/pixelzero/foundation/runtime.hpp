@@ -55,7 +55,7 @@ class RenderInstance {
 public:
     using FrameConsumer = std::function<void(const FrameSnapshotPacket&)>;
 
-    explicit RenderInstance(FrameConsumer consumer = {});
+    explicit RenderInstance(FrameConsumer consumer = {}, bool coalesce_stale = false);
     ~RenderInstance();
 
     RenderInstance(const RenderInstance&) = delete;
@@ -64,8 +64,20 @@ public:
     // Called from UI/Input Instance: lock-free SPSC submit
     bool submit_snapshot(FrameSnapshotPacket packet);
 
+    // Executes a control barrier (initialize/resize/shutdown/flush) synchronously on the render thread.
+    // Ensures the render thread exclusively owns all GPU state with zero cross-thread races.
+    bool dispatch_sync(std::function<void()> fn);
+
     [[nodiscard]] uint64_t frames_consumed() const noexcept {
         return frames_consumed_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] uint64_t frames_dropped() const noexcept {
+        return frames_dropped_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] size_t pending_snapshots() const noexcept {
+        return snapshot_queue_.size();
     }
 
     [[nodiscard]] std::thread::id thread_id() const noexcept {
@@ -78,9 +90,12 @@ private:
     void thread_loop();
 
     FrameConsumer consumer_;
+    bool coalesce_stale_ = false;
     SpscQueue<FrameSnapshotPacket, 16> snapshot_queue_;
+    std::queue<std::function<void()>> control_queue_;
     std::atomic<bool> running_{true};
     std::atomic<uint64_t> frames_consumed_{0};
+    std::atomic<uint64_t> frames_dropped_{0};
     std::atomic<std::thread::id> render_thread_id_{};
     std::mutex wake_mutex_;
     std::condition_variable wake_cv_;
