@@ -1,4 +1,6 @@
 #include "pixelzero/foundation/platform/desktop_platform.hpp"
+#include "pixelzero/foundation/platform/host_coordinator.hpp"
+#include "pixelzero/foundation/debug/profiler.hpp"
 #include "pixelzero/foundation/assets/cache_manager.hpp"
 #include "pixelzero/foundation/video/video_player.hpp"
 #include "pixelzero/foundation/platform/native_modules.hpp"
@@ -179,30 +181,56 @@ uint32_t GLFWRuntime::active_ref_count() noexcept { return 0; }
 // DesktopApplication Lifecycle Manager
 // ---------------------------------------------------------------------------
 struct DesktopApplication::UiState {
-    std::unique_ptr<UiPipeline> pipeline;
-    bool has_mounted = false;
+    struct Adapter final : public HostAdapter {
+        DesktopApplication* owner = nullptr;
+        DesktopPlatform* platform = nullptr;
+
+        void request_vsync() override {
+            if (platform) platform->post_empty_event();
+        }
+        void pump_events(bool is_suspended, bool needs_continuous) override {
+            if (!platform) return;
+            if (is_suspended) {
+                platform->wait_events(0.1);
+            } else if (!needs_continuous) {
+                platform->wait_events(0.05);
+            } else {
+                platform->poll_events();
+            }
+        }
+        Widget decorate_root(Widget root) override {
+            return owner ? owner->wrap_with_title_bar(std::move(root)) : std::move(root);
+        }
+    };
+
+    Adapter adapter;
+    HostCoordinator coordinator;
     bool left_mouse_down = false;
     float last_mouse_x = 0.0f;
     float last_mouse_y = 0.0f;
     bool hover_traffic_lights = false;
     std::chrono::steady_clock::time_point last_titlebar_click{};
-    std::atomic<int64_t> active_until_ns{0};
 
     void extend_active(int64_t ms) noexcept {
-        int64_t target = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            (std::chrono::steady_clock::now() + std::chrono::milliseconds(ms)).time_since_epoch()).count();
-        int64_t cur = active_until_ns.load(std::memory_order_relaxed);
-        while (cur < target && !active_until_ns.compare_exchange_weak(cur, target, std::memory_order_release)) {}
-    }
-    [[nodiscard]] bool is_in_grace() const noexcept {
-        int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-        return now < active_until_ns.load(std::memory_order_acquire);
+        coordinator.extend_grace(ms);
     }
 };
 
+namespace {
+
+SurfaceHandle make_desktop_surface(const DesktopWindow& w) noexcept {
+    return SurfaceHandle{
+        const_cast<DesktopWindow*>(&w),
+        w.framebuffer_width(),
+        w.framebuffer_height(),
+        std::max(0.5f, w.content_scale_x())
+    };
+}
+
+} // namespace
+
 DesktopApplication::DesktopApplication(std::unique_ptr<DesktopPlatform> platform,
-                                       std::unique_ptr<DesktopRendererSurface> renderer)
+                                       std::unique_ptr<IRenderer> renderer)
     : platform_(std::move(platform)),
       renderer_(std::move(renderer)),
       ui_state_(std::make_unique<UiState>()) {}
@@ -241,11 +269,11 @@ void DesktopApplication::wire_window_events() {
                                platform_ ? platform_->capabilities().platform : compile_time_platform(),
                                static_cast<float>(fb_w), static_cast<float>(fb_h));
         }
-        if (renderer_) {
-            if (!renderer_->is_ready() && window_) {
-                (void)renderer_->initialize(*window_);
+        if (auto* active_r = ui_state_->coordinator.active_renderer()) {
+            if (!active_r->is_ready() && window_) {
+                (void)active_r->initialize(make_desktop_surface(*window_));
             } else {
-                renderer_->resize(fb_w, fb_h, dpr);
+                (void)active_r->resize(fb_w, fb_h, dpr);
             }
         }
         widget_tree_dirty_ = true;
@@ -260,8 +288,9 @@ void DesktopApplication::wire_window_events() {
                            platform_ ? platform_->capabilities().platform : compile_time_platform(),
                            static_cast<float>(window_->framebuffer_width()),
                            static_cast<float>(window_->framebuffer_height()));
-        if (renderer_ && renderer_->is_ready() && window_->framebuffer_width() > 0 && window_->framebuffer_height() > 0) {
-            renderer_->resize(window_->framebuffer_width(), window_->framebuffer_height(), dpr);
+        if (auto* active_r = ui_state_->coordinator.active_renderer();
+            active_r && active_r->is_ready() && window_->framebuffer_width() > 0 && window_->framebuffer_height() > 0) {
+            (void)active_r->resize(window_->framebuffer_width(), window_->framebuffer_height(), dpr);
         }
         widget_tree_dirty_ = true;
     };
@@ -309,14 +338,9 @@ void DesktopApplication::wire_window_events() {
             }
         }
 
-        if (ui_state_->pipeline && ui_state_->left_mouse_down) {
-            auto now_ms = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count());
-            ui_state_->pipeline->dispatch_pointer(PointerEvent{
-                .type = PointerEventType::Move, .x = pe.x, .y = pe.y, .timestamp_ms = now_ms});
+        if (ui_state_->left_mouse_down) {
+            ui_state_->coordinator.dispatch_pointer(PointerEventType::Move, pe.x, pe.y, 0, 450);
             widget_tree_dirty_.store(true, std::memory_order_release);
-            ui_state_->extend_active(450);
         }
     };
 
@@ -348,23 +372,15 @@ void DesktopApplication::wire_window_events() {
             }
         }
 
-        if (ui_state_->pipeline) {
-            auto now_ms = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count());
-            ui_state_->pipeline->dispatch_pointer(PointerEvent{
-                .type = pe.pressed ? PointerEventType::Down : PointerEventType::Up,
-                .x = pe.x, .y = pe.y, .timestamp_ms = now_ms});
-            widget_tree_dirty_.store(true, std::memory_order_release);
-            ui_state_->extend_active(500);
-        }
+        ui_state_->coordinator.dispatch_pointer(
+            pe.pressed ? PointerEventType::Down : PointerEventType::Up,
+            pe.x, pe.y, 0, 500);
+        widget_tree_dirty_.store(true, std::memory_order_release);
     };
 
     ev.on_scroll = [this](const DesktopPointerEvent& pe) {
-        if (!ui_state_->pipeline) return;
-        ui_state_->pipeline->dispatch_scroll(ui_state_->last_mouse_x, ui_state_->last_mouse_y, pe.scroll_dx, pe.scroll_dy);
+        ui_state_->coordinator.dispatch_scroll(ui_state_->last_mouse_x, ui_state_->last_mouse_y, pe.scroll_dx, pe.scroll_dy, 550);
         widget_tree_dirty_.store(true, std::memory_order_release);
-        ui_state_->extend_active(550);
     };
 
     ev.on_key = [this](const DesktopKeyEvent& ke) {
@@ -758,28 +774,32 @@ Status DesktopApplication::initialize(App& app, const WindowConfig& window_cfg) 
     last_fb_w_ = window_->framebuffer_width();
     last_fb_h_ = window_->framebuffer_height();
     float dpr = std::max(0.5f, window_->content_scale_x());
-    MediaQuery::update(static_cast<float>(window_->logical_width()),
-                       static_cast<float>(window_->logical_height()),
-                       dpr,
-                       platform_->capabilities().platform,
-                       static_cast<float>(last_fb_w_),
-                       static_cast<float>(last_fb_h_));
 
-    ui_state_->pipeline = std::make_unique<UiPipeline>(app.app_theme());
-    ui_state_->has_mounted = false;
-    ui_state_->extend_active(1000);
+    ui_state_->adapter.owner = this;
+    ui_state_->adapter.platform = platform_.get();
+    (void)ui_state_->coordinator.initialize(
+        app, renderer_.get(), ui_state_->adapter, platform_->capabilities().platform, use_render_thread_);
     app.set_rebuild_callback(mark_active);
 
     wire_window_events();
 
     render_suspended_ = window_->is_minimized() || !window_->is_visible() || (last_fb_w_ == 0 || last_fb_h_ == 0);
-    if (renderer_ && !render_suspended_) {
-        auto rst = renderer_->initialize(*window_);
+    SurfaceHandle init_surf = make_desktop_surface(*window_);
+    if (auto* active_r = ui_state_->coordinator.active_renderer(); active_r && !render_suspended_) {
+        auto rst = active_r->initialize(init_surf);
         if (!rst.ok()) {
+            ui_state_->coordinator.shutdown();
             window_.reset();
             platform_->shutdown();
             return rst;
         }
+    }
+    ui_state_->coordinator.on_surface_changed(
+        window_->logical_width(), window_->logical_height(),
+        last_fb_w_, last_fb_h_, dpr,
+        render_suspended_ ? nullptr : &init_surf);
+    if (render_suspended_) {
+        ui_state_->coordinator.on_window_suspended(true);
     }
 
     initialized_ = true;
@@ -791,18 +811,12 @@ Status DesktopApplication::initialize(App& app, const WindowConfig& window_cfg) 
 bool DesktopApplication::step(float dt_sec) {
     if (!initialized_ || !running_ || !window_) return false;
 
-    const bool in_grace = ui_state_->is_in_grace();
-    const bool needs_continuous = widget_tree_dirty_.load(std::memory_order_acquire) || !ui_state_->has_mounted || in_grace ||
-                                  (ui_state_->pipeline && ui_state_->pipeline->has_active_animations());
-
-    if (render_suspended_) {
-        platform_->wait_events(0.1);
-    } else if (!needs_continuous) {
-        // Adaptive idle gating: wait cleanly for OS input/cache/rebuild wakeup (0% GPU burn when static!)
-        platform_->wait_events(0.05);
-    } else {
-        platform_->poll_events();
+    if (widget_tree_dirty_.exchange(false, std::memory_order_acq_rel)) {
+        ui_state_->coordinator.request_rebuild(false, 450);
     }
+
+    // Pump platform events before checking window state & framebuffer changes
+    ui_state_->adapter.pump_events(render_suspended_, ui_state_->coordinator.needs_continuous_frames());
 
     if (!running_ || window_->should_close()) {
         running_ = false;
@@ -812,58 +826,38 @@ bool DesktopApplication::step(float dt_sec) {
     // Check minimized or zero-sized framebuffer
     const uint32_t fb_w = window_->framebuffer_width();
     const uint32_t fb_h = window_->framebuffer_height();
-    if (window_->is_minimized() || !window_->is_visible() || fb_w == 0 || fb_h == 0) {
-        render_suspended_ = true;
+    const bool now_suspended = window_->is_minimized() || !window_->is_visible() || fb_w == 0 || fb_h == 0;
+    if (now_suspended != render_suspended_) {
+        render_suspended_ = now_suspended;
+        ui_state_->coordinator.on_window_suspended(now_suspended);
+    }
+    if (now_suspended) {
         ++skipped_minimized_frames_;
         return true;
     }
-    render_suspended_ = false;
 
     if (fb_w != last_fb_w_ || fb_h != last_fb_h_) {
         last_fb_w_ = fb_w;
         last_fb_h_ = fb_h;
         float dpr = std::max(0.5f, window_->content_scale_x());
-        if (renderer_) {
-            if (!renderer_->is_ready()) (void)renderer_->initialize(*window_);
-            else renderer_->resize(fb_w, fb_h, dpr);
-        }
-        widget_tree_dirty_.store(true, std::memory_order_release);
-        ui_state_->extend_active(500);
+        SurfaceHandle surf = make_desktop_surface(*window_);
+        ui_state_->coordinator.on_surface_changed(
+            window_->logical_width(), window_->logical_height(),
+            fb_w, fb_h, dpr, &surf);
     }
 
-    float dt = std::clamp(dt_sec, 0.001f, 0.05f);
-    bool app_tick = (app_ && app_->tick_fn()) ? app_->tick_fn()(dt) : false;
-    bool nav_tick = Navigator::tick(dt);
-    bool spring_tick = ui_state_->pipeline ? ui_state_->pipeline->step_animations(dt) : false;
-    bool has_anims = ui_state_->pipeline && ui_state_->pipeline->has_active_animations();
-    bool dirty = widget_tree_dirty_.exchange(false, std::memory_order_acq_rel);
-
-    if (app_tick || nav_tick || spring_tick || has_anims || dirty) {
-        ui_state_->extend_active(450);
+    if (auto* active_r = ui_state_->coordinator.active_renderer(); active_r && !active_r->is_ready()) {
+        (void)active_r->initialize(make_desktop_surface(*window_));
     }
 
-    // Always render AND rebuild widget tree when dirty or animating (matches AndroidHost::render_now!)
-    // Skipping mount_or_update during nav_tick/app_tick/spring_tick froze transitions on frame 1!
-    const bool do_rebuild = dirty || app_tick || nav_tick || spring_tick || !ui_state_->has_mounted;
-    const bool should_render = do_rebuild || has_anims || ui_state_->is_in_grace();
+    // Delegate tick -> rebuild -> paint -> render to unified HostCoordinator
+    auto* prev_plat = ui_state_->adapter.platform;
+    ui_state_->adapter.platform = nullptr;
+    auto outcome = ui_state_->coordinator.step_frame(dt_sec);
+    ui_state_->adapter.platform = prev_plat;
 
-    if (should_render && ui_state_->pipeline && app_ && app_->root_builder()) {
-        if (do_rebuild) {
-            ui_state_->pipeline->mount_or_update(wrap_with_title_bar(app_->root_builder()()));
-            ui_state_->has_mounted = true;
-        }
-        const auto& snap = ui_state_->pipeline->build_frame(
-            std::max<uint32_t>(1, window_->logical_width()),
-            std::max<uint32_t>(1, window_->logical_height()));
-        if (renderer_) {
-            if (!renderer_->is_ready()) {
-                (void)renderer_->initialize(*window_);
-            }
-            if (renderer_->is_ready()) {
-                (void)renderer_->render_snapshot(snap);
-            }
-        }
-        ++rendered_frames_;
+    if (outcome == FrameStepOutcome::Rendered) {
+        rendered_frames_ = ui_state_->coordinator.rendered_frames();
     }
 
     return running_ && !window_->should_close();
@@ -899,15 +893,9 @@ void DesktopApplication::shutdown() {
     if (!initialized_) return;
     initialized_ = false;
 
-    // Notify app listeners (network engines, sockets, timers) to close cleanly BEFORE tearing down UI/GPU
-    native::AppLifecycle::dispatch(native::LifecycleEvent::Terminate);
-
-    // Strict teardown order: tray -> renderer surface -> window -> platform runtime
+    // Strict teardown order: tray -> coordinator (AppLifecycle::Terminate + renderer + pipeline) -> window -> platform runtime
     SystemTray::hide();
-    if (renderer_) {
-        renderer_->shutdown();
-    }
-    ui_state_->pipeline.reset();
+    ui_state_->coordinator.shutdown();
     window_.reset();
     if (platform_) {
         platform_->shutdown();
@@ -927,7 +915,7 @@ std::unique_ptr<DesktopPlatform> create_default_desktop_platform() {
 #endif
 }
 
-std::unique_ptr<DesktopRendererSurface> create_default_desktop_renderer(DesktopPlatform& platform) {
+std::unique_ptr<IRenderer> create_default_desktop_renderer(DesktopPlatform& platform) {
 #if defined(__ANDROID__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
     (void)platform;
     return nullptr;
@@ -986,6 +974,34 @@ int run_desktop_app(int argc, char** argv) {
         }
     }
 
+    // Parse --trace <path> / --trace=<path> (or PIXELZERO_TRACE env var) for Chrome Trace JSON export
+    struct ScopedTraceGuard {
+        bool active = false;
+        ~ScopedTraceGuard() {
+            if (active) FrameProfiler::instance().stop_trace();
+        }
+    } trace_guard;
+    {
+        std::string trace_out;
+        for (int i = 1; i < argc && argv; ++i) {
+            if (!argv[i]) continue;
+            std::string_view arg(argv[i]);
+            if (arg == "--trace" && i + 1 < argc && argv[i + 1]) {
+                trace_out = argv[++i];
+            } else if (arg.rfind("--trace=", 0) == 0 && arg.size() > 8) {
+                trace_out = std::string(arg.substr(8));
+            }
+        }
+        if (trace_out.empty()) {
+            if (const char* env_trace = std::getenv("PIXELZERO_TRACE"); env_trace && env_trace[0] != '\0') {
+                trace_out = env_trace;
+            }
+        }
+        if (!trace_out.empty()) {
+            trace_guard.active = FrameProfiler::instance().start_trace(trace_out);
+        }
+    }
+
     auto platform = create_default_desktop_platform();
     if (!platform || !platform->capabilities().is_desktop) {
         return run_headless_app();
@@ -1040,6 +1056,7 @@ int run_desktop_app(int argc, char** argv) {
 
     auto renderer = create_default_desktop_renderer(*platform);
     DesktopApplication desktop_app(std::move(platform), std::move(renderer));
+    desktop_app.set_render_thread_enabled(true);
 
     const auto& wopt = app.app_window_options();
     WindowConfig cfg{};
