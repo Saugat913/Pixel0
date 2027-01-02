@@ -41,6 +41,10 @@ else()
 endif()
 add_test(NAME M7_DesktopPlatform COMMAND test_m7_desktop_platform)
 
+add_executable(test_host_coordinator test_host_coordinator.cpp)
+target_link_libraries(test_host_coordinator PRIVATE pixelzero::foundation)
+add_test(NAME HostCoordinator COMMAND test_host_coordinator)
+
 add_executable(test_storage_transactions test_storage_transactions.cpp)
 target_link_libraries(test_storage_transactions PRIVATE pixelzero::vendor::sqlite)
 add_test(NAME StorageTransactions COMMAND test_storage_transactions)
