@@ -1121,6 +1121,58 @@ Size UiPipeline::layout_node(ElementId id, BoxConstraints constraints, Vec2 orig
             break;
         }
 
+        case WidgetKind::CustomPaint: {
+            Size child_sz{0.0f, 0.0f};
+            if (!node->children.empty()) {
+                BoxConstraints cc = BoxConstraints::loose(
+                    w.width.value_or(constraints.max_width),
+                    w.height.value_or(constraints.max_height));
+                child_sz = layout_node(node->children[0], cc, origin);
+            }
+            final_size = constraints.constrain({
+                w.width.value_or(child_sz.width),
+                w.height.value_or(child_sz.height)
+            });
+            break;
+        }
+
+        case WidgetKind::CustomLayout: {
+            const std::vector<ElementId> kids = node->children;
+            BoxConstraints avail = constraints;
+            if (w.width.has_value())  { avail.min_width = *w.width;   avail.max_width = *w.width; }
+            if (w.height.has_value()) { avail.min_height = *w.height; avail.max_height = *w.height; }
+
+            if (w.custom_escape && w.custom_escape->on_layout) {
+                CustomLayoutContext ctx(
+                    avail,
+                    kids.size(),
+                    [this, &kids, origin](size_t idx, BoxConstraints cc) -> Size {
+                        return layout_node(kids[idx], cc, origin);
+                    },
+                    [this, &kids, origin](size_t idx, Vec2 local_off) {
+                        if (auto cr = elements_.get(kids[idx]); cr.has_value()) {
+                            const float dx = (origin.x + local_off.x) - cr.value()->layout_rect.x;
+                            const float dy = (origin.y + local_off.y) - cr.value()->layout_rect.y;
+                            if (dx != 0.0f || dy != 0.0f) {
+                                shift_subtree(kids[idx], dx, dy);
+                            }
+                        }
+                    },
+                    [this, &kids](size_t idx, IntrinsicAxis ax, IntrinsicMode md) -> float {
+                        return intrinsic_size(kids[idx], ax, md);
+                    });
+                Size chosen = w.custom_escape->on_layout(ctx);
+                final_size = constraints.constrain({
+                    w.width.value_or(chosen.width),
+                    w.height.value_or(chosen.height)
+                });
+            } else {
+                final_size = constraints.constrain({w.width.value_or(0.0f), w.height.value_or(0.0f)});
+            }
+            node = elements_.get(id).value();
+            break;
+        }
+
         case WidgetKind::Stack: {
             float max_w = std::isinf(constraints.max_width) ? 0.0f : constraints.max_width;
             float max_h = std::isinf(constraints.max_height) ? 0.0f : constraints.max_height;
@@ -2728,11 +2780,19 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
 
     node->dirty &= static_cast<uint8_t>(~(DirtyNeedsPaint | DirtyNeedsComposite));
 
-    const bool clip_children = is_scrollable_kind(w.kind);
+    const bool clip_children = is_scrollable_kind(w.kind) ||
+                               (w.kind == WidgetKind::CustomPaint && w.custom_escape && w.custom_escape->clip_to_bounds);
     std::optional<Rect> child_clip = active_clip;
     if (clip_children) {
         snap.commands.push_back(DrawCommand{.type = DrawCommandType::PushClip, .bounds = node->layout_rect});
         child_clip = node->layout_rect;
+    }
+
+    // CustomPaint background painter (executes before child subtree)
+    if (w.kind == WidgetKind::CustomPaint && w.custom_escape && w.custom_escape->on_paint) {
+        PaintContext pctx(snap, draw_rect, eff_opacity, &text_engine_, default_font_);
+        w.custom_escape->on_paint(pctx);
+        pctx.finalize();
     }
 
     const size_t cmd_before_children = snap.commands.size();
@@ -2921,6 +2981,13 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
                 });
             }
         }
+    }
+
+    // CustomPaint foreground painter (executes on top of child subtree)
+    if (w.kind == WidgetKind::CustomPaint && w.custom_escape && w.custom_escape->on_foreground_paint) {
+        PaintContext fg_ctx(snap, draw_rect, eff_opacity, &text_engine_, default_font_);
+        w.custom_escape->on_foreground_paint(fg_ctx);
+        fg_ctx.finalize();
     }
 
     if (clip_children) {

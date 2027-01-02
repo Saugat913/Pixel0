@@ -546,6 +546,80 @@ int main() {
         assert(sn_drag->live_scroll_offset > prev_y + 20.0f);
     }
 
-    std::cout << "[PASS] M3 Retained UI, Sliver Protocol, Intrinsic Layout, TwoDimensionalScrollView, Gestures, IME, Lucide SystemIcons, Spring Physics & Software Renderer tests passed!\n";
+    // 11) CustomPaint & CustomLayout Escape Hatches (Bar/Line Chart + Unbalanced Clip Guard + Radial Delegate)
+    {
+        WidgetTester chart_tester(300, 200, ExpressiveTheme::dark());
+        const auto chart_snap = chart_tester.pump(CustomPaint({
+            .key = "bar_chart",
+            .width = 300.0f,
+            .height = 200.0f,
+            .clip_to_bounds = true,
+            .on_paint = [](PaintContext& ctx) {
+                ctx.rounded_rect(Rect{0, 0, ctx.size().width, ctx.size().height}, 12.0f, Color::from_rgb(0x111827));
+                // Deliberately omit pop_clip() to verify PaintContext::finalize() auto-balances stacks!
+                ctx.push_clip(Rect{10, 10, 280, 180});
+                const float vals[4] = {40.0f, 95.0f, 65.0f, 130.0f};
+                for (int i = 0; i < 4; ++i) {
+                    ctx.rounded_rect(Rect{24.0f + i * 64.0f, 180.0f - vals[i], 40.0f, vals[i]},
+                                     6.0f, Color::from_rgb(0x22C55E));
+                }
+                ctx.line(Vec2{20, 180}, Vec2{280, 40}, Color::from_rgb(0x38BDF8), 2.5f);
+            },
+            .on_foreground_paint = [](PaintContext& ctx) {
+                ctx.circle(Vec2{260, 40}, 8.0f, Color::from_rgb(0xF59E0B));
+            },
+            .child = Center(Text("Chart", {.key = "chart_lbl", .font_size = 14.0f}))
+        }));
+
+        // Verify PushClip/PopClip and PushRotation/PopRotation are 100% balanced even with omitted pop_clip()!
+        int clip_balance = 0;
+        int rot_balance = 0;
+        int rect_cmds = 0;
+        for (const auto& cmd : chart_snap.commands) {
+            if (cmd.type == DrawCommandType::PushClip) ++clip_balance;
+            else if (cmd.type == DrawCommandType::PopClip) --clip_balance;
+            else if (cmd.type == DrawCommandType::PushRotation) ++rot_balance;
+            else if (cmd.type == DrawCommandType::PopRotation) --rot_balance;
+            else if (cmd.type == DrawCommandType::RoundedRect) ++rect_cmds;
+        }
+        assert(clip_balance == 0 && "PaintContext::finalize() must auto-balance PushClip/PopClip!");
+        assert(rot_balance == 0);
+        assert(rect_cmds >= 7); // bg + 4 bars + line + foreground circle
+        // Verify foreground circle actually painted orange pixels at (260, 40)
+        Color px = chart_tester.renderer().pixel_at(260, 40);
+        assert(px.r > 200 && px.g > 120 && px.b < 60);
+
+        // CustomLayout delegate: diagonal staircase layout using layout_child + position_child + child_intrinsic_size
+        UiPipeline cl_ui(ExpressiveTheme::dark());
+        cl_ui.mount_or_update(CustomLayout({
+            .key = "staircase",
+            .on_layout = [](CustomLayoutContext& ctx) -> Size {
+                float x = 0.0f;
+                float y = 0.0f;
+                for (size_t i = 0; i < ctx.child_count(); ++i) {
+                    float iw = ctx.child_intrinsic_size(i, IntrinsicAxis::Width, IntrinsicMode::Max);
+                    Size cs = ctx.layout_child(i, BoxConstraints::loose(iw, 100.0f));
+                    ctx.position_child(i, Vec2{x, y});
+                    x += cs.width + 10.0f;
+                    y += cs.height + 5.0f;
+                }
+                return Size{x, y};
+            },
+            .children = {
+                Container({.key = "step0", .width = 40.0f, .height = 20.0f}),
+                Container({.key = "step1", .width = 60.0f, .height = 30.0f}),
+                Container({.key = "step2", .width = 50.0f, .height = 25.0f})
+            }
+        }));
+        (void)cl_ui.build_frame(400, 300);
+        const auto* st0 = cl_ui.find_by_key("step0").value();
+        const auto* st1 = cl_ui.find_by_key("step1").value();
+        const auto* st2 = cl_ui.find_by_key("step2").value();
+        assert(std::abs(st0->layout_rect.x - 0.0f) < 0.5f && std::abs(st0->layout_rect.y - 0.0f) < 0.5f);
+        assert(std::abs(st1->layout_rect.x - 50.0f) < 0.5f && std::abs(st1->layout_rect.y - 25.0f) < 0.5f);
+        assert(std::abs(st2->layout_rect.x - 120.0f) < 0.5f && std::abs(st2->layout_rect.y - 60.0f) < 0.5f);
+    }
+
+    std::cout << "[PASS] M3 Retained UI, Sliver Protocol, Intrinsic Layout, TwoDimensionalScrollView, CustomPaint/CustomLayout, Gestures, IME, Lucide SystemIcons, Spring Physics & Software Renderer tests passed!\n";
     return 0;
 }

@@ -71,7 +71,9 @@ enum class WidgetKind : uint8_t {
     AnimatedContainer,
     Semantics,
     Divider,
-    CircularProgress
+    CircularProgress,
+    CustomPaint,
+    CustomLayout
 };
 
 enum class FontWeight : uint8_t {
@@ -88,6 +90,244 @@ enum class TextOverflow : uint8_t {
 };
 
 struct Widget;
+
+// Direct DrawCommand canvas context for CustomPaint widgets (local 0..width x 0..height coordinates)
+class PaintContext {
+public:
+    PaintContext(FrameSnapshot& snap,
+                 Rect bounds,
+                 float inherited_opacity,
+                 TextEngine* text_engine = nullptr,
+                 FontHandle default_font = {}) noexcept
+        : snap_(snap),
+          bounds_(bounds),
+          inherited_opacity_(inherited_opacity),
+          text_engine_(text_engine),
+          default_font_(default_font) {}
+
+    [[nodiscard]] Size size() const noexcept { return {bounds_.w, bounds_.h}; }
+    [[nodiscard]] Rect bounds() const noexcept { return bounds_; }
+
+    void rect(Rect local_r, Color fill, float opacity = 1.0f) {
+        rounded_rect(local_r, 0.0f, fill, Color{0, 0, 0, 0}, 0.0f, opacity);
+    }
+
+    void rounded_rect(Rect local_r, float radius, Color fill,
+                      Color border = Color{0, 0, 0, 0}, float border_width = 0.0f,
+                      float opacity = 1.0f) {
+        snap_.commands.push_back(DrawCommand{
+            .type = DrawCommandType::RoundedRect,
+            .bounds = to_viewport(local_r),
+            .radii = CornerRadii::all(radius),
+            .fill_color = fill,
+            .border_color = border,
+            .border_width = border_width,
+            .opacity = opacity * inherited_opacity_
+        });
+    }
+
+    void gradient_rect(Rect local_r, float radius, Color start, Color end,
+                       float angle_deg = 135.0f, float opacity = 1.0f) {
+        snap_.commands.push_back(DrawCommand{
+            .type = DrawCommandType::RoundedRect,
+            .bounds = to_viewport(local_r),
+            .radii = CornerRadii::all(radius),
+            .fill_color = start,
+            .gradient_end_color = end,
+            .has_gradient = true,
+            .gradient_angle_deg = angle_deg,
+            .opacity = opacity * inherited_opacity_
+        });
+    }
+
+    void circle(Vec2 center, float radius, Color fill,
+                Color border = Color{0, 0, 0, 0}, float border_width = 0.0f,
+                float opacity = 1.0f) {
+        rounded_rect(Rect{center.x - radius, center.y - radius, radius * 2.0f, radius * 2.0f},
+                     radius, fill, border, border_width, opacity);
+    }
+
+    void arc(Rect local_r, float progress, Color active,
+             Color track = Color{0, 0, 0, 0}, float stroke_width = 3.0f,
+             float opacity = 1.0f) {
+        snap_.commands.push_back(DrawCommand{
+            .type = DrawCommandType::CircularArc,
+            .bounds = to_viewport(local_r),
+            .fill_color = active,
+            .border_color = track,
+            .opacity = opacity * inherited_opacity_,
+            .stroke_width = stroke_width,
+            .progress = std::clamp(progress, 0.0f, 1.0f)
+        });
+    }
+
+    void line(Vec2 p0, Vec2 p1, Color color, float stroke_width = 2.0f, float opacity = 1.0f) {
+        const float dx = p1.x - p0.x;
+        const float dy = p1.y - p0.y;
+        const float len = std::hypot(dx, dy);
+        if (len <= 0.01f) return;
+        const float angle = std::atan2(dy, dx);
+        const float cx = (p0.x + p1.x) * 0.5f;
+        const float cy = (p0.y + p1.y) * 0.5f;
+        const float sw = std::max(1.0f, stroke_width);
+        push_rotation(Vec2{cx, cy}, angle);
+        rounded_rect(Rect{cx - len * 0.5f - sw * 0.5f, cy - sw * 0.5f, len + sw, sw},
+                     sw * 0.5f, color, Color{0, 0, 0, 0}, 0.0f, opacity);
+        pop_rotation();
+    }
+
+    void text(Vec2 pos, const std::string& content, Color color,
+              float font_size = 14.0f, bool bold = false, float opacity = 1.0f) {
+        if (content.empty()) return;
+        DrawCommand cmd{
+            .type = DrawCommandType::GlyphRun,
+            .bounds = Rect{bounds_.x + pos.x, bounds_.y + pos.y, bounds_.w, font_size * 1.35f},
+            .fill_color = color,
+            .opacity = opacity * inherited_opacity_,
+            .text = content,
+            .font_size = font_size,
+            .font_bold = bold
+        };
+        if (text_engine_ && default_font_.is_valid()) {
+            const uint32_t px = static_cast<uint32_t>(std::max(8.0f, std::round(font_size)));
+            if (auto sh = text_engine_->shape_and_rasterize_cached(default_font_, content, px); sh.has_value()) {
+                cmd.bounds.w = sh.value()->total_width + 2.0f;
+                cmd.bounds.h = sh.value()->line_height;
+                cmd.glyphs = sh.value()->quads;
+            }
+        }
+        snap_.commands.push_back(std::move(cmd));
+    }
+
+    void icon(Rect local_r, IconData ic, Color color,
+              float stroke_width = 2.0f, float rotation_rad = 0.0f, float opacity = 1.0f) {
+        snap_.commands.push_back(DrawCommand{
+            .type = DrawCommandType::VectorIcon,
+            .bounds = to_viewport(local_r),
+            .fill_color = color,
+            .opacity = opacity * inherited_opacity_,
+            .icon_id = static_cast<uint16_t>(ic.id),
+            .stroke_width = stroke_width,
+            .icon_rotation = rotation_rad
+        });
+    }
+
+    void push_clip(Rect local_r) {
+        snap_.commands.push_back(DrawCommand{
+            .type = DrawCommandType::PushClip,
+            .bounds = to_viewport(local_r)
+        });
+        ++clip_depth_;
+    }
+
+    void pop_clip() {
+        if (clip_depth_ == 0) return;
+        snap_.commands.push_back(DrawCommand{.type = DrawCommandType::PopClip});
+        --clip_depth_;
+    }
+
+    void push_opacity(float op) {
+        snap_.commands.push_back(DrawCommand{
+            .type = DrawCommandType::PushOpacity,
+            .opacity = std::clamp(op, 0.0f, 1.0f)
+        });
+        ++opacity_depth_;
+    }
+
+    void pop_opacity() {
+        if (opacity_depth_ == 0) return;
+        snap_.commands.push_back(DrawCommand{.type = DrawCommandType::PopOpacity});
+        --opacity_depth_;
+    }
+
+    void push_rotation(Vec2 local_pivot, float angle_rad) {
+        snap_.commands.push_back(DrawCommand{
+            .type = DrawCommandType::PushRotation,
+            .bounds = Rect{bounds_.x + local_pivot.x, bounds_.y + local_pivot.y, 0.0f, 0.0f},
+            .icon_rotation = angle_rad
+        });
+        ++rotation_depth_;
+    }
+
+    void pop_rotation() {
+        if (rotation_depth_ == 0) return;
+        snap_.commands.push_back(DrawCommand{.type = DrawCommandType::PopRotation});
+        --rotation_depth_;
+    }
+
+    void emit(DrawCommand cmd) {
+        snap_.commands.push_back(std::move(cmd));
+    }
+
+    // Automatically closes any unbalanced push_* calls made inside user callbacks
+    void finalize() {
+        while (rotation_depth_ > 0) pop_rotation();
+        while (opacity_depth_ > 0) pop_opacity();
+        while (clip_depth_ > 0) pop_clip();
+    }
+
+private:
+    [[nodiscard]] Rect to_viewport(Rect local_r) const noexcept {
+        return Rect{bounds_.x + local_r.x, bounds_.y + local_r.y, local_r.w, local_r.h};
+    }
+
+    FrameSnapshot& snap_;
+    Rect bounds_{};
+    float inherited_opacity_ = 1.0f;
+    TextEngine* text_engine_ = nullptr;
+    FontHandle default_font_{};
+    uint32_t clip_depth_ = 0;
+    uint32_t opacity_depth_ = 0;
+    uint32_t rotation_depth_ = 0;
+};
+
+// Delegate context for CustomLayout widgets (measure & position children arbitrarily)
+class CustomLayoutContext {
+public:
+    using LayoutFn = std::function<Size(size_t index, BoxConstraints cc)>;
+    using PositionFn = std::function<void(size_t index, Vec2 local_offset)>;
+    using IntrinsicFn = std::function<float(size_t index, IntrinsicAxis axis, IntrinsicMode mode)>;
+
+    CustomLayoutContext(BoxConstraints constraints,
+                        size_t child_count,
+                        LayoutFn layout_fn,
+                        PositionFn position_fn,
+                        IntrinsicFn intrinsic_fn) noexcept
+        : constraints_(constraints),
+          child_count_(child_count),
+          layout_fn_(std::move(layout_fn)),
+          position_fn_(std::move(position_fn)),
+          intrinsic_fn_(std::move(intrinsic_fn)) {}
+
+    [[nodiscard]] BoxConstraints constraints() const noexcept { return constraints_; }
+    [[nodiscard]] size_t child_count() const noexcept { return child_count_; }
+
+    Size layout_child(size_t index, BoxConstraints cc) {
+        return (layout_fn_ && index < child_count_) ? layout_fn_(index, cc) : Size{};
+    }
+
+    void position_child(size_t index, Vec2 local_offset) {
+        if (position_fn_ && index < child_count_) position_fn_(index, local_offset);
+    }
+
+    [[nodiscard]] float child_intrinsic_size(size_t index, IntrinsicAxis axis, IntrinsicMode mode = IntrinsicMode::Max) {
+        return (intrinsic_fn_ && index < child_count_) ? intrinsic_fn_(index, axis, mode) : 0.0f;
+    }
+
+private:
+    BoxConstraints constraints_{};
+    size_t child_count_ = 0;
+    LayoutFn layout_fn_;
+    PositionFn position_fn_;
+    IntrinsicFn intrinsic_fn_;
+};
+
+struct CustomEscapeSpec {
+    std::function<void(PaintContext&)> on_paint{};
+    std::function<void(PaintContext&)> on_foreground_paint{};
+    bool clip_to_bounds = false;
+    std::function<Size(CustomLayoutContext&)> on_layout{};
+};
 
 struct SliverSpec {
     float item_extent = 0.0f;           // Fixed main-axis extent per item (0 = measure children)
@@ -198,6 +438,7 @@ struct Widget {
     std::function<void(size_t)> on_slide_select{};
     std::function<void()> on_sheet_dismiss{};
     std::shared_ptr<SliverSpec> sliver{};  // Present only on CustomScrollView & Sliver* widgets
+    std::shared_ptr<CustomEscapeSpec> custom_escape{}; // Present only on CustomPaint & CustomLayout widgets
     std::function<void(size_t)> on_drag_start{};
     std::function<void(size_t, size_t)> on_drag_end{};
     std::function<void(size_t, size_t)> on_reorder{};
@@ -1489,6 +1730,56 @@ inline Widget Baseline(BaselineProps p) {
         .key = std::move(p.key),
         .baseline_offset = p.baseline,
         .children = {std::move(p.child)}
+    };
+}
+
+// --- Custom Paint & Custom Layout Escape Hatches ---
+
+struct CustomPaintProps {
+    std::string key{};
+    std::optional<float> width{};
+    std::optional<float> height{};
+    bool clip_to_bounds = false;
+    std::function<void(PaintContext&)> on_paint{};
+    std::function<void(PaintContext&)> on_foreground_paint{};
+    std::optional<Widget> child{};
+};
+
+inline Widget CustomPaint(CustomPaintProps p) {
+    auto spec = std::make_shared<CustomEscapeSpec>();
+    spec->on_paint = std::move(p.on_paint);
+    spec->on_foreground_paint = std::move(p.on_foreground_paint);
+    spec->clip_to_bounds = p.clip_to_bounds;
+    std::vector<Widget> kids;
+    if (p.child.has_value()) kids.push_back(std::move(*p.child));
+    return Widget{
+        .kind = WidgetKind::CustomPaint,
+        .key = std::move(p.key),
+        .width = p.width,
+        .height = p.height,
+        .custom_escape = std::move(spec),
+        .children = std::move(kids)
+    };
+}
+
+struct CustomLayoutProps {
+    std::string key{};
+    std::optional<float> width{};
+    std::optional<float> height{};
+    std::function<Size(CustomLayoutContext&)> on_layout{};
+    std::vector<Widget> children{};
+};
+
+inline Widget CustomLayout(CustomLayoutProps p) {
+    auto spec = std::make_shared<CustomEscapeSpec>();
+    spec->on_layout = std::move(p.on_layout);
+    return Widget{
+        .kind = WidgetKind::CustomLayout,
+        .key = std::move(p.key),
+        .width = p.width,
+        .height = p.height,
+        .custom_escape = std::move(spec),
+        .children = std::move(p.children)
     };
 }
 
