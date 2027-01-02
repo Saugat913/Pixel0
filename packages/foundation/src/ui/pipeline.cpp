@@ -56,6 +56,21 @@ void UiPipeline::mount_or_update(const Widget& root_widget) {
     root_ = reconcile(root_, ElementId{}, root_widget);
 }
 
+static inline bool is_scrollable_kind(WidgetKind k) noexcept {
+    return k == WidgetKind::ScrollView ||
+           k == WidgetKind::ListView ||
+           k == WidgetKind::CustomScrollView ||
+           k == WidgetKind::TwoDimensionalScrollView;
+}
+
+static inline bool is_sliver_kind(WidgetKind k) noexcept {
+    return k == WidgetKind::SliverToBoxAdapter ||
+           k == WidgetKind::SliverList ||
+           k == WidgetKind::SliverGrid ||
+           k == WidgetKind::SliverPersistentHeader ||
+           k == WidgetKind::SliverFillRemaining;
+}
+
 ElementId UiPipeline::reconcile(ElementId existing, ElementId parent, const Widget& w) {
     auto remove_subtree = [&](ElementId root_id) {
         std::vector<ElementId> stack;
@@ -65,7 +80,7 @@ ElementId UiPipeline::reconcile(ElementId existing, ElementId parent, const Widg
             stack.pop_back();
             if (auto res = elements_.get(cur); res.has_value()) {
                 auto* n = res.value();
-                if ((n->widget.kind == WidgetKind::ScrollView || n->widget.kind == WidgetKind::ListView) && !n->widget.key.empty()) {
+                if (is_scrollable_kind(n->widget.kind) && !n->widget.key.empty()) {
                     if (persisted_scroll_offsets_.size() >= 64 && !persisted_scroll_offsets_.count(n->widget.key)) {
                         persisted_scroll_offsets_.erase(persisted_scroll_offsets_.begin());
                     }
@@ -94,7 +109,7 @@ ElementId UiPipeline::reconcile(ElementId existing, ElementId parent, const Widg
         node.parent = parent;
         node.widget = w;
         node.dirty = DirtyAll;
-        if ((w.kind == WidgetKind::ScrollView || w.kind == WidgetKind::ListView) && !w.key.empty()) {
+        if (is_scrollable_kind(w.kind) && !w.key.empty()) {
             if (auto it = persisted_scroll_offsets_.find(w.key); it != persisted_scroll_offsets_.end()) {
                 node.live_scroll_offset = it->second;
             }
@@ -124,7 +139,7 @@ ElementId UiPipeline::reconcile(ElementId existing, ElementId parent, const Widg
     }
     if (w.animate_opacity || w.icon_spin || w.draggable_sheet || !w.hero_tag.empty() ||
         w.reorderable_list || w.draggable_list_item ||
-        w.kind == WidgetKind::ScrollView || w.kind == WidgetKind::ListView ||
+        is_scrollable_kind(w.kind) ||
         w.kind == WidgetKind::Switch || w.sliding_indicator_count > 1 ||
         w.kind == WidgetKind::Slider ||
         w.jelly_press || w.kind == WidgetKind::Button || w.kind == WidgetKind::IconButton ||
@@ -168,8 +183,19 @@ ElementId UiPipeline::reconcile(ElementId existing, ElementId parent, const Widg
             node->widget.glass.mode != w.glass.mode;
 
         node->widget = w;
-        if (layout_changed) node->dirty |= (DirtyNeedsLayout | DirtyNeedsPaint | DirtyNeedsComposite);
-        else if (paint_changed) node->dirty |= (DirtyNeedsPaint | DirtyNeedsComposite);
+        if (layout_changed) {
+            node->dirty |= (DirtyNeedsLayout | DirtyNeedsPaint | DirtyNeedsComposite);
+            node->intrinsic_memo.invalidate();
+        } else if (paint_changed) {
+            node->dirty |= (DirtyNeedsPaint | DirtyNeedsComposite);
+        }
+    }
+
+    // Lazy builder slivers (SliverList / SliverGrid / SliverPersistentHeader / TwoDimensionalScrollView)
+    // defer child materialization to layout so only the visible + cached range is built!
+    if (w.children.empty() && w.sliver && (w.sliver->item_builder || w.sliver->header_builder || w.sliver->cell_builder)) {
+        node->dirty |= (DirtyNeedsLayout | DirtyNeedsPaint | DirtyNeedsComposite);
+        return id;
     }
 
     // O(N) child reconciliation: fast unkeyed positional path (zero map/vector allocs),
@@ -291,6 +317,7 @@ Status UiPipeline::update_leaf_text(std::string_view key, std::string new_text) 
     auto* node = elements_.get(found).value();
     node->widget.text = std::move(new_text);
     node->dirty |= (DirtyNeedsLayout | DirtyNeedsPaint | DirtyNeedsComposite);
+    node->intrinsic_memo.invalidate();
 
     // Bubble NeedsLayout ONLY up to the nearest relayout boundary!
     ElementId cur = node->parent;
@@ -302,6 +329,7 @@ Status UiPipeline::update_leaf_text(std::string_view key, std::string new_text) 
             break;
         }
         pres.value()->dirty |= DirtyNeedsLayout;
+        pres.value()->intrinsic_memo.invalidate();
         cur = pres.value()->parent;
     }
     return Status::Ok();
@@ -316,10 +344,12 @@ void UiPipeline::mark_needs_layout(ElementId id) {
         auto* n = r.value();
         if (first) {
             n->dirty |= (DirtyNeedsLayout | DirtyNeedsPaint);
+            n->intrinsic_memo.invalidate();
             first = false;
         } else {
             if ((n->dirty & DirtyNeedsLayout) != 0) break;
             n->dirty |= DirtyNeedsLayout;
+            n->intrinsic_memo.invalidate();
         }
         cur = n->parent;
     }
@@ -654,6 +684,15 @@ Size UiPipeline::layout_node(ElementId id, BoxConstraints constraints, Vec2 orig
             }
 
             const bool rtl_row = is_row && w.direction == TextDirection::Rtl;
+            float max_row_baseline = 0.0f;
+            std::vector<float> child_baselines;
+            if (is_row && w.cross_axis == CrossAxisAlignment::Baseline) {
+                child_baselines.resize(node->children.size(), 0.0f);
+                for (size_t i = 0; i < node->children.size(); ++i) {
+                    child_baselines[i] = compute_baseline(node->children[i]);
+                    max_row_baseline = std::max(max_row_baseline, child_baselines[i]);
+                }
+            }
             for (size_t idx = 0; idx < node->children.size(); ++idx) {
                 size_t i = rtl_row ? (node->children.size() - 1 - idx) : idx;
                 float cw = child_sizes[i].width;
@@ -664,7 +703,9 @@ Size UiPipeline::layout_node(ElementId id, BoxConstraints constraints, Vec2 orig
                 }
                 float cx = is_row ? cursor : (origin.x + w.padding.left);
                 float cy = is_row ? (origin.y + w.padding.top) : cursor;
-                if (w.cross_axis == CrossAxisAlignment::Center) {
+                if (w.cross_axis == CrossAxisAlignment::Baseline && is_row) {
+                    cy += std::max(0.0f, max_row_baseline - child_baselines[i]);
+                } else if (w.cross_axis == CrossAxisAlignment::Center) {
                     if (is_row) cy += (inner_cross - ch) * 0.5f;
                     else cx += (inner_cross - cw) * 0.5f;
                 } else if (w.cross_axis == CrossAxisAlignment::End) {
@@ -700,6 +741,435 @@ Size UiPipeline::layout_node(ElementId id, BoxConstraints constraints, Vec2 orig
                 }
                 cursor += (is_row ? cw : ch) + dynamic_gap;
             }
+            break;
+        }
+
+        case WidgetKind::CustomScrollView: {
+            const bool is_horiz = w.scroll_horizontal;
+            float view_w = std::isinf(constraints.max_width) ? w.width.value_or(0.0f) : constraints.max_width;
+            float view_h = std::isinf(constraints.max_height) ? w.height.value_or(0.0f) : constraints.max_height;
+            final_size = constraints.constrain({w.width.value_or(view_w), w.height.value_or(view_h)});
+
+            const float inner_w = std::max(0.0f, final_size.width - w.padding.horizontal());
+            const float inner_h = std::max(0.0f, final_size.height - w.padding.vertical());
+            const float view_main = is_horiz ? inner_w : inner_h;
+            const float cross_ext = is_horiz ? inner_h : inner_w;
+            const float cache_ext = (w.sliver && w.sliver->cache_extent >= 0.0f) ? w.sliver->cache_extent : 250.0f;
+
+            if (!node->scroll_dragging && std::abs(node->scroll_velocity) < 1.0f &&
+                w.scroll_offset != 0.0f && node->live_scroll_offset == 0.0f) {
+                node->live_scroll_offset = w.scroll_offset;
+            }
+            const float eff_scroll = node->live_scroll_offset;
+            const float pad_main = is_horiz ? w.padding.horizontal() : w.padding.vertical();
+
+            const Vec2 vp_origin{origin.x + w.padding.left, origin.y + w.padding.top};
+            const float view_start = is_horiz ? vp_origin.x : vp_origin.y;
+            float preceding_scroll = 0.0f;
+            float paint_cursor = view_start;
+            float max_pinned_overlap = 0.0f;
+
+            // Snapshot children IDs before layout_sliver(), which may lazily reconcile new elements into SlotMap
+            const std::vector<ElementId> sliver_children = node->children;
+            for (size_t i = 0; i < sliver_children.size(); ++i) {
+                ElementId cid = sliver_children[i];
+                const float rem_paint = std::max(0.0f, view_main - (paint_cursor - view_start));
+                SliverConstraints sc{};
+                sc.axis = is_horiz ? ScrollAxis::Horizontal : ScrollAxis::Vertical;
+                sc.scroll_offset = std::max(0.0f, eff_scroll - preceding_scroll);
+                sc.preceding_scroll_extent = preceding_scroll;
+                sc.overlap = max_pinned_overlap;
+                sc.remaining_paint_extent = rem_paint;
+                sc.cross_axis_extent = cross_ext;
+                sc.viewport_main_axis_extent = view_main;
+                sc.cache_extent = cache_ext;
+
+                SliverGeometry geom = layout_sliver(cid, sc, vp_origin, paint_cursor);
+                preceding_scroll += geom.scroll_extent;
+                paint_cursor += geom.layout_extent;
+                if (auto cres = elements_.get(cid); cres.has_value()) {
+                    const auto& cw = cres.value()->widget;
+                    if (cw.kind == WidgetKind::SliverPersistentHeader && cw.sliver && cw.sliver->pinned) {
+                        max_pinned_overlap = std::max(max_pinned_overlap, geom.paint_extent);
+                    }
+                }
+            }
+
+            node = elements_.get(id).value();
+            node->max_scroll_extent = std::max(0.0f, preceding_scroll + pad_main - (is_horiz ? final_size.width : final_size.height));
+            break;
+        }
+
+        case WidgetKind::TwoDimensionalScrollView: {
+            float view_w = std::isinf(constraints.max_width) ? w.width.value_or(0.0f) : constraints.max_width;
+            float view_h = std::isinf(constraints.max_height) ? w.height.value_or(0.0f) : constraints.max_height;
+            final_size = constraints.constrain({w.width.value_or(view_w), w.height.value_or(view_h)});
+
+            const float inner_w = std::max(0.0f, final_size.width - w.padding.horizontal());
+            const float inner_h = std::max(0.0f, final_size.height - w.padding.vertical());
+            const auto spec = w.sliver;
+            if (!spec || !spec->cell_builder || spec->row_count == 0 || spec->col_count == 0) {
+                node->viewport_2d_geometry = TwoDimensionalViewportGeometry{};
+                node->max_scroll_extent = 0.0f;
+                node->max_scroll_extent_x = 0.0f;
+                break;
+            }
+
+            const size_t rows = spec->row_count;
+            const size_t cols = spec->col_count;
+            const float cw = std::max(1.0f, spec->cell_width);
+            const float ch = std::max(1.0f, spec->cell_height);
+            const float col_sp = spec->cross_axis_spacing;
+            const float row_sp = spec->main_axis_spacing;
+            const float col_stride = cw + col_sp;
+            const float row_stride = ch + row_sp;
+            const float total_w = static_cast<float>(cols) * cw + static_cast<float>(cols > 1 ? cols - 1 : 0) * col_sp;
+            const float total_h = static_cast<float>(rows) * ch + static_cast<float>(rows > 1 ? rows - 1 : 0) * row_sp;
+            const float cache_ext = spec->cache_extent;
+            const size_t pin_r = std::min<size_t>(spec->pinned_rows, rows);
+            const size_t pin_c = std::min<size_t>(spec->pinned_cols, cols);
+
+            if (!node->scroll_dragging && std::abs(node->scroll_velocity_x) < 1.0f &&
+                spec->scroll_offset_x != 0.0f && node->live_scroll_offset_x == 0.0f) {
+                node->live_scroll_offset_x = spec->scroll_offset_x;
+            }
+            if (!node->scroll_dragging && std::abs(node->scroll_velocity) < 1.0f &&
+                spec->scroll_offset_y != 0.0f && node->live_scroll_offset == 0.0f) {
+                node->live_scroll_offset = spec->scroll_offset_y;
+            }
+
+            const float max_x = std::max(0.0f, total_w + w.padding.horizontal() - final_size.width);
+            const float max_y = std::max(0.0f, total_h + w.padding.vertical() - final_size.height);
+            const float sx = std::clamp(node->live_scroll_offset_x, 0.0f, max_x);
+            const float sy = std::clamp(node->live_scroll_offset, 0.0f, max_y);
+
+            // Compute visible + cached ranges independently on both Sliver axes
+            const float cx0 = std::max(0.0f, sx - cache_ext);
+            const float cx1 = std::min(total_w, sx + inner_w + cache_ext);
+            const float cy0 = std::max(0.0f, sy - cache_ext);
+            const float cy1 = std::min(total_h, sy + inner_h + cache_ext);
+
+            const size_t first_col = std::min(cols - 1, static_cast<size_t>(std::floor(cx0 / col_stride)));
+            const size_t last_col  = std::min(cols - 1, static_cast<size_t>(std::floor(std::max(cx0, cx1 - 0.5f) / col_stride)));
+            const size_t first_row = std::min(rows - 1, static_cast<size_t>(std::floor(cy0 / row_stride)));
+            const size_t last_row  = std::min(rows - 1, static_cast<size_t>(std::floor(std::max(cy0, cy1 - 0.5f) / row_stride)));
+
+            std::vector<size_t> mat_rows;
+            for (size_t r = 0; r < pin_r; ++r) mat_rows.push_back(r);
+            for (size_t r = std::max(pin_r, first_row); r <= last_row; ++r) mat_rows.push_back(r);
+
+            std::vector<size_t> mat_cols;
+            for (size_t c = 0; c < pin_c; ++c) mat_cols.push_back(c);
+            for (size_t c = std::max(pin_c, first_col); c <= last_col; ++c) mat_cols.push_back(c);
+
+            std::vector<ElementId> old_kids = std::move(node->children);
+            std::vector<ElementId> new_kids;
+            std::vector<ChildVicinity> vicinities;
+            const size_t mat_total = mat_rows.size() * mat_cols.size();
+            new_kids.reserve(mat_total);
+            vicinities.reserve(mat_total);
+
+            const std::string base_key = w.key.empty() ? "cell2d" : w.key;
+            size_t slot = 0;
+            for (size_t r : mat_rows) {
+                for (size_t c : mat_cols) {
+                    ChildVicinity vic{c, r};
+                    Widget built = spec->cell_builder(vic);
+                    if (built.key.empty()) {
+                        built.key = base_key + "_" + std::to_string(r) + "_" + std::to_string(c);
+                    }
+                    ElementId match = (slot < old_kids.size()) ? old_kids[slot] : ElementId{};
+                    ElementId cid = reconcile(match, id, built);
+                    node = elements_.get(id).value();
+                    new_kids.push_back(cid);
+                    vicinities.push_back(vic);
+                    ++slot;
+                }
+            }
+            if (old_kids.size() > slot) {
+                std::vector<ElementId> stack_del(old_kids.begin() + static_cast<std::ptrdiff_t>(slot), old_kids.end());
+                while (!stack_del.empty()) {
+                    ElementId cur = stack_del.back();
+                    stack_del.pop_back();
+                    if (auto rr = elements_.get(cur); rr.has_value()) {
+                        for (ElementId ch_id : rr.value()->children) {
+                            if (ch_id.is_valid()) stack_del.push_back(ch_id);
+                        }
+                        elements_.remove(cur);
+                    }
+                }
+                node = elements_.get(id).value();
+            }
+
+            const Vec2 vp_orig{origin.x + w.padding.left, origin.y + w.padding.top};
+            for (size_t i = 0; i < new_kids.size(); ++i) {
+                const auto vic = vicinities[i];
+                const float cell_x = (vic.x_index < pin_c)
+                    ? (vp_orig.x + static_cast<float>(vic.x_index) * col_stride)
+                    : (vp_orig.x + static_cast<float>(vic.x_index) * col_stride - sx);
+                const float cell_y = (vic.y_index < pin_r)
+                    ? (vp_orig.y + static_cast<float>(vic.y_index) * row_stride)
+                    : (vp_orig.y + static_cast<float>(vic.y_index) * row_stride - sy);
+                layout_node(new_kids[i], BoxConstraints::tight(cw, ch), {cell_x, cell_y});
+                node = elements_.get(id).value();
+            }
+
+            const size_t fv_col = std::min(cols - 1, static_cast<size_t>(std::floor(sx / col_stride)));
+            const size_t lv_col = std::min(cols - 1, static_cast<size_t>(std::floor(std::max(sx, sx + inner_w - 0.5f) / col_stride)));
+            const size_t fv_row = std::min(rows - 1, static_cast<size_t>(std::floor(sy / row_stride)));
+            const size_t lv_row = std::min(rows - 1, static_cast<size_t>(std::floor(std::max(sy, sy + inner_h - 0.5f) / row_stride)));
+
+            TwoDimensionalViewportGeometry g2d{};
+            g2d.horizontal.scroll_extent = total_w;
+            g2d.horizontal.paint_extent = std::min(total_w, inner_w);
+            g2d.horizontal.layout_extent = g2d.horizontal.paint_extent;
+            g2d.horizontal.first_progress = (max_x > 0.0f) ? std::clamp(sx / max_x, 0.0f, 1.0f) : 0.0f;
+            g2d.horizontal.first_visible_index = fv_col;
+            g2d.horizontal.visible_count = (lv_col >= fv_col) ? (lv_col - fv_col + 1) : 0;
+            g2d.horizontal.visible = g2d.horizontal.paint_extent > 0.0f;
+
+            g2d.vertical.scroll_extent = total_h;
+            g2d.vertical.paint_extent = std::min(total_h, inner_h);
+            g2d.vertical.layout_extent = g2d.vertical.paint_extent;
+            g2d.vertical.first_progress = (max_y > 0.0f) ? std::clamp(sy / max_y, 0.0f, 1.0f) : 0.0f;
+            g2d.vertical.first_visible_index = fv_row;
+            g2d.vertical.visible_count = (lv_row >= fv_row) ? (lv_row - fv_row + 1) : 0;
+            g2d.vertical.visible = g2d.vertical.paint_extent > 0.0f;
+
+            g2d.first_visible_row = fv_row;
+            g2d.visible_row_count = g2d.vertical.visible_count;
+            g2d.first_visible_col = fv_col;
+            g2d.visible_col_count = g2d.horizontal.visible_count;
+            g2d.materialized_cell_count = new_kids.size();
+
+            node->children = std::move(new_kids);
+            node->materialized_2d_vicinities = std::move(vicinities);
+            node->viewport_2d_geometry = g2d;
+            node->max_scroll_extent_x = max_x;
+            node->max_scroll_extent = max_y;
+            break;
+        }
+
+        case WidgetKind::Wrap: {
+            BoxConstraints inner = constraints.deflate(w.padding);
+            const float avail_w = inner.max_width;
+            const float spacing = w.gap;
+            const float run_sp = w.run_spacing;
+
+            struct RunInfo {
+                size_t start = 0;
+                size_t count = 0;
+                float width = 0.0f;
+                float height = 0.0f;
+            };
+            std::vector<Size> child_sizes(node->children.size());
+            std::vector<RunInfo> runs;
+            RunInfo cur_run{};
+
+            for (size_t i = 0; i < node->children.size(); ++i) {
+                BoxConstraints cc = BoxConstraints::loose(avail_w, inner.max_height);
+                Size cs = layout_node(node->children[i], cc, origin);
+                child_sizes[i] = cs;
+                const float next_w = (cur_run.count == 0) ? cs.width : (cur_run.width + spacing + cs.width);
+                if (cur_run.count > 0 && !std::isinf(avail_w) && next_w > avail_w + 0.01f) {
+                    runs.push_back(cur_run);
+                    cur_run = RunInfo{.start = i, .count = 1, .width = cs.width, .height = cs.height};
+                } else {
+                    if (cur_run.count == 0) cur_run.start = i;
+                    cur_run.width = next_w;
+                    cur_run.height = std::max(cur_run.height, cs.height);
+                    ++cur_run.count;
+                }
+            }
+            if (cur_run.count > 0) runs.push_back(cur_run);
+
+            float max_run_w = 0.0f;
+            float total_h = 0.0f;
+            for (size_t r = 0; r < runs.size(); ++r) {
+                max_run_w = std::max(max_run_w, runs[r].width);
+                total_h += runs[r].height;
+                if (r > 0) total_h += run_sp;
+            }
+
+            float out_w = w.width.value_or(max_run_w + w.padding.horizontal());
+            float out_h = w.height.value_or(total_h + w.padding.vertical());
+            final_size = constraints.constrain({out_w, out_h});
+            const float box_inner_w = std::max(0.0f, final_size.width - w.padding.horizontal());
+
+            float run_y = origin.y + w.padding.top;
+            const bool rtl = (w.direction == TextDirection::Rtl);
+            for (const auto& run : runs) {
+                float extra = std::max(0.0f, box_inner_w - run.width);
+                float cur_x = origin.x + w.padding.left;
+                float eff_sp = spacing;
+                if (w.main_axis == MainAxisAlignment::Center) cur_x += extra * 0.5f;
+                else if (w.main_axis == MainAxisAlignment::End) cur_x += extra;
+                else if (w.main_axis == MainAxisAlignment::SpaceBetween && run.count > 1) {
+                    eff_sp += extra / static_cast<float>(run.count - 1);
+                } else if (w.main_axis == MainAxisAlignment::SpaceEvenly && run.count > 0) {
+                    float step = extra / static_cast<float>(run.count + 1);
+                    cur_x += step;
+                    eff_sp += step;
+                }
+
+                for (size_t k = 0; k < run.count; ++k) {
+                    const size_t i = rtl ? (run.start + run.count - 1 - k) : (run.start + k);
+                    float cy = run_y;
+                    if (w.cross_axis == CrossAxisAlignment::Center) {
+                        cy += (run.height - child_sizes[i].height) * 0.5f;
+                    } else if (w.cross_axis == CrossAxisAlignment::End) {
+                        cy += (run.height - child_sizes[i].height);
+                    }
+                    if (auto cres = elements_.get(node->children[i]); cres.has_value()) {
+                        float dx = cur_x - cres.value()->layout_rect.x;
+                        float dy = cy - cres.value()->layout_rect.y;
+                        if (dx != 0.0f || dy != 0.0f) {
+                            shift_subtree(node->children[i], dx, dy);
+                        }
+                    }
+                    cur_x += child_sizes[i].width + eff_sp;
+                }
+                run_y += run.height + run_sp;
+            }
+            break;
+        }
+
+        case WidgetKind::Table: {
+            BoxConstraints inner = constraints.deflate(w.padding);
+            const uint32_t cols = std::max<uint32_t>(1, w.table_columns);
+            const size_t total_cells = node->children.size();
+            const size_t num_rows = (total_cells + cols - 1) / cols;
+            const float col_sp = w.gap;
+            const float row_sp = w.run_spacing;
+
+            // Pass 1: Auto-size columns via the Intrinsic Layout Protocol!
+            std::vector<float> col_max_w(cols, 0.0f);
+            std::vector<float> col_min_w(cols, 0.0f);
+            for (size_t i = 0; i < total_cells; ++i) {
+                const uint32_t c = static_cast<uint32_t>(i % cols);
+                col_max_w[c] = std::max(col_max_w[c], intrinsic_size(node->children[i], IntrinsicAxis::Width, IntrinsicMode::Max));
+                col_min_w[c] = std::max(col_min_w[c], intrinsic_size(node->children[i], IntrinsicAxis::Width, IntrinsicMode::Min));
+            }
+
+            float sum_col_w = 0.0f;
+            for (float cw : col_max_w) sum_col_w += cw;
+            const float total_col_gaps = (cols > 1) ? col_sp * static_cast<float>(cols - 1) : 0.0f;
+            std::vector<float> col_w = col_max_w;
+
+            // Shrink proportionally if wider than available width (clamping at min intrinsic width)
+            if (!std::isinf(inner.max_width) && sum_col_w + total_col_gaps > inner.max_width && sum_col_w > 0.0f) {
+                const float avail_cols = std::max(0.0f, inner.max_width - total_col_gaps);
+                const float scale = avail_cols / sum_col_w;
+                sum_col_w = 0.0f;
+                for (uint32_t c = 0; c < cols; ++c) {
+                    col_w[c] = std::max(col_min_w[c], col_max_w[c] * scale);
+                    sum_col_w += col_w[c];
+                }
+            }
+
+            // Pass 2: Measure each row's cells at resolved column widths
+            std::vector<float> row_h(num_rows, 0.0f);
+            for (size_t r = 0; r < num_rows; ++r) {
+                for (uint32_t c = 0; c < cols; ++c) {
+                    const size_t idx = r * cols + c;
+                    if (idx >= total_cells) break;
+                    Size cs = layout_node(node->children[idx],
+                                          BoxConstraints{col_w[c], col_w[c], 0.0f, std::numeric_limits<float>::infinity()},
+                                          origin);
+                    row_h[r] = std::max(row_h[r], cs.height);
+                }
+            }
+
+            // Pass 3: Position every cell into its exact (col_x, row_y, col_w, row_h) slot
+            float cur_y = origin.y + w.padding.top;
+            float total_rows_h = 0.0f;
+            for (size_t r = 0; r < num_rows; ++r) {
+                float cur_x = origin.x + w.padding.left;
+                for (uint32_t c = 0; c < cols; ++c) {
+                    const size_t idx = r * cols + c;
+                    if (idx >= total_cells) break;
+                    layout_node(node->children[idx], BoxConstraints::tight(col_w[c], row_h[r]), {cur_x, cur_y});
+                    cur_x += col_w[c] + col_sp;
+                }
+                cur_y += row_h[r] + row_sp;
+                total_rows_h += row_h[r] + (r > 0 ? row_sp : 0.0f);
+            }
+
+            float out_w = w.width.value_or(sum_col_w + total_col_gaps + w.padding.horizontal());
+            float out_h = w.height.value_or(total_rows_h + w.padding.vertical());
+            final_size = constraints.constrain({out_w, out_h});
+            break;
+        }
+
+        case WidgetKind::Baseline: {
+            Size child_sz{0.0f, 0.0f};
+            float dy = 0.0f;
+            if (!node->children.empty()) {
+                child_sz = layout_node(node->children[0],
+                                       BoxConstraints::loose(constraints.max_width, constraints.max_height),
+                                       origin);
+                const float child_base = compute_baseline(node->children[0]);
+                dy = std::max(0.0f, w.baseline_offset - child_base);
+                if (dy > 0.01f) {
+                    shift_subtree(node->children[0], 0.0f, dy);
+                }
+            }
+            final_size = constraints.constrain({
+                w.width.value_or(child_sz.width),
+                w.height.value_or(std::max(child_sz.height + dy, w.baseline_offset))
+            });
+            break;
+        }
+
+        case WidgetKind::CustomPaint: {
+            Size child_sz{0.0f, 0.0f};
+            if (!node->children.empty()) {
+                BoxConstraints cc = BoxConstraints::loose(
+                    w.width.value_or(constraints.max_width),
+                    w.height.value_or(constraints.max_height));
+                child_sz = layout_node(node->children[0], cc, origin);
+            }
+            final_size = constraints.constrain({
+                w.width.value_or(child_sz.width),
+                w.height.value_or(child_sz.height)
+            });
+            break;
+        }
+
+        case WidgetKind::CustomLayout: {
+            const std::vector<ElementId> kids = node->children;
+            BoxConstraints avail = constraints;
+            if (w.width.has_value())  { avail.min_width = *w.width;   avail.max_width = *w.width; }
+            if (w.height.has_value()) { avail.min_height = *w.height; avail.max_height = *w.height; }
+
+            if (w.custom_escape && w.custom_escape->on_layout) {
+                CustomLayoutContext ctx(
+                    avail,
+                    kids.size(),
+                    [this, &kids, origin](size_t idx, BoxConstraints cc) -> Size {
+                        return layout_node(kids[idx], cc, origin);
+                    },
+                    [this, &kids, origin](size_t idx, Vec2 local_off) {
+                        if (auto cr = elements_.get(kids[idx]); cr.has_value()) {
+                            const float dx = (origin.x + local_off.x) - cr.value()->layout_rect.x;
+                            const float dy = (origin.y + local_off.y) - cr.value()->layout_rect.y;
+                            if (dx != 0.0f || dy != 0.0f) {
+                                shift_subtree(kids[idx], dx, dy);
+                            }
+                        }
+                    },
+                    [this, &kids](size_t idx, IntrinsicAxis ax, IntrinsicMode md) -> float {
+                        return intrinsic_size(kids[idx], ax, md);
+                    });
+                Size chosen = w.custom_escape->on_layout(ctx);
+                final_size = constraints.constrain({
+                    w.width.value_or(chosen.width),
+                    w.height.value_or(chosen.height)
+                });
+            } else {
+                final_size = constraints.constrain({w.width.value_or(0.0f), w.height.value_or(0.0f)});
+            }
+            node = elements_.get(id).value();
             break;
         }
 
@@ -828,6 +1298,706 @@ Size UiPipeline::layout_node(ElementId id, BoxConstraints constraints, Vec2 orig
     node->layout_rect = Rect{origin.x, origin.y, final_size.width, final_size.height};
     node->dirty &= static_cast<uint8_t>(~DirtyNeedsLayout);
     return final_size;
+}
+
+float UiPipeline::compute_baseline(ElementId id) {
+    auto res = elements_.get(id);
+    if (!res.has_value()) return 0.0f;
+    const ElementNode* node = res.value();
+    const Widget& w = node->widget;
+    switch (w.kind) {
+        case WidgetKind::Text:
+        case WidgetKind::RichText: {
+            const float fsize = w.font_size > 0.0f ? w.font_size : theme_.typography.scaled(theme_.typography.body);
+            return fsize * 0.8f;
+        }
+        case WidgetKind::Button: {
+            const float fsize = w.font_size > 0.0f ? w.font_size : theme_.typography.scaled(theme_.typography.label);
+            const float h = (node->layout_rect.h > 0.0f) ? node->layout_rect.h : w.height.value_or(40.0f);
+            return (h - fsize) * 0.5f + fsize * 0.8f;
+        }
+        case WidgetKind::Baseline:
+            return w.baseline_offset;
+        case WidgetKind::Padding:
+        case WidgetKind::Container:
+        case WidgetKind::AnimatedContainer:
+        case WidgetKind::Card:
+            if (!node->children.empty()) {
+                return w.padding.top + compute_baseline(node->children[0]);
+            }
+            return (node->layout_rect.h > 0.0f) ? node->layout_rect.h : w.height.value_or(0.0f);
+        case WidgetKind::Row: {
+            float max_b = 0.0f;
+            for (ElementId c : node->children) max_b = std::max(max_b, compute_baseline(c));
+            return w.padding.top + max_b;
+        }
+        default:
+            if (!node->children.empty()) {
+                return w.padding.top + compute_baseline(node->children[0]);
+            }
+            return (node->layout_rect.h > 0.0f) ? node->layout_rect.h : w.height.value_or(0.0f);
+    }
+}
+
+float UiPipeline::intrinsic_size(ElementId id, IntrinsicAxis axis, IntrinsicMode mode, float cross_extent) {
+    auto res = elements_.get(id);
+    if (!res.has_value()) return 0.0f;
+    ElementNode* node = res.value();
+    const Widget& w = node->widget;
+
+    const bool is_clean = ((node->dirty & DirtyNeedsLayout) == 0);
+    const float norm_cross = std::isinf(cross_extent) ? -1.0f : cross_extent;
+    if (is_clean) {
+        if (axis == IntrinsicAxis::Width) {
+            if (mode == IntrinsicMode::Min && node->intrinsic_memo.has_min_w &&
+                std::abs(node->intrinsic_memo.min_w_cross - norm_cross) < 0.5f) {
+                return node->intrinsic_memo.min_w;
+            }
+            if (mode == IntrinsicMode::Max && node->intrinsic_memo.has_max_w &&
+                std::abs(node->intrinsic_memo.max_w_cross - norm_cross) < 0.5f) {
+                return node->intrinsic_memo.max_w;
+            }
+        } else {
+            if (mode == IntrinsicMode::Min && node->intrinsic_memo.has_min_h &&
+                std::abs(node->intrinsic_memo.min_h_cross - norm_cross) < 0.5f) {
+                return node->intrinsic_memo.min_h;
+            }
+            if (mode == IntrinsicMode::Max && node->intrinsic_memo.has_max_h &&
+                std::abs(node->intrinsic_memo.max_h_cross - norm_cross) < 0.5f) {
+                return node->intrinsic_memo.max_h;
+            }
+        }
+    }
+
+    ++node->intrinsic_compute_count;
+
+    float result = 0.0f;
+    if (axis == IntrinsicAxis::Width && w.width.has_value()) {
+        result = *w.width;
+    } else if (axis == IntrinsicAxis::Height && w.height.has_value()) {
+        result = *w.height;
+    } else {
+        switch (w.kind) {
+            case WidgetKind::Text:
+            case WidgetKind::RichText: {
+                const float fsize = w.font_size > 0.0f ? w.font_size : theme_.typography.scaled(theme_.typography.body);
+                const uint32_t px = static_cast<uint32_t>(std::max(8.0f, std::round(fsize)));
+                const float line_h = fsize * 1.32f;
+                auto measure_str = [&](const std::string& str) -> float {
+                    if (str.empty()) return 0.0f;
+                    if (default_font_.is_valid()) {
+                        auto sh = text_engine_.shape_and_rasterize_cached(default_font_, str, px);
+                        if (sh.has_value()) return sh.value()->total_width;
+                    }
+                    return static_cast<float>(str.size()) * fsize * 0.55f;
+                };
+                if (axis == IntrinsicAxis::Width) {
+                    if (mode == IntrinsicMode::Max) {
+                        result = measure_str(w.text);
+                    } else {
+                        // Min intrinsic width = widest individual word
+                        float max_word = 0.0f;
+                        size_t pos = 0;
+                        while (pos < w.text.size()) {
+                            while (pos < w.text.size() && (w.text[pos] == ' ' || w.text[pos] == '\n' || w.text[pos] == '\t')) ++pos;
+                            size_t end = pos;
+                            while (end < w.text.size() && w.text[end] != ' ' && w.text[end] != '\n' && w.text[end] != '\t') ++end;
+                            if (end > pos) {
+                                max_word = std::max(max_word, measure_str(w.text.substr(pos, end - pos)));
+                            }
+                            pos = end;
+                        }
+                        result = max_word;
+                    }
+                } else {
+                    const float full_w = measure_str(w.text);
+                    if (std::isinf(cross_extent) || cross_extent <= 0.0f || full_w <= cross_extent) {
+                        result = line_h;
+                    } else {
+                        const uint32_t est_lines = std::max<uint32_t>(1, static_cast<uint32_t>(std::ceil(full_w / cross_extent)));
+                        const uint32_t capped = (w.max_lines > 0) ? std::min(est_lines, w.max_lines) : est_lines;
+                        result = static_cast<float>(capped) * line_h;
+                    }
+                }
+                break;
+            }
+            case WidgetKind::Button: {
+                const float fsize = w.font_size > 0.0f ? w.font_size : theme_.typography.scaled(theme_.typography.label);
+                const float tw = static_cast<float>(w.text.size()) * fsize * 0.56f;
+                result = (axis == IntrinsicAxis::Width)
+                    ? std::max(64.0f, tw + w.padding.horizontal() + 24.0f)
+                    : std::max(36.0f, fsize * 1.4f + w.padding.vertical() + 14.0f);
+                break;
+            }
+            case WidgetKind::Icon:
+            case WidgetKind::IconButton:
+                result = (w.kind == WidgetKind::IconButton) ? 40.0f : 24.0f;
+                break;
+            case WidgetKind::Checkbox:
+                result = 24.0f;
+                break;
+            case WidgetKind::Switch:
+                result = (axis == IntrinsicAxis::Width) ? 51.0f : 31.0f;
+                break;
+            case WidgetKind::Slider:
+                result = (axis == IntrinsicAxis::Width) ? 160.0f : 32.0f;
+                break;
+            case WidgetKind::Divider:
+                result = (axis == IntrinsicAxis::Width) ? 0.0f : 1.0f;
+                break;
+            case WidgetKind::CircularProgress:
+                result = 32.0f;
+                break;
+            case WidgetKind::SizedBox:
+                result = 0.0f;
+                break;
+            case WidgetKind::Row:
+            case WidgetKind::TabBar: {
+                const float inner_cross = std::isinf(cross_extent) ? cross_extent : std::max(0.0f, cross_extent - w.padding.vertical());
+                if (axis == IntrinsicAxis::Width) {
+                    float sum = 0.0f;
+                    for (size_t i = 0; i < node->children.size(); ++i) {
+                        if (i > 0) sum += w.gap;
+                        sum += intrinsic_size(node->children[i], IntrinsicAxis::Width, mode, inner_cross);
+                    }
+                    result = sum + w.padding.horizontal();
+                } else {
+                    float mx = 0.0f;
+                    for (ElementId c : node->children) {
+                        mx = std::max(mx, intrinsic_size(c, IntrinsicAxis::Height, mode));
+                    }
+                    result = mx + w.padding.vertical();
+                }
+                break;
+            }
+            case WidgetKind::Column:
+            case WidgetKind::Scaffold:
+            case WidgetKind::ScrollView:
+            case WidgetKind::ListView: {
+                const float inner_cross = std::isinf(cross_extent) ? cross_extent : std::max(0.0f, cross_extent - w.padding.horizontal());
+                if (axis == IntrinsicAxis::Width) {
+                    float mx = 0.0f;
+                    for (ElementId c : node->children) {
+                        mx = std::max(mx, intrinsic_size(c, IntrinsicAxis::Width, mode));
+                    }
+                    result = mx + w.padding.horizontal();
+                } else {
+                    float sum = 0.0f;
+                    for (size_t i = 0; i < node->children.size(); ++i) {
+                        if (i > 0) sum += w.gap;
+                        sum += intrinsic_size(node->children[i], IntrinsicAxis::Height, mode, inner_cross);
+                    }
+                    result = sum + w.padding.vertical();
+                }
+                break;
+            }
+            case WidgetKind::Wrap: {
+                if (axis == IntrinsicAxis::Width) {
+                    if (mode == IntrinsicMode::Min) {
+                        float mx = 0.0f;
+                        for (ElementId c : node->children) {
+                            mx = std::max(mx, intrinsic_size(c, IntrinsicAxis::Width, IntrinsicMode::Min));
+                        }
+                        result = mx + w.padding.horizontal();
+                    } else {
+                        float sum = 0.0f;
+                        for (size_t i = 0; i < node->children.size(); ++i) {
+                            if (i > 0) sum += w.gap;
+                            sum += intrinsic_size(node->children[i], IntrinsicAxis::Width, IntrinsicMode::Max);
+                        }
+                        result = sum + w.padding.horizontal();
+                    }
+                } else {
+                    const float avail_w = std::isinf(cross_extent)
+                        ? std::numeric_limits<float>::infinity()
+                        : std::max(0.0f, cross_extent - w.padding.horizontal());
+                    float run_w = 0.0f;
+                    float run_h = 0.0f;
+                    float total_h = 0.0f;
+                    int run_cnt = 0;
+                    for (ElementId c : node->children) {
+                        const float cw = intrinsic_size(c, IntrinsicAxis::Width, IntrinsicMode::Max);
+                        const float ch = intrinsic_size(c, IntrinsicAxis::Height, mode, cw);
+                        const float next_w = (run_cnt == 0) ? cw : (run_w + w.gap + cw);
+                        if (run_cnt > 0 && !std::isinf(avail_w) && next_w > avail_w + 0.01f) {
+                            total_h += run_h + w.run_spacing;
+                            run_w = cw;
+                            run_h = ch;
+                            run_cnt = 1;
+                        } else {
+                            run_w = next_w;
+                            run_h = std::max(run_h, ch);
+                            ++run_cnt;
+                        }
+                    }
+                    if (run_cnt > 0) total_h += run_h;
+                    result = total_h + w.padding.vertical();
+                }
+                break;
+            }
+            case WidgetKind::Table: {
+                const uint32_t cols = std::max<uint32_t>(1, w.table_columns);
+                const size_t total = node->children.size();
+                const size_t num_rows = (total + cols - 1) / cols;
+                std::vector<float> col_w(cols, 0.0f);
+                for (size_t i = 0; i < total; ++i) {
+                    const uint32_t c = static_cast<uint32_t>(i % cols);
+                    col_w[c] = std::max(col_w[c], intrinsic_size(node->children[i], IntrinsicAxis::Width, mode));
+                }
+                if (axis == IntrinsicAxis::Width) {
+                    float sum = 0.0f;
+                    for (float cw : col_w) sum += cw;
+                    const float gaps = (cols > 1) ? w.gap * static_cast<float>(cols - 1) : 0.0f;
+                    result = sum + gaps + w.padding.horizontal();
+                } else {
+                    float sum_h = 0.0f;
+                    for (size_t r = 0; r < num_rows; ++r) {
+                        float rh = 0.0f;
+                        for (uint32_t c = 0; c < cols; ++c) {
+                            const size_t idx = r * cols + c;
+                            if (idx >= total) break;
+                            rh = std::max(rh, intrinsic_size(node->children[idx], IntrinsicAxis::Height, mode, col_w[c]));
+                        }
+                        sum_h += rh + (r > 0 ? w.run_spacing : 0.0f);
+                    }
+                    result = sum_h + w.padding.vertical();
+                }
+                break;
+            }
+            case WidgetKind::Baseline: {
+                if (node->children.empty()) {
+                    result = (axis == IntrinsicAxis::Height) ? w.baseline_offset : 0.0f;
+                } else if (axis == IntrinsicAxis::Width) {
+                    result = intrinsic_size(node->children[0], IntrinsicAxis::Width, mode, cross_extent);
+                } else {
+                    const float ch = intrinsic_size(node->children[0], IntrinsicAxis::Height, mode, cross_extent);
+                    const float cb = compute_baseline(node->children[0]);
+                    const float dy = std::max(0.0f, w.baseline_offset - cb);
+                    result = std::max(ch + dy, w.baseline_offset);
+                }
+                break;
+            }
+            case WidgetKind::Stack: {
+                float mx = 0.0f;
+                for (ElementId c : node->children) {
+                    float ext = intrinsic_size(c, axis, mode, cross_extent);
+                    if (auto cr = elements_.get(c); cr.has_value() && cr.value()->widget.kind == WidgetKind::Positioned) {
+                        const auto& pw = cr.value()->widget;
+                        if (axis == IntrinsicAxis::Width && pw.pos_left) ext += *pw.pos_left;
+                        if (axis == IntrinsicAxis::Height && pw.pos_top) ext += *pw.pos_top;
+                    }
+                    mx = std::max(mx, ext);
+                }
+                result = mx;
+                break;
+            }
+            default: {
+                const float pad_main = (axis == IntrinsicAxis::Width) ? w.padding.horizontal() : w.padding.vertical();
+                const float pad_cross = (axis == IntrinsicAxis::Width) ? w.padding.vertical() : w.padding.horizontal();
+                const float inner_cross = std::isinf(cross_extent) ? cross_extent : std::max(0.0f, cross_extent - pad_cross);
+                float mx = 0.0f;
+                for (ElementId c : node->children) {
+                    mx = std::max(mx, intrinsic_size(c, axis, mode, inner_cross));
+                }
+                result = mx + pad_main;
+                break;
+            }
+        }
+    }
+
+    // Store in clean-subtree memoization cache
+    node = elements_.get(id).value();
+    if (axis == IntrinsicAxis::Width) {
+        if (mode == IntrinsicMode::Min) {
+            node->intrinsic_memo.min_w = result;
+            node->intrinsic_memo.min_w_cross = norm_cross;
+            node->intrinsic_memo.has_min_w = true;
+        } else {
+            node->intrinsic_memo.max_w = result;
+            node->intrinsic_memo.max_w_cross = norm_cross;
+            node->intrinsic_memo.has_max_w = true;
+        }
+    } else {
+        if (mode == IntrinsicMode::Min) {
+            node->intrinsic_memo.min_h = result;
+            node->intrinsic_memo.min_h_cross = norm_cross;
+            node->intrinsic_memo.has_min_h = true;
+        } else {
+            node->intrinsic_memo.max_h = result;
+            node->intrinsic_memo.max_h_cross = norm_cross;
+            node->intrinsic_memo.has_max_h = true;
+        }
+    }
+    return result;
+}
+
+SliverGeometry UiPipeline::layout_sliver(ElementId id,
+                                         const SliverConstraints& sc,
+                                         Vec2 viewport_origin,
+                                         float paint_cursor) {
+    SliverGeometry geom{};
+    auto res = elements_.get(id);
+    if (!res.has_value()) return geom;
+
+    ElementNode* node = res.value();
+    const bool is_horiz = (sc.axis == ScrollAxis::Horizontal);
+    const float view_start = is_horiz ? viewport_origin.x : viewport_origin.y;
+    const float cross_ext = std::max(0.0f, sc.cross_axis_extent);
+    const WidgetKind kind = node->widget.kind;
+    const auto spec = node->widget.sliver;
+    const float gap = node->widget.gap;
+
+    auto remove_subtree_ids = [&](const std::vector<ElementId>& ids) {
+        std::vector<ElementId> st = ids;
+        while (!st.empty()) {
+            ElementId cur = st.back();
+            st.pop_back();
+            if (auto r = elements_.get(cur); r.has_value()) {
+                for (ElementId c : r.value()->children) {
+                    if (c.is_valid()) st.push_back(c);
+                }
+                elements_.remove(cur);
+            }
+        }
+    };
+
+    ++last_metrics_.nodes_laid_out;
+    ++node->layout_count;
+    node->last_sliver_constraints = sc;
+
+    if (kind == WidgetKind::SliverToBoxAdapter || !is_sliver_kind(kind)) {
+        ElementId target_cid = (kind == WidgetKind::SliverToBoxAdapter)
+            ? (node->children.empty() ? ElementId{} : node->children[0])
+            : id;
+        if (target_cid.is_valid()) {
+            BoxConstraints cc = is_horiz
+                ? BoxConstraints{0.0f, std::numeric_limits<float>::infinity(), 0.0f, cross_ext}
+                : BoxConstraints{0.0f, cross_ext, 0.0f, std::numeric_limits<float>::infinity()};
+            const float main_pos = paint_cursor - sc.scroll_offset;
+            Vec2 child_orig = is_horiz ? Vec2{main_pos, viewport_origin.y} : Vec2{viewport_origin.x, main_pos};
+            Size cs = layout_node(target_cid, cc, child_orig);
+            const float extent = is_horiz ? cs.width : cs.height;
+            geom.scroll_extent = extent;
+            geom.max_paint_extent = extent;
+            geom.paint_extent = std::clamp(extent - sc.scroll_offset, 0.0f, sc.remaining_paint_extent);
+            geom.layout_extent = geom.paint_extent;
+            geom.cache_extent = std::clamp(extent - sc.scroll_offset, 0.0f, sc.remaining_paint_extent + sc.cache_extent);
+            geom.first_progress = (extent > 0.0f) ? std::clamp(sc.scroll_offset / extent, 0.0f, 1.0f) : 0.0f;
+            geom.visible = geom.paint_extent > 0.0f;
+            geom.first_visible_index = 0;
+            geom.visible_count = geom.visible ? 1 : 0;
+        }
+    } else if (kind == WidgetKind::SliverPersistentHeader) {
+        const float max_ext = (spec && spec->max_extent > 0.0f) ? spec->max_extent : 120.0f;
+        const float min_ext = (spec && spec->min_extent > 0.0f) ? std::min(spec->min_extent, max_ext) : std::min(56.0f, max_ext);
+        const bool pinned = spec ? spec->pinned : true;
+        const float shrink_offset = std::clamp(sc.scroll_offset, 0.0f, std::max(0.0f, max_ext - min_ext));
+        const float cur_ext = std::max(min_ext, max_ext - sc.scroll_offset);
+        const bool overlaps_content = (sc.scroll_offset > 0.5f) || (sc.overlap > 0.5f);
+
+        if (spec && spec->header_builder) {
+            Widget built = spec->header_builder(shrink_offset, overlaps_content);
+            ElementId old_child = node->children.empty() ? ElementId{} : node->children[0];
+            ElementId hdr_id = reconcile(old_child, id, built);
+            node = elements_.get(id).value();
+            if (node->children.size() > 1) {
+                std::vector<ElementId> extras(node->children.begin() + 1, node->children.end());
+                remove_subtree_ids(extras);
+                node = elements_.get(id).value();
+            }
+            node->children = {hdr_id};
+        }
+
+        geom.scroll_extent = max_ext;
+        geom.max_paint_extent = max_ext;
+        geom.first_progress = (max_ext > min_ext)
+            ? std::clamp(shrink_offset / (max_ext - min_ext), 0.0f, 1.0f)
+            : (max_ext > 0.0f ? std::clamp(sc.scroll_offset / max_ext, 0.0f, 1.0f) : 0.0f);
+
+        float main_pos = paint_cursor - sc.scroll_offset;
+        if (pinned) {
+            geom.paint_extent = std::min(cur_ext, sc.viewport_main_axis_extent);
+            geom.layout_extent = std::clamp(max_ext - sc.scroll_offset, min_ext, geom.paint_extent);
+            main_pos = std::max(view_start, paint_cursor - sc.scroll_offset);
+        } else {
+            geom.paint_extent = std::clamp(max_ext - sc.scroll_offset, 0.0f, sc.remaining_paint_extent);
+            geom.layout_extent = geom.paint_extent;
+        }
+        geom.cache_extent = geom.paint_extent;
+        geom.visible = geom.paint_extent > 0.0f;
+        geom.first_visible_index = 0;
+        geom.visible_count = geom.visible ? 1 : 0;
+
+        if (!node->children.empty()) {
+            const float lay_ext = pinned ? cur_ext : max_ext;
+            BoxConstraints hc = is_horiz
+                ? BoxConstraints::tight(lay_ext, cross_ext)
+                : BoxConstraints::tight(cross_ext, lay_ext);
+            Vec2 horig = is_horiz ? Vec2{main_pos, viewport_origin.y} : Vec2{viewport_origin.x, main_pos};
+            layout_node(node->children[0], hc, horig);
+            node = elements_.get(id).value();
+        }
+    } else if (kind == WidgetKind::SliverList) {
+        if (spec && spec->item_builder && spec->item_count > 0) {
+            const size_t total = spec->item_count;
+            const float item_ext = (spec->item_extent > 0.0f) ? spec->item_extent : 56.0f;
+            const float stride = item_ext + gap;
+            const float total_ext = static_cast<float>(total) * item_ext +
+                                    static_cast<float>(total > 1 ? total - 1 : 0) * gap;
+
+            const float vis_start = sc.scroll_offset;
+            const float vis_end = sc.scroll_offset + sc.remaining_paint_extent;
+            const float cache_start = std::max(0.0f, vis_start - sc.cache_extent);
+            const float cache_end = std::min(total_ext, vis_end + sc.cache_extent);
+
+            size_t first_mat = 0;
+            size_t last_mat = 0;
+            bool any_mat = (cache_end > cache_start && stride > 0.0f);
+            if (any_mat) {
+                first_mat = static_cast<size_t>(std::floor(cache_start / stride));
+                last_mat = std::min(total - 1, static_cast<size_t>(std::floor(cache_end / stride)));
+                if (first_mat > last_mat) any_mat = false;
+            }
+
+            std::vector<ElementId> old_kids = std::move(node->children);
+            std::vector<ElementId> new_kids;
+            if (any_mat) {
+                const size_t mat_count = last_mat - first_mat + 1;
+                new_kids.reserve(mat_count);
+                for (size_t i = 0; i < mat_count; ++i) {
+                    const size_t item_idx = first_mat + i;
+                    Widget built = spec->item_builder(item_idx);
+                    if (built.key.empty()) {
+                        built.key = (node->widget.key.empty() ? "sliver_item_" : (node->widget.key + "_")) + std::to_string(item_idx);
+                    }
+                    ElementId match = (i < old_kids.size()) ? old_kids[i] : ElementId{};
+                    ElementId cid = reconcile(match, id, built);
+                    node = elements_.get(id).value();
+                    new_kids.push_back(cid);
+                }
+                if (old_kids.size() > mat_count) {
+                    std::vector<ElementId> extras(old_kids.begin() + static_cast<std::ptrdiff_t>(mat_count), old_kids.end());
+                    remove_subtree_ids(extras);
+                    node = elements_.get(id).value();
+                }
+                node->sliver_materialized_first = first_mat;
+                node->sliver_materialized_count = mat_count;
+
+                for (size_t i = 0; i < mat_count; ++i) {
+                    const size_t item_idx = first_mat + i;
+                    const float item_main = paint_cursor + static_cast<float>(item_idx) * stride - sc.scroll_offset;
+                    BoxConstraints ic = is_horiz
+                        ? BoxConstraints::tight(item_ext, cross_ext)
+                        : BoxConstraints::tight(cross_ext, item_ext);
+                    Vec2 iorig = is_horiz ? Vec2{item_main, viewport_origin.y} : Vec2{viewport_origin.x, item_main};
+                    layout_node(new_kids[i], ic, iorig);
+                    node = elements_.get(id).value();
+                }
+            } else {
+                remove_subtree_ids(old_kids);
+                node = elements_.get(id).value();
+                node->sliver_materialized_first = 0;
+                node->sliver_materialized_count = 0;
+            }
+            node->children = std::move(new_kids);
+
+            geom.scroll_extent = total_ext;
+            geom.max_paint_extent = total_ext;
+            geom.paint_extent = std::clamp(total_ext - sc.scroll_offset, 0.0f, sc.remaining_paint_extent);
+            geom.layout_extent = geom.paint_extent;
+            geom.cache_extent = std::clamp(total_ext - sc.scroll_offset, 0.0f, sc.remaining_paint_extent + sc.cache_extent);
+            geom.first_progress = (total_ext > 0.0f) ? std::clamp(sc.scroll_offset / total_ext, 0.0f, 1.0f) : 0.0f;
+            geom.visible = geom.paint_extent > 0.0f;
+            if (geom.visible && stride > 0.0f) {
+                const size_t fv = std::min(total - 1, static_cast<size_t>(std::floor(vis_start / stride)));
+                const size_t lv = std::min(total - 1, static_cast<size_t>(std::floor(std::max(vis_start, vis_end - 0.5f) / stride)));
+                geom.first_visible_index = fv;
+                geom.visible_count = (lv >= fv) ? (lv - fv + 1) : 0;
+            }
+        } else {
+            // Explicit children mode
+            float accum = 0.0f;
+            bool found_vis = false;
+            size_t first_vis = 0;
+            size_t vis_cnt = 0;
+            for (size_t i = 0; i < node->children.size(); ++i) {
+                if (i > 0) accum += gap;
+                const float item_main = paint_cursor + accum - sc.scroll_offset;
+                BoxConstraints ic = (spec && spec->item_extent > 0.0f)
+                    ? (is_horiz ? BoxConstraints::tight(spec->item_extent, cross_ext)
+                                : BoxConstraints::tight(cross_ext, spec->item_extent))
+                    : (is_horiz ? BoxConstraints{0.0f, std::numeric_limits<float>::infinity(), 0.0f, cross_ext}
+                                : BoxConstraints{0.0f, cross_ext, 0.0f, std::numeric_limits<float>::infinity()});
+                Vec2 iorig = is_horiz ? Vec2{item_main, viewport_origin.y} : Vec2{viewport_origin.x, item_main};
+                Size cs = layout_node(node->children[i], ic, iorig);
+                node = elements_.get(id).value();
+                const float ext = is_horiz ? cs.width : cs.height;
+                const float item_end = accum + ext;
+                if (item_end > sc.scroll_offset && accum < sc.scroll_offset + sc.remaining_paint_extent) {
+                    if (!found_vis) { first_vis = i; found_vis = true; }
+                    ++vis_cnt;
+                }
+                accum += ext;
+            }
+            geom.scroll_extent = accum;
+            geom.max_paint_extent = accum;
+            geom.paint_extent = std::clamp(accum - sc.scroll_offset, 0.0f, sc.remaining_paint_extent);
+            geom.layout_extent = geom.paint_extent;
+            geom.cache_extent = std::clamp(accum - sc.scroll_offset, 0.0f, sc.remaining_paint_extent + sc.cache_extent);
+            geom.first_progress = (accum > 0.0f) ? std::clamp(sc.scroll_offset / accum, 0.0f, 1.0f) : 0.0f;
+            geom.visible = geom.paint_extent > 0.0f;
+            geom.first_visible_index = first_vis;
+            geom.visible_count = vis_cnt;
+        }
+    } else if (kind == WidgetKind::SliverGrid) {
+        const uint32_t cols = (spec && spec->cross_axis_count > 0) ? spec->cross_axis_count : 2;
+        const float main_sp = spec ? spec->main_axis_spacing : 8.0f;
+        const float cross_sp = spec ? spec->cross_axis_spacing : 8.0f;
+        const float aspect = (spec && spec->child_aspect_ratio > 0.05f) ? spec->child_aspect_ratio : 1.0f;
+        const float cell_cross = std::max(1.0f, (cross_ext - static_cast<float>(cols - 1) * cross_sp) / static_cast<float>(cols));
+        const float cell_main = (spec && spec->item_extent > 0.0f)
+            ? spec->item_extent
+            : (is_horiz ? (cell_cross * aspect) : (cell_cross / aspect));
+        const float row_stride = cell_main + main_sp;
+
+        const bool lazy = (spec && spec->item_builder && spec->item_count > 0);
+        const size_t total = lazy ? spec->item_count : node->children.size();
+        const size_t num_rows = (total + cols - 1) / cols;
+        const float total_ext = (num_rows > 0)
+            ? (static_cast<float>(num_rows) * cell_main + static_cast<float>(num_rows > 1 ? num_rows - 1 : 0) * main_sp)
+            : 0.0f;
+
+        if (lazy) {
+            const float vis_start = sc.scroll_offset;
+            const float vis_end = sc.scroll_offset + sc.remaining_paint_extent;
+            const float cache_start = std::max(0.0f, vis_start - sc.cache_extent);
+            const float cache_end = std::min(total_ext, vis_end + sc.cache_extent);
+
+            size_t first_row = 0;
+            size_t last_row = 0;
+            bool any_mat = (num_rows > 0 && cache_end > cache_start && row_stride > 0.0f);
+            if (any_mat) {
+                first_row = static_cast<size_t>(std::floor(cache_start / row_stride));
+                last_row = std::min(num_rows - 1, static_cast<size_t>(std::floor(cache_end / row_stride)));
+                if (first_row > last_row) any_mat = false;
+            }
+
+            std::vector<ElementId> old_kids = std::move(node->children);
+            std::vector<ElementId> new_kids;
+            if (any_mat) {
+                const size_t first_idx = first_row * cols;
+                const size_t last_idx = std::min(total - 1, (last_row + 1) * cols - 1);
+                const size_t mat_count = last_idx - first_idx + 1;
+                new_kids.reserve(mat_count);
+                for (size_t i = 0; i < mat_count; ++i) {
+                    const size_t item_idx = first_idx + i;
+                    Widget built = spec->item_builder(item_idx);
+                    if (built.key.empty()) {
+                        built.key = (node->widget.key.empty() ? "sliver_grid_" : (node->widget.key + "_")) + std::to_string(item_idx);
+                    }
+                    ElementId match = (i < old_kids.size()) ? old_kids[i] : ElementId{};
+                    ElementId cid = reconcile(match, id, built);
+                    node = elements_.get(id).value();
+                    new_kids.push_back(cid);
+                }
+                if (old_kids.size() > mat_count) {
+                    std::vector<ElementId> extras(old_kids.begin() + static_cast<std::ptrdiff_t>(mat_count), old_kids.end());
+                    remove_subtree_ids(extras);
+                    node = elements_.get(id).value();
+                }
+                node->sliver_materialized_first = first_idx;
+                node->sliver_materialized_count = mat_count;
+
+                for (size_t i = 0; i < mat_count; ++i) {
+                    const size_t item_idx = first_idx + i;
+                    const size_t row = item_idx / cols;
+                    const size_t col = item_idx % cols;
+                    const float main_pos = paint_cursor + static_cast<float>(row) * row_stride - sc.scroll_offset;
+                    const float cross_pos = static_cast<float>(col) * (cell_cross + cross_sp);
+                    BoxConstraints ic = is_horiz
+                        ? BoxConstraints::tight(cell_main, cell_cross)
+                        : BoxConstraints::tight(cell_cross, cell_main);
+                    Vec2 iorig = is_horiz
+                        ? Vec2{main_pos, viewport_origin.y + cross_pos}
+                        : Vec2{viewport_origin.x + cross_pos, main_pos};
+                    layout_node(new_kids[i], ic, iorig);
+                    node = elements_.get(id).value();
+                }
+            } else {
+                remove_subtree_ids(old_kids);
+                node = elements_.get(id).value();
+                node->sliver_materialized_first = 0;
+                node->sliver_materialized_count = 0;
+            }
+            node->children = std::move(new_kids);
+        } else {
+            for (size_t i = 0; i < node->children.size(); ++i) {
+                const size_t row = i / cols;
+                const size_t col = i % cols;
+                const float main_pos = paint_cursor + static_cast<float>(row) * row_stride - sc.scroll_offset;
+                const float cross_pos = static_cast<float>(col) * (cell_cross + cross_sp);
+                BoxConstraints ic = is_horiz
+                    ? BoxConstraints::tight(cell_main, cell_cross)
+                    : BoxConstraints::tight(cell_cross, cell_main);
+                Vec2 iorig = is_horiz
+                    ? Vec2{main_pos, viewport_origin.y + cross_pos}
+                    : Vec2{viewport_origin.x + cross_pos, main_pos};
+                layout_node(node->children[i], ic, iorig);
+                node = elements_.get(id).value();
+            }
+        }
+
+        geom.scroll_extent = total_ext;
+        geom.max_paint_extent = total_ext;
+        geom.paint_extent = std::clamp(total_ext - sc.scroll_offset, 0.0f, sc.remaining_paint_extent);
+        geom.layout_extent = geom.paint_extent;
+        geom.cache_extent = std::clamp(total_ext - sc.scroll_offset, 0.0f, sc.remaining_paint_extent + sc.cache_extent);
+        geom.first_progress = (total_ext > 0.0f) ? std::clamp(sc.scroll_offset / total_ext, 0.0f, 1.0f) : 0.0f;
+        geom.visible = geom.paint_extent > 0.0f;
+        if (geom.visible && total > 0 && row_stride > 0.0f) {
+            const size_t fv_row = std::min(num_rows - 1, static_cast<size_t>(std::floor(sc.scroll_offset / row_stride)));
+            const size_t lv_row = std::min(num_rows - 1, static_cast<size_t>(std::floor(std::max(sc.scroll_offset, sc.scroll_offset + sc.remaining_paint_extent - 0.5f) / row_stride)));
+            geom.first_visible_index = fv_row * cols;
+            const size_t last_vis_idx = std::min(total - 1, (lv_row + 1) * cols - 1);
+            geom.visible_count = (last_vis_idx >= geom.first_visible_index) ? (last_vis_idx - geom.first_visible_index + 1) : 0;
+        }
+    } else if (kind == WidgetKind::SliverFillRemaining) {
+        const float remaining = std::max(0.0f, sc.viewport_main_axis_extent - (paint_cursor - view_start));
+        float extent = remaining;
+        if (!node->children.empty()) {
+            const float main_pos = paint_cursor - sc.scroll_offset;
+            BoxConstraints fc = is_horiz
+                ? BoxConstraints{remaining, std::max(remaining, sc.viewport_main_axis_extent), 0.0f, cross_ext}
+                : BoxConstraints{0.0f, cross_ext, remaining, std::max(remaining, sc.viewport_main_axis_extent)};
+            Vec2 forig = is_horiz ? Vec2{main_pos, viewport_origin.y} : Vec2{viewport_origin.x, main_pos};
+            Size cs = layout_node(node->children[0], fc, forig);
+            node = elements_.get(id).value();
+            extent = std::max(remaining, is_horiz ? cs.width : cs.height);
+        }
+        geom.scroll_extent = extent;
+        geom.max_paint_extent = extent;
+        geom.paint_extent = std::clamp(extent - sc.scroll_offset, 0.0f, sc.remaining_paint_extent);
+        geom.layout_extent = geom.paint_extent;
+        geom.cache_extent = geom.paint_extent;
+        geom.visible = geom.paint_extent > 0.0f;
+        geom.first_visible_index = 0;
+        geom.visible_count = geom.visible ? 1 : 0;
+    }
+
+    node = elements_.get(id).value();
+    node->sliver_geometry = geom;
+    if (geom.visible) {
+        const float p_start = (kind == WidgetKind::SliverPersistentHeader && spec && spec->pinned)
+            ? std::max(view_start, paint_cursor - sc.scroll_offset)
+            : paint_cursor;
+        node->layout_rect = is_horiz
+            ? Rect{p_start, viewport_origin.y, geom.paint_extent, cross_ext}
+            : Rect{viewport_origin.x, p_start, cross_ext, geom.paint_extent};
+    } else {
+        node->layout_rect = Rect{viewport_origin.x, viewport_origin.y - 10000.0f, 0.0f, 0.0f};
+    }
+    node->dirty &= static_cast<uint8_t>(~DirtyNeedsLayout);
+    return geom;
 }
 
 void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_depth, std::optional<Rect> active_clip, float inherited_opacity) {
@@ -1610,11 +2780,19 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
 
     node->dirty &= static_cast<uint8_t>(~(DirtyNeedsPaint | DirtyNeedsComposite));
 
-    const bool clip_children = (w.kind == WidgetKind::ScrollView || w.kind == WidgetKind::ListView);
+    const bool clip_children = is_scrollable_kind(w.kind) ||
+                               (w.kind == WidgetKind::CustomPaint && w.custom_escape && w.custom_escape->clip_to_bounds);
     std::optional<Rect> child_clip = active_clip;
     if (clip_children) {
         snap.commands.push_back(DrawCommand{.type = DrawCommandType::PushClip, .bounds = node->layout_rect});
         child_clip = node->layout_rect;
+    }
+
+    // CustomPaint background painter (executes before child subtree)
+    if (w.kind == WidgetKind::CustomPaint && w.custom_escape && w.custom_escape->on_paint) {
+        PaintContext pctx(snap, draw_rect, eff_opacity, &text_engine_, default_font_);
+        w.custom_escape->on_paint(pctx);
+        pctx.finalize();
     }
 
     const size_t cmd_before_children = snap.commands.size();
@@ -1696,6 +2874,45 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
             });
             paint_node(active_reorder_item_id_, snap, next_glass_depth, child_clip, eff_opacity);
         }
+    } else if (w.kind == WidgetKind::TwoDimensionalScrollView && w.sliver &&
+               (w.sliver->pinned_rows > 0 || w.sliver->pinned_cols > 0) &&
+               node->materialized_2d_vicinities.size() == node->children.size()) {
+        // Layer 0: scrolling body cells, Layer 1: pinned row/col headers, Layer 2: top-left corner cells
+        const size_t pr = w.sliver->pinned_rows;
+        const size_t pc = w.sliver->pinned_cols;
+        for (int pass = 0; pass < 3; ++pass) {
+            for (size_t ci = start_child; ci < node->children.size(); ++ci) {
+                const auto& vic = node->materialized_2d_vicinities[ci];
+                const bool is_pr = vic.y_index < pr;
+                const bool is_pc = vic.x_index < pc;
+                const int layer = (is_pr && is_pc) ? 2 : ((is_pr || is_pc) ? 1 : 0);
+                if (layer == pass) {
+                    paint_node(node->children[ci], snap, next_glass_depth, child_clip, eff_opacity);
+                }
+            }
+        }
+    } else if (w.kind == WidgetKind::CustomScrollView) {
+        // Paint non-pinned slivers first, then pinned SliverPersistentHeaders on top!
+        for (size_t ci = start_child; ci < node->children.size(); ++ci) {
+            bool is_pinned_hdr = false;
+            if (auto cres = elements_.get(node->children[ci]); cres.has_value()) {
+                const auto& cw = cres.value()->widget;
+                is_pinned_hdr = (cw.kind == WidgetKind::SliverPersistentHeader && cw.sliver && cw.sliver->pinned);
+            }
+            if (!is_pinned_hdr) {
+                paint_node(node->children[ci], snap, next_glass_depth, child_clip, eff_opacity);
+            }
+        }
+        for (size_t ci = start_child; ci < node->children.size(); ++ci) {
+            bool is_pinned_hdr = false;
+            if (auto cres = elements_.get(node->children[ci]); cres.has_value()) {
+                const auto& cw = cres.value()->widget;
+                is_pinned_hdr = (cw.kind == WidgetKind::SliverPersistentHeader && cw.sliver && cw.sliver->pinned);
+            }
+            if (is_pinned_hdr) {
+                paint_node(node->children[ci], snap, next_glass_depth, child_clip, eff_opacity);
+            }
+        }
     } else {
         for (size_t ci = start_child; ci < node->children.size(); ++ci) {
             paint_node(node->children[ci], snap, next_glass_depth, child_clip, eff_opacity);
@@ -1723,7 +2940,7 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
     }
 
     // Spring Pull-to-Refresh indicator: rotates proportionally while pulling, spins while fetching, fades up on done!
-    if ((w.kind == WidgetKind::ScrollView || w.kind == WidgetKind::ListView) &&
+    if (is_scrollable_kind(w.kind) &&
         !w.scroll_horizontal && w.on_refresh) {
         float pull = std::max(0.0f, -node->live_scroll_offset);
         if (pull > 1.5f || w.scroll_is_refreshing || node->ptr_fade > 0.02f) {
@@ -1764,6 +2981,13 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
                 });
             }
         }
+    }
+
+    // CustomPaint foreground painter (executes on top of child subtree)
+    if (w.kind == WidgetKind::CustomPaint && w.custom_escape && w.custom_escape->on_foreground_paint) {
+        PaintContext fg_ctx(snap, draw_rect, eff_opacity, &text_engine_, default_font_);
+        w.custom_escape->on_foreground_paint(fg_ctx);
+        fg_ctx.finalize();
     }
 
     if (clip_children) {
@@ -1821,7 +3045,7 @@ void UiPipeline::build_frame_into(uint32_t viewport_w, uint32_t viewport_h, Fram
                         auto ar = elements_.get(anc);
                         if (!ar.has_value()) break;
                         auto* sv = ar.value();
-                        if ((sv->widget.kind == WidgetKind::ScrollView || sv->widget.kind == WidgetKind::ListView) &&
+                        if (is_scrollable_kind(sv->widget.kind) &&
                             !sv->widget.scroll_horizontal) {
                             const float kb_margin = 20.0f;
                             const float vis_bottom = sv->layout_rect.bottom() - kb_margin;
@@ -1939,6 +3163,32 @@ void UiPipeline::build_frame_into(uint32_t viewport_w, uint32_t viewport_h, Fram
             }
         }
 
+        // Resolve glass backdrop_dirty against this frame's damage_rects:
+        // Static glass whose blur-padded capture rect does not intersect any damage rect
+        // reuses its cached backdrop texture on the GPU (zero render-pass break / blit!).
+        if (has_previous_frame_ && viewport_w == last_viewport_w_ && viewport_h == last_viewport_h_) {
+            for (auto& reg : snap.glass_regions) {
+                const float pad = reg.blur_radius * 2.0f + 16.0f;
+                const Rect expanded{
+                    reg.capture_rect.x - pad,
+                    reg.capture_rect.y - pad,
+                    reg.capture_rect.w + pad * 2.0f,
+                    reg.capture_rect.h + pad * 2.0f
+                };
+                bool hit_damage = false;
+                for (const auto& dmg : snap.damage_rects) {
+                    if (!expanded.intersect(dmg).empty()) {
+                        hit_damage = true;
+                        break;
+                    }
+                }
+                reg.backdrop_dirty = hit_damage;
+            }
+        }
+        has_previous_frame_ = true;
+        last_viewport_w_ = viewport_w;
+        last_viewport_h_ = viewport_h;
+
         auto t2 = std::chrono::steady_clock::now();
         last_metrics_.layout_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
         last_metrics_.paint_ms  = std::chrono::duration<float, std::milli>(t2 - t1).count();
@@ -2041,17 +3291,34 @@ void UiPipeline::dispatch_scroll(float x, float y, float dx, float dy) {
     };
     const bool prefer_horiz = std::abs(dx) > std::abs(dy);
     ElementId target = find_scroll([prefer_horiz](const ElementNode& n) {
-        return (n.widget.kind == WidgetKind::ScrollView || n.widget.kind == WidgetKind::ListView) &&
-               n.widget.scroll_horizontal == prefer_horiz;
+        return is_scrollable_kind(n.widget.kind) &&
+               (n.widget.kind == WidgetKind::TwoDimensionalScrollView || n.widget.scroll_horizontal == prefer_horiz);
     });
     if (!target.is_valid()) {
         target = find_scroll([](const ElementNode& n) {
-            return (n.widget.kind == WidgetKind::ScrollView || n.widget.kind == WidgetKind::ListView);
+            return is_scrollable_kind(n.widget.kind);
         });
     }
     if (!target.is_valid()) return;
     if (auto res = elements_.get(target); res.has_value()) {
         auto* sn = res.value();
+        if (sn->widget.kind == WidgetKind::TwoDimensionalScrollView) {
+            if (std::abs(dx) > 0.001f) {
+                float base_x = sn->has_wheel_target_x ? sn->wheel_target_scroll_x : sn->live_scroll_offset_x;
+                sn->wheel_target_scroll_x = std::clamp(base_x - dx * 88.0f, 0.0f, std::max(0.0f, sn->max_scroll_extent_x));
+                sn->has_wheel_target_x = true;
+                sn->scroll_velocity_x = 0.0f;
+            }
+            if (std::abs(dy) > 0.001f) {
+                float base_y = sn->has_wheel_target ? sn->wheel_target_scroll : sn->live_scroll_offset;
+                sn->wheel_target_scroll = std::clamp(base_y - dy * 88.0f, 0.0f, std::max(0.0f, sn->max_scroll_extent));
+                sn->has_wheel_target = true;
+                sn->scroll_velocity = 0.0f;
+            }
+            sn->user_scroll_hold_sec = 2.8f;
+            mark_needs_layout(target);
+            return;
+        }
         float delta = sn->widget.scroll_horizontal ? (dx * 88.0f) : (dy * 88.0f);
         float base = sn->has_wheel_target ? sn->wheel_target_scroll : sn->live_scroll_offset;
         sn->wheel_target_scroll = std::clamp(base - delta, 0.0f, std::max(0.0f, sn->max_scroll_extent));
@@ -2324,7 +3591,7 @@ void UiPipeline::dispatch_pointer(const PointerEvent& ev) {
 
         // 4) Enclosing ScrollView & innermost interactive button/glass
         active_scroll_id_ = find_innermost(ev.x, ev.y, [](const ElementNode& n) {
-            return n.widget.kind == WidgetKind::ScrollView || n.widget.kind == WidgetKind::ListView;
+            return is_scrollable_kind(n.widget.kind);
         });
         if (active_sheet_id_.is_valid()) {
             ElementId shid = active_sheet_id_;
@@ -2470,8 +3737,8 @@ void UiPipeline::dispatch_pointer(const PointerEvent& ev) {
             // Disambiguate horizontal vs vertical ScrollView cleanly on drag start!
             bool horiz_gesture = std::abs(ev.x - pointer_down_x_) > std::abs(ev.y - pointer_down_y_);
             ElementId matched_scroll = find_innermost(pointer_down_x_, pointer_down_y_, [horiz_gesture](const ElementNode& n) {
-                return (n.widget.kind == WidgetKind::ScrollView || n.widget.kind == WidgetKind::ListView) &&
-                       n.widget.scroll_horizontal == horiz_gesture;
+                return is_scrollable_kind(n.widget.kind) &&
+                       (n.widget.kind == WidgetKind::TwoDimensionalScrollView || n.widget.scroll_horizontal == horiz_gesture);
             });
             if (matched_scroll.is_valid()) {
                 active_scroll_id_ = matched_scroll;
@@ -2499,9 +3766,24 @@ void UiPipeline::dispatch_pointer(const PointerEvent& ev) {
             if (auto sres = elements_.get(active_scroll_id_); sres.has_value()) {
                 auto* sn = sres.value();
                 sn->scroll_dragging = true;
-                sn->user_scroll_hold_sec = 2.8f; // Let user freely browse lyrics before resuming auto-center
-                float raw_delta = sn->widget.scroll_horizontal ? (last_pointer_x_ - ev.x) : (last_pointer_y_ - ev.y);
+                sn->user_scroll_hold_sec = 2.8f; // Let user freely browse before resuming auto-center
                 float dt_s = std::clamp(static_cast<float>(ev.timestamp_ms > last_pointer_ms_ ? (ev.timestamp_ms - last_pointer_ms_) : 16) * 0.001f, 0.004f, 0.05f);
+
+                if (sn->widget.kind == WidgetKind::TwoDimensionalScrollView) {
+                    const float raw_dx = last_pointer_x_ - ev.x;
+                    const float raw_dy = last_pointer_y_ - ev.y;
+                    sn->has_wheel_target_x = false;
+                    sn->has_wheel_target = false;
+                    sn->live_scroll_offset_x = std::clamp(sn->live_scroll_offset_x + raw_dx * 0.92f, 0.0f, sn->max_scroll_extent_x);
+                    sn->live_scroll_offset   = std::clamp(sn->live_scroll_offset   + raw_dy * 0.92f, 0.0f, sn->max_scroll_extent);
+                    sn->scroll_velocity_x = sn->scroll_velocity_x * 0.50f + (raw_dx * 0.92f / dt_s) * 0.50f;
+                    sn->scroll_velocity   = sn->scroll_velocity   * 0.50f + (raw_dy * 0.92f / dt_s) * 0.50f;
+                    if (sn->widget.sliver && sn->widget.sliver->on_scroll_2d) {
+                        sn->widget.sliver->on_scroll_2d(sn->live_scroll_offset_x, sn->live_scroll_offset);
+                    }
+                    mark_needs_layout(active_scroll_id_);
+                } else {
+                float raw_delta = sn->widget.scroll_horizontal ? (last_pointer_x_ - ev.x) : (last_pointer_y_ - ev.y);
 
                 float resist = 0.92f;
                 if (sn->live_scroll_offset < 0.0f) {
@@ -2522,6 +3804,7 @@ void UiPipeline::dispatch_pointer(const PointerEvent& ev) {
                     sn->scroll_velocity = sn->scroll_velocity * 0.50f + (applied / dt_s) * 0.50f;
                 }
                 mark_needs_layout(active_scroll_id_);
+                }
             }
         } else if (pressed_glass_id_.is_valid()) {
             if (auto res = elements_.get(pressed_glass_id_); res.has_value()) {
@@ -2880,7 +4163,7 @@ bool UiPipeline::step_animations(float dt_sec) {
             }
         }
 
-        if ((n->widget.kind == WidgetKind::ScrollView || n->widget.kind == WidgetKind::ListView) && !n->scroll_dragging) {
+        if (is_scrollable_kind(n->widget.kind) && !n->scroll_dragging) {
             if (n->user_scroll_hold_sec > 0.0f) {
                 n->user_scroll_hold_sec = std::max(0.0f, n->user_scroll_hold_sec - dt_sec);
             }
@@ -2895,6 +4178,29 @@ bool UiPipeline::step_animations(float dt_sec) {
                     n->live_scroll_offset = n->wheel_target_scroll;
                     n->has_wheel_target = false;
                     mark_needs_layout(n->id);
+                }
+            }
+            if (n->widget.kind == WidgetKind::TwoDimensionalScrollView && !n->scroll_dragging) {
+                if (n->has_wheel_target_x) {
+                    float diff_x = n->wheel_target_scroll_x - n->live_scroll_offset_x;
+                    if (std::abs(diff_x) > 0.25f) {
+                        float k = 1.0f - std::exp(-14.0f * dt_sec);
+                        n->live_scroll_offset_x += diff_x * k;
+                        mark_needs_layout(n->id);
+                        any_active = true;
+                    } else {
+                        n->live_scroll_offset_x = n->wheel_target_scroll_x;
+                        n->has_wheel_target_x = false;
+                        mark_needs_layout(n->id);
+                    }
+                } else if (std::abs(n->scroll_velocity_x) > 6.0f) {
+                    n->live_scroll_offset_x = std::clamp(n->live_scroll_offset_x + n->scroll_velocity_x * dt_sec,
+                                                         0.0f, n->max_scroll_extent_x);
+                    n->scroll_velocity_x *= std::exp(-5.8f * dt_sec);
+                    mark_needs_layout(n->id);
+                    any_active = true;
+                } else {
+                    n->scroll_velocity_x = 0.0f;
                 }
             }
             const bool ptr_active = (!n->widget.scroll_horizontal && n->widget.on_refresh && n->widget.scroll_is_refreshing);
@@ -2991,8 +4297,8 @@ bool UiPipeline::has_active_animations() const noexcept {
         if (n->widget.icon_spin && !theme_.reduced_motion()) {
             return true;
         }
-        if ((n->widget.kind == WidgetKind::ScrollView || n->widget.kind == WidgetKind::ListView) && !n->scroll_dragging) {
-            if (n->has_wheel_target) return true;
+        if (is_scrollable_kind(n->widget.kind) && !n->scroll_dragging) {
+            if (n->has_wheel_target || n->has_wheel_target_x || std::abs(n->scroll_velocity_x) > 6.0f) return true;
             const bool ptr_active = (!n->widget.scroll_horizontal && n->widget.on_refresh && n->widget.scroll_is_refreshing);
             if (ptr_active || n->ptr_fade > 0.01f) {
                 return true;

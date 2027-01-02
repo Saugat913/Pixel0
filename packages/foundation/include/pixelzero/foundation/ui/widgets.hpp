@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -37,6 +38,9 @@ enum class WidgetKind : uint8_t {
     Center,
     Row,
     Column,
+    Wrap,
+    Table,
+    Baseline,
     Stack,
     Positioned,
     Expanded,
@@ -52,6 +56,13 @@ enum class WidgetKind : uint8_t {
     Slider,
     ListView,
     ScrollView,
+    CustomScrollView,
+    TwoDimensionalScrollView,
+    SliverToBoxAdapter,
+    SliverList,
+    SliverGrid,
+    SliverPersistentHeader,
+    SliverFillRemaining,
     TabBar,
     Dialog,
     BottomSheet,
@@ -60,7 +71,9 @@ enum class WidgetKind : uint8_t {
     AnimatedContainer,
     Semantics,
     Divider,
-    CircularProgress
+    CircularProgress,
+    CustomPaint,
+    CustomLayout
 };
 
 enum class FontWeight : uint8_t {
@@ -76,6 +89,274 @@ enum class TextOverflow : uint8_t {
     Clip          // Clip cleanly at bounds
 };
 
+struct Widget;
+
+// Direct DrawCommand canvas context for CustomPaint widgets (local 0..width x 0..height coordinates)
+class PaintContext {
+public:
+    PaintContext(FrameSnapshot& snap,
+                 Rect bounds,
+                 float inherited_opacity,
+                 TextEngine* text_engine = nullptr,
+                 FontHandle default_font = {}) noexcept
+        : snap_(snap),
+          bounds_(bounds),
+          inherited_opacity_(inherited_opacity),
+          text_engine_(text_engine),
+          default_font_(default_font) {}
+
+    [[nodiscard]] Size size() const noexcept { return {bounds_.w, bounds_.h}; }
+    [[nodiscard]] Rect bounds() const noexcept { return bounds_; }
+
+    void rect(Rect local_r, Color fill, float opacity = 1.0f) {
+        rounded_rect(local_r, 0.0f, fill, Color{0, 0, 0, 0}, 0.0f, opacity);
+    }
+
+    void rounded_rect(Rect local_r, float radius, Color fill,
+                      Color border = Color{0, 0, 0, 0}, float border_width = 0.0f,
+                      float opacity = 1.0f) {
+        snap_.commands.push_back(DrawCommand{
+            .type = DrawCommandType::RoundedRect,
+            .bounds = to_viewport(local_r),
+            .radii = CornerRadii::all(radius),
+            .fill_color = fill,
+            .border_color = border,
+            .border_width = border_width,
+            .opacity = opacity * inherited_opacity_
+        });
+    }
+
+    void gradient_rect(Rect local_r, float radius, Color start, Color end,
+                       float angle_deg = 135.0f, float opacity = 1.0f) {
+        snap_.commands.push_back(DrawCommand{
+            .type = DrawCommandType::RoundedRect,
+            .bounds = to_viewport(local_r),
+            .radii = CornerRadii::all(radius),
+            .fill_color = start,
+            .gradient_end_color = end,
+            .has_gradient = true,
+            .gradient_angle_deg = angle_deg,
+            .opacity = opacity * inherited_opacity_
+        });
+    }
+
+    void circle(Vec2 center, float radius, Color fill,
+                Color border = Color{0, 0, 0, 0}, float border_width = 0.0f,
+                float opacity = 1.0f) {
+        rounded_rect(Rect{center.x - radius, center.y - radius, radius * 2.0f, radius * 2.0f},
+                     radius, fill, border, border_width, opacity);
+    }
+
+    void arc(Rect local_r, float progress, Color active,
+             Color track = Color{0, 0, 0, 0}, float stroke_width = 3.0f,
+             float opacity = 1.0f) {
+        snap_.commands.push_back(DrawCommand{
+            .type = DrawCommandType::CircularArc,
+            .bounds = to_viewport(local_r),
+            .fill_color = active,
+            .border_color = track,
+            .opacity = opacity * inherited_opacity_,
+            .stroke_width = stroke_width,
+            .progress = std::clamp(progress, 0.0f, 1.0f)
+        });
+    }
+
+    void line(Vec2 p0, Vec2 p1, Color color, float stroke_width = 2.0f, float opacity = 1.0f) {
+        const float dx = p1.x - p0.x;
+        const float dy = p1.y - p0.y;
+        const float len = std::hypot(dx, dy);
+        if (len <= 0.01f) return;
+        const float angle = std::atan2(dy, dx);
+        const float cx = (p0.x + p1.x) * 0.5f;
+        const float cy = (p0.y + p1.y) * 0.5f;
+        const float sw = std::max(1.0f, stroke_width);
+        push_rotation(Vec2{cx, cy}, angle);
+        rounded_rect(Rect{cx - len * 0.5f - sw * 0.5f, cy - sw * 0.5f, len + sw, sw},
+                     sw * 0.5f, color, Color{0, 0, 0, 0}, 0.0f, opacity);
+        pop_rotation();
+    }
+
+    void text(Vec2 pos, const std::string& content, Color color,
+              float font_size = 14.0f, bool bold = false, float opacity = 1.0f) {
+        if (content.empty()) return;
+        DrawCommand cmd{
+            .type = DrawCommandType::GlyphRun,
+            .bounds = Rect{bounds_.x + pos.x, bounds_.y + pos.y, bounds_.w, font_size * 1.35f},
+            .fill_color = color,
+            .opacity = opacity * inherited_opacity_,
+            .text = content,
+            .font_size = font_size,
+            .font_bold = bold
+        };
+        if (text_engine_ && default_font_.is_valid()) {
+            const uint32_t px = static_cast<uint32_t>(std::max(8.0f, std::round(font_size)));
+            if (auto sh = text_engine_->shape_and_rasterize_cached(default_font_, content, px); sh.has_value()) {
+                cmd.bounds.w = sh.value()->total_width + 2.0f;
+                cmd.bounds.h = sh.value()->line_height;
+                cmd.glyphs = sh.value()->quads;
+            }
+        }
+        snap_.commands.push_back(std::move(cmd));
+    }
+
+    void icon(Rect local_r, IconData ic, Color color,
+              float stroke_width = 2.0f, float rotation_rad = 0.0f, float opacity = 1.0f) {
+        snap_.commands.push_back(DrawCommand{
+            .type = DrawCommandType::VectorIcon,
+            .bounds = to_viewport(local_r),
+            .fill_color = color,
+            .opacity = opacity * inherited_opacity_,
+            .icon_id = static_cast<uint16_t>(ic.id),
+            .stroke_width = stroke_width,
+            .icon_rotation = rotation_rad
+        });
+    }
+
+    void push_clip(Rect local_r) {
+        snap_.commands.push_back(DrawCommand{
+            .type = DrawCommandType::PushClip,
+            .bounds = to_viewport(local_r)
+        });
+        ++clip_depth_;
+    }
+
+    void pop_clip() {
+        if (clip_depth_ == 0) return;
+        snap_.commands.push_back(DrawCommand{.type = DrawCommandType::PopClip});
+        --clip_depth_;
+    }
+
+    void push_opacity(float op) {
+        snap_.commands.push_back(DrawCommand{
+            .type = DrawCommandType::PushOpacity,
+            .opacity = std::clamp(op, 0.0f, 1.0f)
+        });
+        ++opacity_depth_;
+    }
+
+    void pop_opacity() {
+        if (opacity_depth_ == 0) return;
+        snap_.commands.push_back(DrawCommand{.type = DrawCommandType::PopOpacity});
+        --opacity_depth_;
+    }
+
+    void push_rotation(Vec2 local_pivot, float angle_rad) {
+        snap_.commands.push_back(DrawCommand{
+            .type = DrawCommandType::PushRotation,
+            .bounds = Rect{bounds_.x + local_pivot.x, bounds_.y + local_pivot.y, 0.0f, 0.0f},
+            .icon_rotation = angle_rad
+        });
+        ++rotation_depth_;
+    }
+
+    void pop_rotation() {
+        if (rotation_depth_ == 0) return;
+        snap_.commands.push_back(DrawCommand{.type = DrawCommandType::PopRotation});
+        --rotation_depth_;
+    }
+
+    void emit(DrawCommand cmd) {
+        snap_.commands.push_back(std::move(cmd));
+    }
+
+    // Automatically closes any unbalanced push_* calls made inside user callbacks
+    void finalize() {
+        while (rotation_depth_ > 0) pop_rotation();
+        while (opacity_depth_ > 0) pop_opacity();
+        while (clip_depth_ > 0) pop_clip();
+    }
+
+private:
+    [[nodiscard]] Rect to_viewport(Rect local_r) const noexcept {
+        return Rect{bounds_.x + local_r.x, bounds_.y + local_r.y, local_r.w, local_r.h};
+    }
+
+    FrameSnapshot& snap_;
+    Rect bounds_{};
+    float inherited_opacity_ = 1.0f;
+    TextEngine* text_engine_ = nullptr;
+    FontHandle default_font_{};
+    uint32_t clip_depth_ = 0;
+    uint32_t opacity_depth_ = 0;
+    uint32_t rotation_depth_ = 0;
+};
+
+// Delegate context for CustomLayout widgets (measure & position children arbitrarily)
+class CustomLayoutContext {
+public:
+    using LayoutFn = std::function<Size(size_t index, BoxConstraints cc)>;
+    using PositionFn = std::function<void(size_t index, Vec2 local_offset)>;
+    using IntrinsicFn = std::function<float(size_t index, IntrinsicAxis axis, IntrinsicMode mode)>;
+
+    CustomLayoutContext(BoxConstraints constraints,
+                        size_t child_count,
+                        LayoutFn layout_fn,
+                        PositionFn position_fn,
+                        IntrinsicFn intrinsic_fn) noexcept
+        : constraints_(constraints),
+          child_count_(child_count),
+          layout_fn_(std::move(layout_fn)),
+          position_fn_(std::move(position_fn)),
+          intrinsic_fn_(std::move(intrinsic_fn)) {}
+
+    [[nodiscard]] BoxConstraints constraints() const noexcept { return constraints_; }
+    [[nodiscard]] size_t child_count() const noexcept { return child_count_; }
+
+    Size layout_child(size_t index, BoxConstraints cc) {
+        return (layout_fn_ && index < child_count_) ? layout_fn_(index, cc) : Size{};
+    }
+
+    void position_child(size_t index, Vec2 local_offset) {
+        if (position_fn_ && index < child_count_) position_fn_(index, local_offset);
+    }
+
+    [[nodiscard]] float child_intrinsic_size(size_t index, IntrinsicAxis axis, IntrinsicMode mode = IntrinsicMode::Max) {
+        return (intrinsic_fn_ && index < child_count_) ? intrinsic_fn_(index, axis, mode) : 0.0f;
+    }
+
+private:
+    BoxConstraints constraints_{};
+    size_t child_count_ = 0;
+    LayoutFn layout_fn_;
+    PositionFn position_fn_;
+    IntrinsicFn intrinsic_fn_;
+};
+
+struct CustomEscapeSpec {
+    std::function<void(PaintContext&)> on_paint{};
+    std::function<void(PaintContext&)> on_foreground_paint{};
+    bool clip_to_bounds = false;
+    std::function<Size(CustomLayoutContext&)> on_layout{};
+};
+
+struct SliverSpec {
+    float item_extent = 0.0f;           // Fixed main-axis extent per item (0 = measure children)
+    float min_extent = 0.0f;            // SliverPersistentHeader collapsed extent
+    float max_extent = 0.0f;            // SliverPersistentHeader expanded extent
+    bool pinned = false;                // Stays pinned at viewport leading edge
+    bool floating = false;              // Reappears immediately on reverse scroll
+    uint32_t cross_axis_count = 2;      // SliverGrid column/row count
+    float main_axis_spacing = 8.0f;     // SliverGrid main-axis gap
+    float cross_axis_spacing = 8.0f;    // SliverGrid cross-axis gap
+    float child_aspect_ratio = 1.0f;    // SliverGrid width/height ratio when item_extent == 0
+    float cache_extent = 250.0f;        // CustomScrollView pre-layout cache margin
+    size_t item_count = 0;              // Lazy builder item count (SliverList / SliverGrid)
+    std::function<Widget(size_t index)> item_builder{};
+    std::function<Widget(float shrink_offset, bool overlaps_content)> header_builder{};
+
+    // TwoDimensionalScrollView (2D sliver viewport over independent X & Y axes)
+    size_t row_count = 0;
+    size_t col_count = 0;
+    float cell_width = 120.0f;
+    float cell_height = 44.0f;
+    uint32_t pinned_rows = 0;
+    uint32_t pinned_cols = 0;
+    float scroll_offset_x = 0.0f;
+    float scroll_offset_y = 0.0f;
+    std::function<Widget(ChildVicinity vicinity)> cell_builder{};
+    std::function<void(float x, float y)> on_scroll_2d{};
+};
+
 struct Widget {
     WidgetKind kind = WidgetKind::Container;
     std::string key;                       // Explicit key for Element reconciliation
@@ -84,6 +365,9 @@ struct Widget {
     std::optional<float> height;
     EdgeInsets padding{};
     float gap = 0.0f;
+    float run_spacing = 0.0f;              // Wrap cross-axis run spacing / Table row spacing
+    float baseline_offset = 0.0f;          // Baseline widget target distance from top to alphabetic baseline
+    uint32_t table_columns = 0;            // Table column count (0 => infer from children)
     float flex = 0.0f;
     float font_size = 0.0f;                // 0 => use ExpressiveTheme body size
     FontWeight font_weight = FontWeight::Regular;
@@ -153,6 +437,8 @@ struct Widget {
     GestureCallbacks gestures{};
     std::function<void(size_t)> on_slide_select{};
     std::function<void()> on_sheet_dismiss{};
+    std::shared_ptr<SliverSpec> sliver{};  // Present only on CustomScrollView & Sliver* widgets
+    std::shared_ptr<CustomEscapeSpec> custom_escape{}; // Present only on CustomPaint & CustomLayout widgets
     std::function<void(size_t)> on_drag_start{};
     std::function<void(size_t, size_t)> on_drag_end{};
     std::function<void(size_t, size_t)> on_reorder{};
@@ -1182,6 +1468,321 @@ inline Widget Hero(std::string tag, Widget child) {
     return child;
 }
 
+// --- Sliver Protocol Widgets (CustomScrollView, SliverList, SliverGrid, SliverPersistentHeader, etc.) ---
+
+struct CustomScrollViewProps {
+    std::string key{};
+    float scroll_offset = 0.0f;
+    float cache_extent = 250.0f;
+    bool horizontal = false;
+    bool is_refreshing = false;
+    EdgeInsets padding{};
+    std::vector<Widget> slivers{};
+    std::function<void(float)> on_scroll{};
+    std::function<void()> on_refresh{};
+};
+
+inline Widget CustomScrollView(CustomScrollViewProps p) {
+    auto spec = std::make_shared<SliverSpec>();
+    spec->cache_extent = p.cache_extent;
+    GestureCallbacks g{};
+    g.on_scroll = std::move(p.on_scroll);
+    return Widget{
+        .kind = WidgetKind::CustomScrollView,
+        .key = std::move(p.key),
+        .padding = p.padding,
+        .scroll_offset = p.scroll_offset,
+        .scroll_horizontal = p.horizontal,
+        .scroll_is_refreshing = p.is_refreshing,
+        .on_refresh = std::move(p.on_refresh),
+        .gestures = std::move(g),
+        .sliver = std::move(spec),
+        .children = std::move(p.slivers)
+    };
+}
+
+inline Widget SliverToBoxAdapter(Widget child, std::string key = {}) {
+    return Widget{
+        .kind = WidgetKind::SliverToBoxAdapter,
+        .key = std::move(key),
+        .sliver = std::make_shared<SliverSpec>(),
+        .children = {std::move(child)}
+    };
+}
+
+struct SliverListProps {
+    std::string key{};
+    float item_extent = 0.0f;        // Fixed main-axis extent (recommended for lazy item_builder)
+    float gap = 0.0f;
+    size_t item_count = 0;           // Lazy virtualization count (used when item_builder is set)
+    std::function<Widget(size_t index)> item_builder{};
+    std::vector<Widget> children{};  // Explicit children (used when item_builder is empty)
+};
+
+inline Widget SliverList(SliverListProps p) {
+    auto spec = std::make_shared<SliverSpec>();
+    spec->item_extent = p.item_extent;
+    spec->item_count = p.item_count;
+    spec->item_builder = std::move(p.item_builder);
+    return Widget{
+        .kind = WidgetKind::SliverList,
+        .key = std::move(p.key),
+        .gap = p.gap,
+        .sliver = std::move(spec),
+        .children = std::move(p.children)
+    };
+}
+
+struct SliverGridProps {
+    std::string key{};
+    uint32_t cross_axis_count = 2;
+    float main_axis_spacing = 8.0f;
+    float cross_axis_spacing = 8.0f;
+    float child_aspect_ratio = 1.0f;
+    float item_extent = 0.0f;        // Optional fixed main-axis extent overriding child_aspect_ratio
+    size_t item_count = 0;           // Lazy virtualization count (used when item_builder is set)
+    std::function<Widget(size_t index)> item_builder{};
+    std::vector<Widget> children{};  // Explicit children (used when item_builder is empty)
+};
+
+inline Widget SliverGrid(SliverGridProps p) {
+    auto spec = std::make_shared<SliverSpec>();
+    spec->cross_axis_count = std::max<uint32_t>(1, p.cross_axis_count);
+    spec->main_axis_spacing = p.main_axis_spacing;
+    spec->cross_axis_spacing = p.cross_axis_spacing;
+    spec->child_aspect_ratio = p.child_aspect_ratio;
+    spec->item_extent = p.item_extent;
+    spec->item_count = p.item_count;
+    spec->item_builder = std::move(p.item_builder);
+    return Widget{
+        .kind = WidgetKind::SliverGrid,
+        .key = std::move(p.key),
+        .sliver = std::move(spec),
+        .children = std::move(p.children)
+    };
+}
+
+struct SliverPersistentHeaderProps {
+    std::string key{};
+    float min_extent = 56.0f;
+    float max_extent = 140.0f;
+    bool pinned = true;
+    bool floating = false;
+    std::optional<Widget> child{};
+    std::function<Widget(float shrink_offset, bool overlaps_content)> builder{};
+};
+
+inline Widget SliverPersistentHeader(SliverPersistentHeaderProps p) {
+    auto spec = std::make_shared<SliverSpec>();
+    spec->min_extent = p.min_extent;
+    spec->max_extent = std::max(p.min_extent, p.max_extent);
+    spec->pinned = p.pinned;
+    spec->floating = p.floating;
+    spec->header_builder = std::move(p.builder);
+    std::vector<Widget> kids;
+    if (p.child.has_value()) {
+        kids.push_back(std::move(*p.child));
+    }
+    return Widget{
+        .kind = WidgetKind::SliverPersistentHeader,
+        .key = std::move(p.key),
+        .sliver = std::move(spec),
+        .children = std::move(kids)
+    };
+}
+
+inline Widget SliverFillRemaining(Widget child, std::string key = {}) {
+    return Widget{
+        .kind = WidgetKind::SliverFillRemaining,
+        .key = std::move(key),
+        .sliver = std::make_shared<SliverSpec>(),
+        .children = {std::move(child)}
+    };
+}
+
+struct TwoDimensionalScrollViewProps {
+    std::string key{};
+    size_t row_count = 0;
+    size_t col_count = 0;
+    float cell_width = 120.0f;
+    float cell_height = 44.0f;
+    float column_spacing = 0.0f;
+    float row_spacing = 0.0f;
+    uint32_t pinned_rows = 0;
+    uint32_t pinned_cols = 0;
+    float scroll_offset_x = 0.0f;
+    float scroll_offset_y = 0.0f;
+    float cache_extent = 120.0f;
+    EdgeInsets padding{};
+    std::function<Widget(ChildVicinity vicinity)> cell_builder{};
+    std::function<void(float x, float y)> on_scroll_2d{};
+};
+
+inline Widget TwoDimensionalScrollView(TwoDimensionalScrollViewProps p) {
+    auto spec = std::make_shared<SliverSpec>();
+    spec->row_count = p.row_count;
+    spec->col_count = p.col_count;
+    spec->cell_width = std::max(1.0f, p.cell_width);
+    spec->cell_height = std::max(1.0f, p.cell_height);
+    spec->cross_axis_spacing = p.column_spacing;
+    spec->main_axis_spacing = p.row_spacing;
+    spec->pinned_rows = p.pinned_rows;
+    spec->pinned_cols = p.pinned_cols;
+    spec->scroll_offset_x = p.scroll_offset_x;
+    spec->scroll_offset_y = p.scroll_offset_y;
+    spec->cache_extent = std::max(0.0f, p.cache_extent);
+    spec->cell_builder = std::move(p.cell_builder);
+    spec->on_scroll_2d = std::move(p.on_scroll_2d);
+    return Widget{
+        .kind = WidgetKind::TwoDimensionalScrollView,
+        .key = std::move(p.key),
+        .padding = p.padding,
+        .scroll_offset = p.scroll_offset_y,
+        .sliver = std::move(spec)
+    };
+}
+
+// --- Intrinsic Layout Widgets (Wrap, Table, Baseline) ---
+
+struct WrapProps {
+    std::string key{};
+    float spacing = 8.0f;
+    float run_spacing = 8.0f;
+    MainAxisAlignment alignment = MainAxisAlignment::Start;
+    CrossAxisAlignment cross_axis = CrossAxisAlignment::Start;
+    TextDirection direction = TextDirection::Ltr;
+    EdgeInsets padding{};
+    std::vector<Widget> children{};
+};
+
+inline Widget Wrap(WrapProps p) {
+    return Widget{
+        .kind = WidgetKind::Wrap,
+        .key = std::move(p.key),
+        .padding = p.padding,
+        .gap = p.spacing,
+        .run_spacing = p.run_spacing,
+        .main_axis = p.alignment,
+        .cross_axis = p.cross_axis,
+        .direction = p.direction,
+        .children = std::move(p.children)
+    };
+}
+
+struct TableProps {
+    std::string key{};
+    uint32_t columns = 0;             // Explicit column count; if 0, inferred from rows[0].size() or children.size()
+    float column_spacing = 8.0f;
+    float row_spacing = 6.0f;
+    EdgeInsets padding{};
+    std::optional<Color> background_color{};
+    std::optional<Color> border_color{};
+    float border_width = 0.0f;
+    float corner_radius = 0.0f;
+    std::vector<std::vector<Widget>> rows{}; // Preferred 2D row/cell syntax
+    std::vector<Widget> children{};          // Alternative flat row-major cell list
+};
+
+inline Widget Table(TableProps p) {
+    uint32_t cols = p.columns;
+    std::vector<Widget> flat;
+    if (!p.rows.empty()) {
+        if (cols == 0) {
+            for (const auto& r : p.rows) {
+                cols = std::max<uint32_t>(cols, static_cast<uint32_t>(r.size()));
+            }
+        }
+        flat.reserve(p.rows.size() * std::max<uint32_t>(1, cols));
+        for (auto& r : p.rows) {
+            for (size_t c = 0; c < cols; ++c) {
+                if (c < r.size()) flat.push_back(std::move(r[c]));
+                else flat.push_back(SizedBox({.width = 0.0f, .height = 0.0f}));
+            }
+        }
+    } else {
+        flat = std::move(p.children);
+        if (cols == 0 && !flat.empty()) cols = static_cast<uint32_t>(flat.size());
+    }
+    return Widget{
+        .kind = WidgetKind::Table,
+        .key = std::move(p.key),
+        .padding = p.padding,
+        .gap = p.column_spacing,
+        .run_spacing = p.row_spacing,
+        .table_columns = std::max<uint32_t>(1, cols),
+        .corner_radius = p.corner_radius,
+        .border_width = p.border_width,
+        .background_color = p.background_color,
+        .border_color = p.border_color,
+        .children = std::move(flat)
+    };
+}
+
+struct BaselineProps {
+    std::string key{};
+    float baseline = 0.0f;
+    Widget child{};
+};
+
+inline Widget Baseline(BaselineProps p) {
+    return Widget{
+        .kind = WidgetKind::Baseline,
+        .key = std::move(p.key),
+        .baseline_offset = p.baseline,
+        .children = {std::move(p.child)}
+    };
+}
+
+// --- Custom Paint & Custom Layout Escape Hatches ---
+
+struct CustomPaintProps {
+    std::string key{};
+    std::optional<float> width{};
+    std::optional<float> height{};
+    bool clip_to_bounds = false;
+    std::function<void(PaintContext&)> on_paint{};
+    std::function<void(PaintContext&)> on_foreground_paint{};
+    std::optional<Widget> child{};
+};
+
+inline Widget CustomPaint(CustomPaintProps p) {
+    auto spec = std::make_shared<CustomEscapeSpec>();
+    spec->on_paint = std::move(p.on_paint);
+    spec->on_foreground_paint = std::move(p.on_foreground_paint);
+    spec->clip_to_bounds = p.clip_to_bounds;
+    std::vector<Widget> kids;
+    if (p.child.has_value()) kids.push_back(std::move(*p.child));
+    return Widget{
+        .kind = WidgetKind::CustomPaint,
+        .key = std::move(p.key),
+        .width = p.width,
+        .height = p.height,
+        .custom_escape = std::move(spec),
+        .children = std::move(kids)
+    };
+}
+
+struct CustomLayoutProps {
+    std::string key{};
+    std::optional<float> width{};
+    std::optional<float> height{};
+    std::function<Size(CustomLayoutContext&)> on_layout{};
+    std::vector<Widget> children{};
+};
+
+inline Widget CustomLayout(CustomLayoutProps p) {
+    auto spec = std::make_shared<CustomEscapeSpec>();
+    spec->on_layout = std::move(p.on_layout);
+    return Widget{
+        .kind = WidgetKind::CustomLayout,
+        .key = std::move(p.key),
+        .width = p.width,
+        .height = p.height,
+        .custom_escape = std::move(spec),
+        .children = std::move(p.children)
+    };
+}
+
 // --- Persistent Element + Layout/Render Node + Granular Invalidation Pipeline ---
 
 struct ElementNode {
@@ -1210,6 +1811,12 @@ struct ElementNode {
     float max_scroll_extent = 0.0f;
     float wheel_target_scroll = 0.0f;
     bool has_wheel_target = false;
+    // Independent horizontal axis state for TwoDimensionalScrollView
+    float live_scroll_offset_x = 0.0f;
+    float scroll_velocity_x = 0.0f;
+    float max_scroll_extent_x = 0.0f;
+    float wheel_target_scroll_x = 0.0f;
+    bool has_wheel_target_x = false;
     bool scroll_dragging = false;
     float user_scroll_hold_sec = 0.0f;
     float last_auto_scroll_target = -1.0f;
@@ -1245,6 +1852,33 @@ struct ElementNode {
     bool hero_has_last = false;
     // Live DraggableList per-item smooth Y displacement spring
     SpringSimulation reorder_offset_spring{0.0f, 0.0f, 0.0f, 420.0f, 32.0f};
+    // Sliver Protocol layout outputs (populated for Sliver* nodes inside CustomScrollView)
+    SliverConstraints last_sliver_constraints{};
+    SliverGeometry sliver_geometry{};
+    size_t sliver_materialized_first = 0;
+    size_t sliver_materialized_count = 0;
+    TwoDimensionalViewportGeometry viewport_2d_geometry{};
+    std::vector<ChildVicinity> materialized_2d_vicinities{};
+
+    // Intrinsic Layout Protocol memoization cache (invalidated whenever DirtyNeedsLayout is set)
+    struct IntrinsicMemo {
+        bool has_min_w = false;
+        bool has_max_w = false;
+        bool has_min_h = false;
+        bool has_max_h = false;
+        float min_w = 0.0f;
+        float max_w = 0.0f;
+        float min_h = 0.0f;
+        float max_h = 0.0f;
+        float min_h_cross = -1.0f;
+        float max_h_cross = -1.0f;
+        float min_w_cross = -1.0f;
+        float max_w_cross = -1.0f;
+        void invalidate() noexcept {
+            has_min_w = has_max_w = has_min_h = has_max_h = false;
+        }
+    } intrinsic_memo{};
+    uint64_t intrinsic_compute_count = 0;
 };
 
 struct PipelineFrameMetrics {
@@ -1288,6 +1922,13 @@ public:
     [[nodiscard]] const PipelineFrameMetrics& last_metrics() const noexcept { return last_metrics_; }
     [[nodiscard]] ElementId root_id() const noexcept { return root_; }
 
+    // Intrinsic Layout Protocol: min/max intrinsic width/height measurement with clean-subtree memoization
+    [[nodiscard]] float intrinsic_size(ElementId id,
+                                       IntrinsicAxis axis,
+                                       IntrinsicMode mode = IntrinsicMode::Max,
+                                       float cross_extent = std::numeric_limits<float>::infinity());
+    [[nodiscard]] float compute_baseline(ElementId id);
+
 private:
     ElementId reconcile(ElementId existing, ElementId parent, const Widget& w);
     void shift_subtree(ElementId id, float dx, float dy);
@@ -1295,6 +1936,7 @@ private:
     void update_reorder_drag_targets();
     void register_animated_candidate(ElementId id);
     Size layout_node(ElementId id, BoxConstraints constraints, Vec2 origin);
+    SliverGeometry layout_sliver(ElementId id, const SliverConstraints& sc, Vec2 viewport_origin, float paint_cursor);
     void paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_depth, std::optional<Rect> active_clip, float inherited_opacity = 1.0f);
     void collect_hit_chain(ElementId id, float px, float py, std::vector<GestureArena::Competitor>& out);
 
@@ -1339,6 +1981,9 @@ private:
     float last_pointer_y_ = 0.0f;
     uint64_t last_pointer_ms_ = 0;
     bool pointer_dragged_ = false;
+    bool has_previous_frame_ = false;
+    uint32_t last_viewport_w_ = 0;
+    uint32_t last_viewport_h_ = 0;
     std::unordered_map<std::string, float> persisted_scroll_offsets_{};
 };
 
