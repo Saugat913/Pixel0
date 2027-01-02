@@ -180,8 +180,12 @@ ElementId UiPipeline::reconcile(ElementId existing, ElementId parent, const Widg
             node->widget.glass.mode != w.glass.mode;
 
         node->widget = w;
-        if (layout_changed) node->dirty |= (DirtyNeedsLayout | DirtyNeedsPaint | DirtyNeedsComposite);
-        else if (paint_changed) node->dirty |= (DirtyNeedsPaint | DirtyNeedsComposite);
+        if (layout_changed) {
+            node->dirty |= (DirtyNeedsLayout | DirtyNeedsPaint | DirtyNeedsComposite);
+            node->intrinsic_memo.invalidate();
+        } else if (paint_changed) {
+            node->dirty |= (DirtyNeedsPaint | DirtyNeedsComposite);
+        }
     }
 
     // Lazy builder slivers (SliverList / SliverGrid / SliverPersistentHeader with builder)
@@ -310,6 +314,7 @@ Status UiPipeline::update_leaf_text(std::string_view key, std::string new_text) 
     auto* node = elements_.get(found).value();
     node->widget.text = std::move(new_text);
     node->dirty |= (DirtyNeedsLayout | DirtyNeedsPaint | DirtyNeedsComposite);
+    node->intrinsic_memo.invalidate();
 
     // Bubble NeedsLayout ONLY up to the nearest relayout boundary!
     ElementId cur = node->parent;
@@ -321,6 +326,7 @@ Status UiPipeline::update_leaf_text(std::string_view key, std::string new_text) 
             break;
         }
         pres.value()->dirty |= DirtyNeedsLayout;
+        pres.value()->intrinsic_memo.invalidate();
         cur = pres.value()->parent;
     }
     return Status::Ok();
@@ -335,10 +341,12 @@ void UiPipeline::mark_needs_layout(ElementId id) {
         auto* n = r.value();
         if (first) {
             n->dirty |= (DirtyNeedsLayout | DirtyNeedsPaint);
+            n->intrinsic_memo.invalidate();
             first = false;
         } else {
             if ((n->dirty & DirtyNeedsLayout) != 0) break;
             n->dirty |= DirtyNeedsLayout;
+            n->intrinsic_memo.invalidate();
         }
         cur = n->parent;
     }
@@ -673,6 +681,15 @@ Size UiPipeline::layout_node(ElementId id, BoxConstraints constraints, Vec2 orig
             }
 
             const bool rtl_row = is_row && w.direction == TextDirection::Rtl;
+            float max_row_baseline = 0.0f;
+            std::vector<float> child_baselines;
+            if (is_row && w.cross_axis == CrossAxisAlignment::Baseline) {
+                child_baselines.resize(node->children.size(), 0.0f);
+                for (size_t i = 0; i < node->children.size(); ++i) {
+                    child_baselines[i] = compute_baseline(node->children[i]);
+                    max_row_baseline = std::max(max_row_baseline, child_baselines[i]);
+                }
+            }
             for (size_t idx = 0; idx < node->children.size(); ++idx) {
                 size_t i = rtl_row ? (node->children.size() - 1 - idx) : idx;
                 float cw = child_sizes[i].width;
@@ -683,7 +700,9 @@ Size UiPipeline::layout_node(ElementId id, BoxConstraints constraints, Vec2 orig
                 }
                 float cx = is_row ? cursor : (origin.x + w.padding.left);
                 float cy = is_row ? (origin.y + w.padding.top) : cursor;
-                if (w.cross_axis == CrossAxisAlignment::Center) {
+                if (w.cross_axis == CrossAxisAlignment::Baseline && is_row) {
+                    cy += std::max(0.0f, max_row_baseline - child_baselines[i]);
+                } else if (w.cross_axis == CrossAxisAlignment::Center) {
                     if (is_row) cy += (inner_cross - ch) * 0.5f;
                     else cx += (inner_cross - cw) * 0.5f;
                 } else if (w.cross_axis == CrossAxisAlignment::End) {
@@ -775,6 +794,177 @@ Size UiPipeline::layout_node(ElementId id, BoxConstraints constraints, Vec2 orig
 
             node = elements_.get(id).value();
             node->max_scroll_extent = std::max(0.0f, preceding_scroll + pad_main - (is_horiz ? final_size.width : final_size.height));
+            break;
+        }
+
+        case WidgetKind::Wrap: {
+            BoxConstraints inner = constraints.deflate(w.padding);
+            const float avail_w = inner.max_width;
+            const float spacing = w.gap;
+            const float run_sp = w.run_spacing;
+
+            struct RunInfo {
+                size_t start = 0;
+                size_t count = 0;
+                float width = 0.0f;
+                float height = 0.0f;
+            };
+            std::vector<Size> child_sizes(node->children.size());
+            std::vector<RunInfo> runs;
+            RunInfo cur_run{};
+
+            for (size_t i = 0; i < node->children.size(); ++i) {
+                BoxConstraints cc = BoxConstraints::loose(avail_w, inner.max_height);
+                Size cs = layout_node(node->children[i], cc, origin);
+                child_sizes[i] = cs;
+                const float next_w = (cur_run.count == 0) ? cs.width : (cur_run.width + spacing + cs.width);
+                if (cur_run.count > 0 && !std::isinf(avail_w) && next_w > avail_w + 0.01f) {
+                    runs.push_back(cur_run);
+                    cur_run = RunInfo{.start = i, .count = 1, .width = cs.width, .height = cs.height};
+                } else {
+                    if (cur_run.count == 0) cur_run.start = i;
+                    cur_run.width = next_w;
+                    cur_run.height = std::max(cur_run.height, cs.height);
+                    ++cur_run.count;
+                }
+            }
+            if (cur_run.count > 0) runs.push_back(cur_run);
+
+            float max_run_w = 0.0f;
+            float total_h = 0.0f;
+            for (size_t r = 0; r < runs.size(); ++r) {
+                max_run_w = std::max(max_run_w, runs[r].width);
+                total_h += runs[r].height;
+                if (r > 0) total_h += run_sp;
+            }
+
+            float out_w = w.width.value_or(max_run_w + w.padding.horizontal());
+            float out_h = w.height.value_or(total_h + w.padding.vertical());
+            final_size = constraints.constrain({out_w, out_h});
+            const float box_inner_w = std::max(0.0f, final_size.width - w.padding.horizontal());
+
+            float run_y = origin.y + w.padding.top;
+            const bool rtl = (w.direction == TextDirection::Rtl);
+            for (const auto& run : runs) {
+                float extra = std::max(0.0f, box_inner_w - run.width);
+                float cur_x = origin.x + w.padding.left;
+                float eff_sp = spacing;
+                if (w.main_axis == MainAxisAlignment::Center) cur_x += extra * 0.5f;
+                else if (w.main_axis == MainAxisAlignment::End) cur_x += extra;
+                else if (w.main_axis == MainAxisAlignment::SpaceBetween && run.count > 1) {
+                    eff_sp += extra / static_cast<float>(run.count - 1);
+                } else if (w.main_axis == MainAxisAlignment::SpaceEvenly && run.count > 0) {
+                    float step = extra / static_cast<float>(run.count + 1);
+                    cur_x += step;
+                    eff_sp += step;
+                }
+
+                for (size_t k = 0; k < run.count; ++k) {
+                    const size_t i = rtl ? (run.start + run.count - 1 - k) : (run.start + k);
+                    float cy = run_y;
+                    if (w.cross_axis == CrossAxisAlignment::Center) {
+                        cy += (run.height - child_sizes[i].height) * 0.5f;
+                    } else if (w.cross_axis == CrossAxisAlignment::End) {
+                        cy += (run.height - child_sizes[i].height);
+                    }
+                    if (auto cres = elements_.get(node->children[i]); cres.has_value()) {
+                        float dx = cur_x - cres.value()->layout_rect.x;
+                        float dy = cy - cres.value()->layout_rect.y;
+                        if (dx != 0.0f || dy != 0.0f) {
+                            shift_subtree(node->children[i], dx, dy);
+                        }
+                    }
+                    cur_x += child_sizes[i].width + eff_sp;
+                }
+                run_y += run.height + run_sp;
+            }
+            break;
+        }
+
+        case WidgetKind::Table: {
+            BoxConstraints inner = constraints.deflate(w.padding);
+            const uint32_t cols = std::max<uint32_t>(1, w.table_columns);
+            const size_t total_cells = node->children.size();
+            const size_t num_rows = (total_cells + cols - 1) / cols;
+            const float col_sp = w.gap;
+            const float row_sp = w.run_spacing;
+
+            // Pass 1: Auto-size columns via the Intrinsic Layout Protocol!
+            std::vector<float> col_max_w(cols, 0.0f);
+            std::vector<float> col_min_w(cols, 0.0f);
+            for (size_t i = 0; i < total_cells; ++i) {
+                const uint32_t c = static_cast<uint32_t>(i % cols);
+                col_max_w[c] = std::max(col_max_w[c], intrinsic_size(node->children[i], IntrinsicAxis::Width, IntrinsicMode::Max));
+                col_min_w[c] = std::max(col_min_w[c], intrinsic_size(node->children[i], IntrinsicAxis::Width, IntrinsicMode::Min));
+            }
+
+            float sum_col_w = 0.0f;
+            for (float cw : col_max_w) sum_col_w += cw;
+            const float total_col_gaps = (cols > 1) ? col_sp * static_cast<float>(cols - 1) : 0.0f;
+            std::vector<float> col_w = col_max_w;
+
+            // Shrink proportionally if wider than available width (clamping at min intrinsic width)
+            if (!std::isinf(inner.max_width) && sum_col_w + total_col_gaps > inner.max_width && sum_col_w > 0.0f) {
+                const float avail_cols = std::max(0.0f, inner.max_width - total_col_gaps);
+                const float scale = avail_cols / sum_col_w;
+                sum_col_w = 0.0f;
+                for (uint32_t c = 0; c < cols; ++c) {
+                    col_w[c] = std::max(col_min_w[c], col_max_w[c] * scale);
+                    sum_col_w += col_w[c];
+                }
+            }
+
+            // Pass 2: Measure each row's cells at resolved column widths
+            std::vector<float> row_h(num_rows, 0.0f);
+            for (size_t r = 0; r < num_rows; ++r) {
+                for (uint32_t c = 0; c < cols; ++c) {
+                    const size_t idx = r * cols + c;
+                    if (idx >= total_cells) break;
+                    Size cs = layout_node(node->children[idx],
+                                          BoxConstraints{col_w[c], col_w[c], 0.0f, std::numeric_limits<float>::infinity()},
+                                          origin);
+                    row_h[r] = std::max(row_h[r], cs.height);
+                }
+            }
+
+            // Pass 3: Position every cell into its exact (col_x, row_y, col_w, row_h) slot
+            float cur_y = origin.y + w.padding.top;
+            float total_rows_h = 0.0f;
+            for (size_t r = 0; r < num_rows; ++r) {
+                float cur_x = origin.x + w.padding.left;
+                for (uint32_t c = 0; c < cols; ++c) {
+                    const size_t idx = r * cols + c;
+                    if (idx >= total_cells) break;
+                    layout_node(node->children[idx], BoxConstraints::tight(col_w[c], row_h[r]), {cur_x, cur_y});
+                    cur_x += col_w[c] + col_sp;
+                }
+                cur_y += row_h[r] + row_sp;
+                total_rows_h += row_h[r] + (r > 0 ? row_sp : 0.0f);
+            }
+
+            float out_w = w.width.value_or(sum_col_w + total_col_gaps + w.padding.horizontal());
+            float out_h = w.height.value_or(total_rows_h + w.padding.vertical());
+            final_size = constraints.constrain({out_w, out_h});
+            break;
+        }
+
+        case WidgetKind::Baseline: {
+            Size child_sz{0.0f, 0.0f};
+            float dy = 0.0f;
+            if (!node->children.empty()) {
+                child_sz = layout_node(node->children[0],
+                                       BoxConstraints::loose(constraints.max_width, constraints.max_height),
+                                       origin);
+                const float child_base = compute_baseline(node->children[0]);
+                dy = std::max(0.0f, w.baseline_offset - child_base);
+                if (dy > 0.01f) {
+                    shift_subtree(node->children[0], 0.0f, dy);
+                }
+            }
+            final_size = constraints.constrain({
+                w.width.value_or(child_sz.width),
+                w.height.value_or(std::max(child_sz.height + dy, w.baseline_offset))
+            });
             break;
         }
 
@@ -903,6 +1093,337 @@ Size UiPipeline::layout_node(ElementId id, BoxConstraints constraints, Vec2 orig
     node->layout_rect = Rect{origin.x, origin.y, final_size.width, final_size.height};
     node->dirty &= static_cast<uint8_t>(~DirtyNeedsLayout);
     return final_size;
+}
+
+float UiPipeline::compute_baseline(ElementId id) {
+    auto res = elements_.get(id);
+    if (!res.has_value()) return 0.0f;
+    const ElementNode* node = res.value();
+    const Widget& w = node->widget;
+    switch (w.kind) {
+        case WidgetKind::Text:
+        case WidgetKind::RichText: {
+            const float fsize = w.font_size > 0.0f ? w.font_size : theme_.typography.scaled(theme_.typography.body);
+            return fsize * 0.8f;
+        }
+        case WidgetKind::Button: {
+            const float fsize = w.font_size > 0.0f ? w.font_size : theme_.typography.scaled(theme_.typography.label);
+            const float h = (node->layout_rect.h > 0.0f) ? node->layout_rect.h : w.height.value_or(40.0f);
+            return (h - fsize) * 0.5f + fsize * 0.8f;
+        }
+        case WidgetKind::Baseline:
+            return w.baseline_offset;
+        case WidgetKind::Padding:
+        case WidgetKind::Container:
+        case WidgetKind::AnimatedContainer:
+        case WidgetKind::Card:
+            if (!node->children.empty()) {
+                return w.padding.top + compute_baseline(node->children[0]);
+            }
+            return (node->layout_rect.h > 0.0f) ? node->layout_rect.h : w.height.value_or(0.0f);
+        case WidgetKind::Row: {
+            float max_b = 0.0f;
+            for (ElementId c : node->children) max_b = std::max(max_b, compute_baseline(c));
+            return w.padding.top + max_b;
+        }
+        default:
+            if (!node->children.empty()) {
+                return w.padding.top + compute_baseline(node->children[0]);
+            }
+            return (node->layout_rect.h > 0.0f) ? node->layout_rect.h : w.height.value_or(0.0f);
+    }
+}
+
+float UiPipeline::intrinsic_size(ElementId id, IntrinsicAxis axis, IntrinsicMode mode, float cross_extent) {
+    auto res = elements_.get(id);
+    if (!res.has_value()) return 0.0f;
+    ElementNode* node = res.value();
+    const Widget& w = node->widget;
+
+    const bool is_clean = ((node->dirty & DirtyNeedsLayout) == 0);
+    const float norm_cross = std::isinf(cross_extent) ? -1.0f : cross_extent;
+    if (is_clean) {
+        if (axis == IntrinsicAxis::Width) {
+            if (mode == IntrinsicMode::Min && node->intrinsic_memo.has_min_w &&
+                std::abs(node->intrinsic_memo.min_w_cross - norm_cross) < 0.5f) {
+                return node->intrinsic_memo.min_w;
+            }
+            if (mode == IntrinsicMode::Max && node->intrinsic_memo.has_max_w &&
+                std::abs(node->intrinsic_memo.max_w_cross - norm_cross) < 0.5f) {
+                return node->intrinsic_memo.max_w;
+            }
+        } else {
+            if (mode == IntrinsicMode::Min && node->intrinsic_memo.has_min_h &&
+                std::abs(node->intrinsic_memo.min_h_cross - norm_cross) < 0.5f) {
+                return node->intrinsic_memo.min_h;
+            }
+            if (mode == IntrinsicMode::Max && node->intrinsic_memo.has_max_h &&
+                std::abs(node->intrinsic_memo.max_h_cross - norm_cross) < 0.5f) {
+                return node->intrinsic_memo.max_h;
+            }
+        }
+    }
+
+    ++node->intrinsic_compute_count;
+
+    float result = 0.0f;
+    if (axis == IntrinsicAxis::Width && w.width.has_value()) {
+        result = *w.width;
+    } else if (axis == IntrinsicAxis::Height && w.height.has_value()) {
+        result = *w.height;
+    } else {
+        switch (w.kind) {
+            case WidgetKind::Text:
+            case WidgetKind::RichText: {
+                const float fsize = w.font_size > 0.0f ? w.font_size : theme_.typography.scaled(theme_.typography.body);
+                const uint32_t px = static_cast<uint32_t>(std::max(8.0f, std::round(fsize)));
+                const float line_h = fsize * 1.32f;
+                auto measure_str = [&](const std::string& str) -> float {
+                    if (str.empty()) return 0.0f;
+                    if (default_font_.is_valid()) {
+                        auto sh = text_engine_.shape_and_rasterize_cached(default_font_, str, px);
+                        if (sh.has_value()) return sh.value()->total_width;
+                    }
+                    return static_cast<float>(str.size()) * fsize * 0.55f;
+                };
+                if (axis == IntrinsicAxis::Width) {
+                    if (mode == IntrinsicMode::Max) {
+                        result = measure_str(w.text);
+                    } else {
+                        // Min intrinsic width = widest individual word
+                        float max_word = 0.0f;
+                        size_t pos = 0;
+                        while (pos < w.text.size()) {
+                            while (pos < w.text.size() && (w.text[pos] == ' ' || w.text[pos] == '\n' || w.text[pos] == '\t')) ++pos;
+                            size_t end = pos;
+                            while (end < w.text.size() && w.text[end] != ' ' && w.text[end] != '\n' && w.text[end] != '\t') ++end;
+                            if (end > pos) {
+                                max_word = std::max(max_word, measure_str(w.text.substr(pos, end - pos)));
+                            }
+                            pos = end;
+                        }
+                        result = max_word;
+                    }
+                } else {
+                    const float full_w = measure_str(w.text);
+                    if (std::isinf(cross_extent) || cross_extent <= 0.0f || full_w <= cross_extent) {
+                        result = line_h;
+                    } else {
+                        const uint32_t est_lines = std::max<uint32_t>(1, static_cast<uint32_t>(std::ceil(full_w / cross_extent)));
+                        const uint32_t capped = (w.max_lines > 0) ? std::min(est_lines, w.max_lines) : est_lines;
+                        result = static_cast<float>(capped) * line_h;
+                    }
+                }
+                break;
+            }
+            case WidgetKind::Button: {
+                const float fsize = w.font_size > 0.0f ? w.font_size : theme_.typography.scaled(theme_.typography.label);
+                const float tw = static_cast<float>(w.text.size()) * fsize * 0.56f;
+                result = (axis == IntrinsicAxis::Width)
+                    ? std::max(64.0f, tw + w.padding.horizontal() + 24.0f)
+                    : std::max(36.0f, fsize * 1.4f + w.padding.vertical() + 14.0f);
+                break;
+            }
+            case WidgetKind::Icon:
+            case WidgetKind::IconButton:
+                result = (w.kind == WidgetKind::IconButton) ? 40.0f : 24.0f;
+                break;
+            case WidgetKind::Checkbox:
+                result = 24.0f;
+                break;
+            case WidgetKind::Switch:
+                result = (axis == IntrinsicAxis::Width) ? 51.0f : 31.0f;
+                break;
+            case WidgetKind::Slider:
+                result = (axis == IntrinsicAxis::Width) ? 160.0f : 32.0f;
+                break;
+            case WidgetKind::Divider:
+                result = (axis == IntrinsicAxis::Width) ? 0.0f : 1.0f;
+                break;
+            case WidgetKind::CircularProgress:
+                result = 32.0f;
+                break;
+            case WidgetKind::SizedBox:
+                result = 0.0f;
+                break;
+            case WidgetKind::Row:
+            case WidgetKind::TabBar: {
+                const float inner_cross = std::isinf(cross_extent) ? cross_extent : std::max(0.0f, cross_extent - w.padding.vertical());
+                if (axis == IntrinsicAxis::Width) {
+                    float sum = 0.0f;
+                    for (size_t i = 0; i < node->children.size(); ++i) {
+                        if (i > 0) sum += w.gap;
+                        sum += intrinsic_size(node->children[i], IntrinsicAxis::Width, mode, inner_cross);
+                    }
+                    result = sum + w.padding.horizontal();
+                } else {
+                    float mx = 0.0f;
+                    for (ElementId c : node->children) {
+                        mx = std::max(mx, intrinsic_size(c, IntrinsicAxis::Height, mode));
+                    }
+                    result = mx + w.padding.vertical();
+                }
+                break;
+            }
+            case WidgetKind::Column:
+            case WidgetKind::Scaffold:
+            case WidgetKind::ScrollView:
+            case WidgetKind::ListView: {
+                const float inner_cross = std::isinf(cross_extent) ? cross_extent : std::max(0.0f, cross_extent - w.padding.horizontal());
+                if (axis == IntrinsicAxis::Width) {
+                    float mx = 0.0f;
+                    for (ElementId c : node->children) {
+                        mx = std::max(mx, intrinsic_size(c, IntrinsicAxis::Width, mode));
+                    }
+                    result = mx + w.padding.horizontal();
+                } else {
+                    float sum = 0.0f;
+                    for (size_t i = 0; i < node->children.size(); ++i) {
+                        if (i > 0) sum += w.gap;
+                        sum += intrinsic_size(node->children[i], IntrinsicAxis::Height, mode, inner_cross);
+                    }
+                    result = sum + w.padding.vertical();
+                }
+                break;
+            }
+            case WidgetKind::Wrap: {
+                if (axis == IntrinsicAxis::Width) {
+                    if (mode == IntrinsicMode::Min) {
+                        float mx = 0.0f;
+                        for (ElementId c : node->children) {
+                            mx = std::max(mx, intrinsic_size(c, IntrinsicAxis::Width, IntrinsicMode::Min));
+                        }
+                        result = mx + w.padding.horizontal();
+                    } else {
+                        float sum = 0.0f;
+                        for (size_t i = 0; i < node->children.size(); ++i) {
+                            if (i > 0) sum += w.gap;
+                            sum += intrinsic_size(node->children[i], IntrinsicAxis::Width, IntrinsicMode::Max);
+                        }
+                        result = sum + w.padding.horizontal();
+                    }
+                } else {
+                    const float avail_w = std::isinf(cross_extent)
+                        ? std::numeric_limits<float>::infinity()
+                        : std::max(0.0f, cross_extent - w.padding.horizontal());
+                    float run_w = 0.0f;
+                    float run_h = 0.0f;
+                    float total_h = 0.0f;
+                    int run_cnt = 0;
+                    for (ElementId c : node->children) {
+                        const float cw = intrinsic_size(c, IntrinsicAxis::Width, IntrinsicMode::Max);
+                        const float ch = intrinsic_size(c, IntrinsicAxis::Height, mode, cw);
+                        const float next_w = (run_cnt == 0) ? cw : (run_w + w.gap + cw);
+                        if (run_cnt > 0 && !std::isinf(avail_w) && next_w > avail_w + 0.01f) {
+                            total_h += run_h + w.run_spacing;
+                            run_w = cw;
+                            run_h = ch;
+                            run_cnt = 1;
+                        } else {
+                            run_w = next_w;
+                            run_h = std::max(run_h, ch);
+                            ++run_cnt;
+                        }
+                    }
+                    if (run_cnt > 0) total_h += run_h;
+                    result = total_h + w.padding.vertical();
+                }
+                break;
+            }
+            case WidgetKind::Table: {
+                const uint32_t cols = std::max<uint32_t>(1, w.table_columns);
+                const size_t total = node->children.size();
+                const size_t num_rows = (total + cols - 1) / cols;
+                std::vector<float> col_w(cols, 0.0f);
+                for (size_t i = 0; i < total; ++i) {
+                    const uint32_t c = static_cast<uint32_t>(i % cols);
+                    col_w[c] = std::max(col_w[c], intrinsic_size(node->children[i], IntrinsicAxis::Width, mode));
+                }
+                if (axis == IntrinsicAxis::Width) {
+                    float sum = 0.0f;
+                    for (float cw : col_w) sum += cw;
+                    const float gaps = (cols > 1) ? w.gap * static_cast<float>(cols - 1) : 0.0f;
+                    result = sum + gaps + w.padding.horizontal();
+                } else {
+                    float sum_h = 0.0f;
+                    for (size_t r = 0; r < num_rows; ++r) {
+                        float rh = 0.0f;
+                        for (uint32_t c = 0; c < cols; ++c) {
+                            const size_t idx = r * cols + c;
+                            if (idx >= total) break;
+                            rh = std::max(rh, intrinsic_size(node->children[idx], IntrinsicAxis::Height, mode, col_w[c]));
+                        }
+                        sum_h += rh + (r > 0 ? w.run_spacing : 0.0f);
+                    }
+                    result = sum_h + w.padding.vertical();
+                }
+                break;
+            }
+            case WidgetKind::Baseline: {
+                if (node->children.empty()) {
+                    result = (axis == IntrinsicAxis::Height) ? w.baseline_offset : 0.0f;
+                } else if (axis == IntrinsicAxis::Width) {
+                    result = intrinsic_size(node->children[0], IntrinsicAxis::Width, mode, cross_extent);
+                } else {
+                    const float ch = intrinsic_size(node->children[0], IntrinsicAxis::Height, mode, cross_extent);
+                    const float cb = compute_baseline(node->children[0]);
+                    const float dy = std::max(0.0f, w.baseline_offset - cb);
+                    result = std::max(ch + dy, w.baseline_offset);
+                }
+                break;
+            }
+            case WidgetKind::Stack: {
+                float mx = 0.0f;
+                for (ElementId c : node->children) {
+                    float ext = intrinsic_size(c, axis, mode, cross_extent);
+                    if (auto cr = elements_.get(c); cr.has_value() && cr.value()->widget.kind == WidgetKind::Positioned) {
+                        const auto& pw = cr.value()->widget;
+                        if (axis == IntrinsicAxis::Width && pw.pos_left) ext += *pw.pos_left;
+                        if (axis == IntrinsicAxis::Height && pw.pos_top) ext += *pw.pos_top;
+                    }
+                    mx = std::max(mx, ext);
+                }
+                result = mx;
+                break;
+            }
+            default: {
+                const float pad_main = (axis == IntrinsicAxis::Width) ? w.padding.horizontal() : w.padding.vertical();
+                const float pad_cross = (axis == IntrinsicAxis::Width) ? w.padding.vertical() : w.padding.horizontal();
+                const float inner_cross = std::isinf(cross_extent) ? cross_extent : std::max(0.0f, cross_extent - pad_cross);
+                float mx = 0.0f;
+                for (ElementId c : node->children) {
+                    mx = std::max(mx, intrinsic_size(c, axis, mode, inner_cross));
+                }
+                result = mx + pad_main;
+                break;
+            }
+        }
+    }
+
+    // Store in clean-subtree memoization cache
+    node = elements_.get(id).value();
+    if (axis == IntrinsicAxis::Width) {
+        if (mode == IntrinsicMode::Min) {
+            node->intrinsic_memo.min_w = result;
+            node->intrinsic_memo.min_w_cross = norm_cross;
+            node->intrinsic_memo.has_min_w = true;
+        } else {
+            node->intrinsic_memo.max_w = result;
+            node->intrinsic_memo.max_w_cross = norm_cross;
+            node->intrinsic_memo.has_max_w = true;
+        }
+    } else {
+        if (mode == IntrinsicMode::Min) {
+            node->intrinsic_memo.min_h = result;
+            node->intrinsic_memo.min_h_cross = norm_cross;
+            node->intrinsic_memo.has_min_h = true;
+        } else {
+            node->intrinsic_memo.max_h = result;
+            node->intrinsic_memo.max_h_cross = norm_cross;
+            node->intrinsic_memo.has_max_h = true;
+        }
+    }
+    return result;
 }
 
 SliverGeometry UiPipeline::layout_sliver(ElementId id,

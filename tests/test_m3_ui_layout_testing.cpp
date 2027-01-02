@@ -337,6 +337,139 @@ int main() {
         assert(sliver_ui.find_by_key("main_slivers").value()->live_scroll_offset > 10.0f);
     }
 
-    std::cout << "[PASS] M3 Retained UI, Sliver Protocol, Custom Layout, Gestures, IME, Lucide SystemIcons, Spring Physics & Software Renderer tests passed!\n";
+    // 9) Intrinsic Layout Protocol (intrinsic_size memoization, Wrap, Table, Baseline, Row Baseline, Stack intrinsic)
+    {
+        // 9a) Text min vs max intrinsic width & clean-subtree memoization
+        UiPipeline iui(ExpressiveTheme::dark());
+        iui.mount_or_update(Container({
+            .key = "iroot",
+            .children = { Text("Hello Supercalifragilistic", {.key = "itxt", .font_size = 16.0f}) }
+        }));
+        (void)iui.build_frame(400, 300);
+        const ElementId txt_id = iui.find_by_key("itxt").value()->id;
+        const float min_w = iui.intrinsic_size(txt_id, IntrinsicAxis::Width, IntrinsicMode::Min);
+        const float max_w = iui.intrinsic_size(txt_id, IntrinsicAxis::Width, IntrinsicMode::Max);
+        assert(min_w > 0.0f && max_w > min_w);
+        const uint64_t c_before = iui.find_by_key("itxt").value()->intrinsic_compute_count;
+        const float max_w_cached = iui.intrinsic_size(txt_id, IntrinsicAxis::Width, IntrinsicMode::Max);
+        assert(std::abs(max_w_cached - max_w) < 0.01f);
+        assert(iui.find_by_key("itxt").value()->intrinsic_compute_count == c_before && "Clean subtree must hit intrinsic memo cache!");
+
+        // Mutating leaf text invalidates intrinsic memo cache
+        assert(iui.update_leaf_text("itxt", "Hi").ok());
+        const float short_w = iui.intrinsic_size(txt_id, IntrinsicAxis::Width, IntrinsicMode::Max);
+        assert(short_w < max_w);
+        assert(iui.find_by_key("itxt").value()->intrinsic_compute_count == c_before + 1);
+
+        // 9b) Wrap flow layout + intrinsic width/height
+        UiPipeline wui(ExpressiveTheme::dark());
+        wui.mount_or_update(Align({
+            .alignment = Alignment::TopLeft,
+            .children = {
+                Container({
+                    .key = "wbox",
+                    .width = 250.0f,
+                    .children = {
+                        Wrap({
+                            .key = "chips",
+                            .spacing = 10.0f,
+                            .run_spacing = 12.0f,
+                            .children = {
+                                Container({.key = "c0", .width = 90.0f, .height = 32.0f}),
+                                Container({.key = "c1", .width = 90.0f, .height = 32.0f}),
+                                Container({.key = "c2", .width = 90.0f, .height = 32.0f}),
+                                Container({.key = "c3", .width = 90.0f, .height = 32.0f}),
+                                Container({.key = "c4", .width = 90.0f, .height = 32.0f})
+                            }
+                        })
+                    }
+                })
+            }
+        }));
+        (void)wui.build_frame(400, 400);
+        const auto* c0 = wui.find_by_key("c0").value();
+        const auto* c1 = wui.find_by_key("c1").value();
+        const auto* c2 = wui.find_by_key("c2").value();
+        const auto* c4 = wui.find_by_key("c4").value();
+        assert(std::abs(c0->layout_rect.x - 0.0f) < 0.5f && std::abs(c0->layout_rect.y - 0.0f) < 0.5f);
+        assert(std::abs(c1->layout_rect.x - 100.0f) < 0.5f && std::abs(c1->layout_rect.y - 0.0f) < 0.5f);
+        assert(std::abs(c2->layout_rect.x - 0.0f) < 0.5f && std::abs(c2->layout_rect.y - 44.0f) < 0.5f);
+        assert(std::abs(c4->layout_rect.x - 0.0f) < 0.5f && std::abs(c4->layout_rect.y - 88.0f) < 0.5f);
+        const ElementId wrap_id = wui.find_by_key("chips").value()->id;
+        assert(std::abs(wui.intrinsic_size(wrap_id, IntrinsicAxis::Width, IntrinsicMode::Min) - 90.0f) < 0.5f);
+        assert(std::abs(wui.intrinsic_size(wrap_id, IntrinsicAxis::Width, IntrinsicMode::Max) - 490.0f) < 0.5f);
+        assert(std::abs(wui.intrinsic_size(wrap_id, IntrinsicAxis::Height, IntrinsicMode::Max, 250.0f) - 120.0f) < 0.5f);
+
+        // 9c) Auto-sized Table layout using intrinsic column widths
+        UiPipeline tui(ExpressiveTheme::dark());
+        tui.mount_or_update(Table({
+            .key = "grid_tbl",
+            .column_spacing = 10.0f,
+            .row_spacing = 8.0f,
+            .rows = {
+                {
+                    Container({.key = "r0c0", .width = 60.0f,  .height = 24.0f}),
+                    Container({.key = "r0c1", .width = 140.0f, .height = 24.0f}),
+                    Container({.key = "r0c2", .width = 80.0f,  .height = 36.0f})
+                },
+                {
+                    Container({.key = "r1c0", .width = 100.0f, .height = 20.0f}),
+                    Container({.key = "r1c1", .width = 50.0f,  .height = 20.0f}),
+                    Container({.key = "r1c2", .width = 80.0f,  .height = 20.0f})
+                }
+            }
+        }));
+        (void)tui.build_frame(500, 300);
+        // Columns auto-size to max(60,100)=100, max(140,50)=140, max(80,80)=80
+        const auto* r0c0 = tui.find_by_key("r0c0").value();
+        const auto* r0c1 = tui.find_by_key("r0c1").value();
+        const auto* r0c2 = tui.find_by_key("r0c2").value();
+        const auto* r1c0 = tui.find_by_key("r1c0").value();
+        const auto* r1c1 = tui.find_by_key("r1c1").value();
+        assert(std::abs(r0c0->layout_rect.w - 100.0f) < 0.5f && std::abs(r0c0->layout_rect.h - 36.0f) < 0.5f);
+        assert(std::abs(r0c1->layout_rect.x - 110.0f) < 0.5f && std::abs(r0c1->layout_rect.w - 140.0f) < 0.5f);
+        assert(std::abs(r0c2->layout_rect.x - 260.0f) < 0.5f && std::abs(r0c2->layout_rect.w - 80.0f) < 0.5f);
+        assert(std::abs(r1c0->layout_rect.y - 44.0f) < 0.5f && std::abs(r1c1->layout_rect.x - 110.0f) < 0.5f);
+
+        // 9d) Baseline widget & Row(CrossAxisAlignment::Baseline)
+        UiPipeline bui(ExpressiveTheme::dark());
+        bui.mount_or_update(Column({
+            .key = "bcol",
+            .children = {
+                Row({
+                    .key = "brow",
+                    .cross_axis = CrossAxisAlignment::Baseline,
+                    .children = {
+                        Text("Big", {.key = "big_t", .font_size = 32.0f}),
+                        Text("Small", {.key = "small_t", .font_size = 14.0f})
+                    }
+                }),
+                Baseline({
+                    .key = "base_wrap",
+                    .baseline = 40.0f,
+                    .child = Text("Hi", {.key = "hi_t", .font_size = 20.0f})
+                })
+            }
+        }));
+        (void)bui.build_frame(400, 300);
+        const auto* big_t = bui.find_by_key("big_t").value();
+        const auto* small_t = bui.find_by_key("small_t").value();
+        assert(std::abs((big_t->layout_rect.y + 32.0f * 0.8f) - (small_t->layout_rect.y + 14.0f * 0.8f)) < 0.5f);
+        const auto* bw = bui.find_by_key("base_wrap").value();
+        const auto* hi_t = bui.find_by_key("hi_t").value();
+        assert(std::abs((hi_t->layout_rect.y - bw->layout_rect.y) - (40.0f - 20.0f * 0.8f)) < 0.5f);
+
+        // 9e) Stack intrinsic sizing accounts for positioned children
+        UiPipeline sui(ExpressiveTheme::dark());
+        sui.mount_or_update(Stack({
+            Positioned({.left = 30.0f, .top = 20.0f, .children = {SizedBox({.width = 100.0f, .height = 50.0f})}})
+        }, "pos_stack"));
+        (void)sui.build_frame(400, 300);
+        const ElementId sid = sui.find_by_key("pos_stack").value()->id;
+        assert(std::abs(sui.intrinsic_size(sid, IntrinsicAxis::Width) - 130.0f) < 0.5f);
+        assert(std::abs(sui.intrinsic_size(sid, IntrinsicAxis::Height) - 70.0f) < 0.5f);
+    }
+
+    std::cout << "[PASS] M3 Retained UI, Sliver Protocol, Intrinsic Layout (Wrap/Table/Baseline), Gestures, IME, Lucide SystemIcons, Spring Physics & Software Renderer tests passed!\n";
     return 0;
 }

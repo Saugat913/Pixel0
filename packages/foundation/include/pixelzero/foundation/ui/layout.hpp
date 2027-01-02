@@ -26,7 +26,18 @@ enum class CrossAxisAlignment : uint8_t {
     Start = 0,
     Center,
     End,
-    Stretch
+    Stretch,
+    Baseline
+};
+
+enum class IntrinsicAxis : uint8_t {
+    Width = 0,
+    Height
+};
+
+enum class IntrinsicMode : uint8_t {
+    Min = 0,
+    Max
 };
 
 enum class Alignment : uint8_t {
