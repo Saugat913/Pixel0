@@ -788,6 +788,17 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
     UITextField* _imeField;
     BOOL _imeSuppress;
     BOOL _pickerIsExport;
+    std::atomic<bool> _dirty;
+}
+
+- (void)setPausedForBackground:(BOOL)paused {
+    if (_mtkView) {
+        _mtkView.paused = paused;
+    }
+    if (!paused) {
+        _dirty.store(true, std::memory_order_release);
+        _lastFrameTime = std::chrono::steady_clock::now();
+    }
 }
 
 - (void)viewDidLoad {
@@ -1578,6 +1589,14 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
 
     if (auto entry = registered_app_entry()) entry(_app);
     _ui = std::make_unique<UiPipeline>(_app.app_theme());
+    _dirty.store(true, std::memory_order_release);
+    __weak PixelZeroMetalViewController* weakAppSelf = self;
+    _app.set_rebuild_callback([weakAppSelf]() {
+        if (PixelZeroMetalViewController* s = weakAppSelf) {
+            s->_dirty.store(true, std::memory_order_release);
+        }
+    });
+    native::AppLifecycle::dispatch(native::LifecycleEvent::Launch);
     _lastFrameTime = std::chrono::steady_clock::now();
 
     // Native iOS IME bridge: UITextField MUST have userInteractionEnabled = YES and be inside
@@ -2294,6 +2313,22 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
     (void)scene;
     [self handleIncomingURLContexts:URLContexts];
 }
+
+- (void)sceneWillEnterForeground:(UIScene*)scene {
+    (void)scene;
+    if ([self.window.rootViewController isKindOfClass:[PixelZeroMetalViewController class]]) {
+        [(PixelZeroMetalViewController*)self.window.rootViewController setPausedForBackground:NO];
+    }
+    pixelzero::native::AppLifecycle::dispatch(pixelzero::native::LifecycleEvent::Resume);
+}
+
+- (void)sceneDidEnterBackground:(UIScene*)scene {
+    (void)scene;
+    if ([self.window.rootViewController isKindOfClass:[PixelZeroMetalViewController class]]) {
+        [(PixelZeroMetalViewController*)self.window.rootViewController setPausedForBackground:YES];
+    }
+    pixelzero::native::AppLifecycle::dispatch(pixelzero::native::LifecycleEvent::Pause);
+}
 @end
 
 @interface PixelZeroAppDelegate : UIResponder <UIApplicationDelegate>
@@ -2311,6 +2346,7 @@ static PixelZeroIosDocPreviewDelegate* g_ios_doc_preview = nil;
 }
 - (void)applicationWillTerminate:(UIApplication*)application {
     (void)application;
+    pixelzero::native::AppLifecycle::dispatch(pixelzero::native::LifecycleEvent::Terminate);
     pixelzero::VideoPlayer::instance().dispose();
     pixelzero::AudioPlayer::instance().stop_and_clear_session();
     [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
