@@ -267,27 +267,39 @@ private:
     bool initialized_ = false;
 };
 
-class MockRendererSurface final : public DesktopRendererSurface {
+class MockRendererSurface final : public IRenderer {
 public:
     MockRendererSurface(RendererBackendKind kind, std::shared_ptr<LifecycleTrace> trace)
         : kind_(kind), trace_(std::move(trace)) {}
 
-    [[nodiscard]] RendererBackendKind backend_kind() const noexcept override { return kind_; }
-    Status initialize(const DesktopWindow& w) override {
-        ready_ = (w.framebuffer_width() > 0 && w.framebuffer_height() > 0);
-        last_w = w.framebuffer_width();
-        last_h = w.framebuffer_height();
+    [[nodiscard]] RendererType type() const noexcept override {
+        return (kind_ == RendererBackendKind::Metal) ? RendererType::MetalDesktop : RendererType::VulkanDesktop;
+    }
+    [[nodiscard]] std::string_view name() const noexcept override { return "MockRenderer"; }
+    Status initialize(const SurfaceHandle& s) override {
+        ready_ = (s.width > 0 && s.height > 0);
+        last_w = s.width;
+        last_h = s.height;
+        last_dpr = s.dpr;
         if (ready_ && trace_) trace_->events.push_back("renderer_init");
         return Status::Ok();
     }
-    void resize(uint32_t w, uint32_t h, float dpr) override {
+    Status resize(uint32_t w, uint32_t h, float dpr) override {
         last_w = w; last_h = h; last_dpr = dpr;
         ++resize_count;
+        return Status::Ok();
     }
-    bool render_snapshot(const FrameSnapshot&) override {
+    Status configure_pacing(const FramePacer& pacer) override {
+        configured_hz = pacer.is_display_link_paused() ? 0 : pacer.target_hz();
+        return Status::Ok();
+    }
+    Result<RenderFrameStats> render_frame(const FrameSnapshot& snap) override {
         assert(last_w > 0 && last_h > 0 && "Must never render into 0x0 framebuffer");
         ++render_count;
-        return true;
+        RenderFrameStats stats{};
+        stats.frame_index = snap.frame_index;
+        stats.draw_calls = 1;
+        return stats;
     }
     void shutdown() override {
         if (!ready_) return;
@@ -298,6 +310,7 @@ public:
 
     uint32_t last_w = 0, last_h = 0;
     float last_dpr = 1.0f;
+    uint32_t configured_hz = 0;
     int resize_count = 0;
     int render_count = 0;
 
@@ -428,7 +441,7 @@ void test_desktop_application_lifecycle_and_renderer() {
     DesktopApplication desk(std::move(plat), std::move(rend));
     assert(desk.initialize(app, WindowConfig{.width = 1280, .height = 720}).ok());
     assert(desk.is_running() && !desk.is_render_suspended());
-    assert(rend_raw->backend_kind() == RendererBackendKind::Vulkan);
+    assert(rend_raw->type() == RendererType::VulkanDesktop);
     assert(rend_raw->is_ready() && rend_raw->last_w == 2560 && rend_raw->last_h == 1440);
 
     // Normal frame renders

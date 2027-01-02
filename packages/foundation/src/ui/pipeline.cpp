@@ -1939,6 +1939,32 @@ void UiPipeline::build_frame_into(uint32_t viewport_w, uint32_t viewport_h, Fram
             }
         }
 
+        // Resolve glass backdrop_dirty against this frame's damage_rects:
+        // Static glass whose blur-padded capture rect does not intersect any damage rect
+        // reuses its cached backdrop texture on the GPU (zero render-pass break / blit!).
+        if (has_previous_frame_ && viewport_w == last_viewport_w_ && viewport_h == last_viewport_h_) {
+            for (auto& reg : snap.glass_regions) {
+                const float pad = reg.blur_radius * 2.0f + 16.0f;
+                const Rect expanded{
+                    reg.capture_rect.x - pad,
+                    reg.capture_rect.y - pad,
+                    reg.capture_rect.w + pad * 2.0f,
+                    reg.capture_rect.h + pad * 2.0f
+                };
+                bool hit_damage = false;
+                for (const auto& dmg : snap.damage_rects) {
+                    if (!expanded.intersect(dmg).empty()) {
+                        hit_damage = true;
+                        break;
+                    }
+                }
+                reg.backdrop_dirty = hit_damage;
+            }
+        }
+        has_previous_frame_ = true;
+        last_viewport_w_ = viewport_w;
+        last_viewport_h_ = viewport_h;
+
         auto t2 = std::chrono::steady_clock::now();
         last_metrics_.layout_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
         last_metrics_.paint_ms  = std::chrono::duration<float, std::milli>(t2 - t1).count();
