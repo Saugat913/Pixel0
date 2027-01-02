@@ -57,8 +57,9 @@ void WorkerPool::shutdown() {
     workers_.clear();
 }
 
-RenderInstance::RenderInstance(FrameConsumer consumer)
+RenderInstance::RenderInstance(FrameConsumer consumer, bool coalesce_stale)
     : consumer_(std::move(consumer)),
+      coalesce_stale_(coalesce_stale),
       thread_([this]() { thread_loop(); }) {}
 
 RenderInstance::~RenderInstance() {
@@ -72,6 +73,36 @@ bool RenderInstance::submit_snapshot(FrameSnapshotPacket packet) {
         wake_cv_.notify_one();
     }
     return ok;
+}
+
+bool RenderInstance::dispatch_sync(std::function<void()> fn) {
+    if (!fn) return true;
+    if (!running_.load(std::memory_order_acquire)) return false;
+    if (std::this_thread::get_id() == render_thread_id_.load(std::memory_order_acquire)) {
+        fn();
+        return true;
+    }
+
+    std::mutex done_mtx;
+    std::condition_variable done_cv;
+    bool done = false;
+    {
+        std::lock_guard<std::mutex> lock(wake_mutex_);
+        if (!running_.load(std::memory_order_acquire)) return false;
+        control_queue_.push([&]() {
+            fn();
+            {
+                std::lock_guard<std::mutex> dl(done_mtx);
+                done = true;
+            }
+            done_cv.notify_one();
+        });
+    }
+    wake_cv_.notify_one();
+
+    std::unique_lock<std::mutex> dl(done_mtx);
+    done_cv.wait(dl, [&]() { return done || !running_.load(std::memory_order_acquire); });
+    return done;
 }
 
 void RenderInstance::shutdown() {
@@ -88,18 +119,49 @@ void RenderInstance::shutdown() {
 void RenderInstance::thread_loop() {
     render_thread_id_.store(std::this_thread::get_id(), std::memory_order_release);
     for (;;) {
+        // 1) Drain any synchronous control barriers (initialize / resize / shutdown / flush)
+        for (;;) {
+            std::function<void()> ctrl;
+            {
+                std::lock_guard<std::mutex> lock(wake_mutex_);
+                if (control_queue_.empty()) break;
+                ctrl = std::move(control_queue_.front());
+                control_queue_.pop();
+            }
+            if (ctrl) ctrl();
+        }
+
+        // 2) Drain queued FrameSnapshotPackets from lock-free SPSC channel
         while (auto pkt = snapshot_queue_.try_pop()) {
+            if (coalesce_stale_) {
+                // Keep only the freshest snapshot when multiple queued up (minimizes input->photon latency)
+                while (auto newer = snapshot_queue_.try_pop()) {
+                    frames_dropped_.fetch_add(1, std::memory_order_release);
+                    pkt = std::move(newer);
+                }
+            }
             if (consumer_) {
                 consumer_(*pkt);
             }
             frames_consumed_.fetch_add(1, std::memory_order_release);
+
+            // Yield to urgent control barriers between frames
+            bool has_ctrl = false;
+            {
+                std::lock_guard<std::mutex> lock(wake_mutex_);
+                has_ctrl = !control_queue_.empty();
+            }
+            if (has_ctrl) break;
         }
+
         if (!running_.load(std::memory_order_acquire)) {
             break;
         }
         std::unique_lock<std::mutex> lock(wake_mutex_);
         wake_cv_.wait(lock, [this]() {
-            return !running_.load(std::memory_order_acquire) || !snapshot_queue_.empty();
+            return !running_.load(std::memory_order_acquire) ||
+                   !snapshot_queue_.empty() ||
+                   !control_queue_.empty();
         });
     }
 }
