@@ -3,24 +3,19 @@
 #if defined(PIXELZERO_DESKTOP_VULKAN)
 
 #include "pixelzero/foundation/assets/cache_manager.hpp"
-#include "pixelzero/foundation/video/video_player.hpp"
 #include "pixelzero/foundation/render/frame_snapshot.hpp"
-
-#if defined(PIXELZERO_HAS_AOT_SPIRV)
-#  include "ui_quad_frag_spv.hpp"
-#  include "ui_quad_vert_spv.hpp"
-#endif
-
-#include "ft2build.h"
-#include "google_sans_embedded.hpp"
-#include "lucide_icons.hpp"
+#include "pixelzero/foundation/render/renderer.hpp"
+#include "pixelzero/foundation/render/vulkan_common.hpp"
+#include "pixelzero/foundation/video/video_player.hpp"
 
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -32,77 +27,49 @@ namespace pixelzero::platform {
 namespace {
 
 constexpr uint32_t kMaxFrames = 3;
-constexpr uint32_t kAtlasSize = 2048;
-
-struct DeskUiVertex {
-    float pos[2];
-    float local_pos[2];
-    float half_size[2];
-    float uv[2];
-    float color[4];
-    float border_col[4];
-    float params[4]; // x=corner_radius, y=border_width, z=softness, w=mode(0=SDF,1=RGBA,2=GlyphR8)
-};
+constexpr uint32_t kAtlasSize = pixelzero::render::kGpuAtlasSize;
 
 struct DeskUiPush {
     float viewport[2];
 };
 
-struct DeskGlyphKey {
-    uint32_t cp = 0;
-    uint16_t px = 16;
-    bool bold = false;
-    bool operator==(const DeskGlyphKey& o) const noexcept {
-        return cp == o.cp && px == o.px && bold == o.bold;
-    }
-};
-
-struct DeskGlyphKeyHash {
-    size_t operator()(const DeskGlyphKey& k) const noexcept {
-        return (static_cast<size_t>(k.cp) * 1315423911u) ^ (static_cast<size_t>(k.px) << 1) ^ (k.bold ? 1u : 0u);
-    }
-};
-
-struct DeskGlyphInfo {
-    float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
-    int gw = 0, gh = 0;
-    int bearing_x = 0, bearing_y = 0;
-    float advance_x = 0.0f;
-};
-
-static std::array<float, 4> to_f4(Color c, float op) {
-    return {c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, (c.a / 255.0f) * op};
-}
-
-class VulkanDesktopRenderer final : public DesktopRendererSurface {
+class VulkanDesktopRenderer final : public IRenderer {
 public:
     explicit VulkanDesktopRenderer(DesktopPlatform& platform) : platform_(platform) {}
     ~VulkanDesktopRenderer() override { shutdown(); }
 
-    [[nodiscard]] RendererBackendKind backend_kind() const noexcept override {
-        return RendererBackendKind::Vulkan;
+    [[nodiscard]] RendererType type() const noexcept override {
+        return RendererType::VulkanDesktop;
+    }
+
+    [[nodiscard]] std::string_view name() const noexcept override {
+        return "Vulkan (Desktop)";
     }
 
     [[nodiscard]] bool is_ready() const noexcept override { return ready_; }
 
-    Status initialize(const DesktopWindow& window) override {
+    Status initialize(const SurfaceHandle& surface) override {
         if (ready_) return Status::Ok();
-        uint32_t w = window.framebuffer_width();
-        uint32_t h = window.framebuffer_height();
+        const auto* window = static_cast<const DesktopWindow*>(surface.native_handle);
+        if (!window) {
+            return Status::InvalidArgument("VulkanDesktopRenderer requires a DesktopWindow SurfaceHandle");
+        }
+        uint32_t w = surface.width > 0 ? surface.width : window->framebuffer_width();
+        uint32_t h = surface.height > 0 ? surface.height : window->framebuffer_height();
         if (w == 0 || h == 0) {
             return Status::Ok(); // Defer until non-zero framebuffer
         }
-        dpr_ = std::max(0.5f, window.content_scale_x());
-        window_ = &window;
+        dpr_ = std::max(0.5f, surface.dpr > 0.0f ? surface.dpr : window->content_scale_x());
+        window_ = window;
 
-        if (!init_freetype()) {
+        if (!atlas_.initialize()) {
             return Status::Internal("Failed to initialize FreeType for desktop Vulkan");
         }
         if (!create_instance()) {
             shutdown();
             return Status::Internal("Failed to create Vulkan instance");
         }
-        auto surf_st = platform_.create_vulkan_surface(window, instance_, &surface_);
+        auto surf_st = platform_.create_vulkan_surface(*window, instance_, &surface_);
         if (!surf_st.ok() || surface_ == VK_NULL_HANDLE) {
             shutdown();
             return surf_st.ok() ? Status::Internal("Vulkan surface creation failed") : surf_st;
@@ -116,56 +83,83 @@ public:
         return Status::Ok();
     }
 
-    void resize(uint32_t fb_w, uint32_t fb_h, float dpr) override {
+    Status resize(uint32_t fb_w, uint32_t fb_h, float dpr) override {
         float new_dpr = std::max(0.5f, dpr);
         if (std::abs(new_dpr - dpr_) > 0.01f) {
             dpr_ = new_dpr;
             // Re-rasterize glyph atlas at new OS DPI scale cleanly
-            std::fill(atlas_cpu_.begin(), atlas_cpu_.end(), 0);
-            glyph_cache_.clear();
-            shelf_x_ = 2; shelf_y_ = 2; shelf_row_h_ = 0;
-            atlas_dirty_ = true;
+            atlas_.shutdown();
+            (void)atlas_.initialize();
         }
-        if (fb_w == 0 || fb_h == 0 || !ready_) return;
-        if (fb_w == extent_.width && fb_h == extent_.height) return;
+        if (fb_w == 0 || fb_h == 0 || !ready_) return Status::Ok();
+        if (fb_w == extent_.width && fb_h == extent_.height) return Status::Ok();
         vkDeviceWaitIdle(device_);
         destroy_swapchain_resources();
-        (void)create_swapchain_and_pass(fb_w, fb_h);
+        if (!create_swapchain_and_pass(fb_w, fb_h)) {
+            return Status::Internal("Failed to recreate desktop Vulkan swapchain");
+        }
+        return Status::Ok();
     }
 
-    bool render_snapshot(const FrameSnapshot& snap) override {
-        if (!ready_ || extent_.width == 0 || extent_.height == 0) return false;
+    Status configure_pacing(const FramePacer& pacer) override {
+        configured_hz_ = pacer.is_display_link_paused() ? 0 : pacer.target_hz();
+        return Status::Ok();
+    }
+
+    Result<RenderFrameStats> render_frame(const FrameSnapshot& snap) override {
+        if (!ready_ || extent_.width == 0 || extent_.height == 0) {
+            return Err<RenderFrameStats>(Status::Error(ErrorDomain::Render, 2, "Desktop Vulkan renderer not ready"));
+        }
+        const auto t0 = std::chrono::steady_clock::now();
 
         uint32_t fi = cur_frame_;
         VkResult wr = vkWaitForFences(device_, 1, &in_flight_[fi], VK_TRUE, 200'000'000ULL);
         if (wr != VK_SUCCESS) {
             std::fprintf(stderr, "[pixelzero vulkan] vkWaitForFences failed: %d\n", static_cast<int>(wr));
-            return false;
+            return Err<RenderFrameStats>(Status::Internal("vkWaitForFences failed"));
         }
 
         uint32_t img_idx = 0;
         VkResult acq = vkAcquireNextImageKHR(device_, swapchain_, 100'000'000ULL, img_avail_[fi], VK_NULL_HANDLE, &img_idx);
         if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
             if (window_ && window_->framebuffer_width() > 0 && window_->framebuffer_height() > 0) {
-                resize(window_->framebuffer_width(), window_->framebuffer_height(), dpr_);
+                (void)resize(window_->framebuffer_width(), window_->framebuffer_height(), dpr_);
             }
-            return false;
+            return Err<RenderFrameStats>(Status::Error(ErrorDomain::Render, 3, "Vulkan swapchain out of date"));
         }
         if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
             std::fprintf(stderr, "[pixelzero vulkan] vkAcquireNextImageKHR failed: %d\n", static_cast<int>(acq));
-            return false;
+            return Err<RenderFrameStats>(Status::Internal("vkAcquireNextImageKHR failed"));
         }
 
         vkResetCommandBuffer(cmd_bufs_[fi], 0);
 
-        // Build vertex geometry on CPU into persistent scratch vector
-        build_vertices(snap);
+        // Compile vertex geometry & batched draw steps via shared vulkan_common compiler
+        pixelzero::render::FrameCompilerCallbacks cbs{};
+        cbs.enable_glass_steps = false;
+        cbs.snap_glyph_pixels = true;
+        cbs.resolve_image = [this](const std::string& path, pixelzero::render::ResolvedTexture& out) -> bool {
+            const auto* tex = get_or_upload_image(path);
+            if (!tex || tex->desc == VK_NULL_HANDLE) return false;
+            out.texture_id = reinterpret_cast<uint64_t>(tex->desc);
+            out.width = tex->w;
+            out.height = tex->h;
+            out.crop_u0 = tex->crop_u0;
+            out.crop_v0 = tex->crop_v0;
+            out.crop_u1 = tex->crop_u1;
+            out.crop_v1 = tex->crop_v1;
+            return true;
+        };
+        pixelzero::render::compile_frame_snapshot(
+            snap, extent_.width, extent_.height, dpr_,
+            pixelzero::render::QuadTopology::Triangles6, atlas_, cbs, compiled_);
 
-        if (!ensure_vbo_capacity(fi, std::max<size_t>(1, verts_.size()) * sizeof(DeskUiVertex))) {
-            return false;
+        if (!ensure_vbo_capacity(fi, std::max<size_t>(1, compiled_.vertices.size()) * sizeof(pixelzero::render::UiVertex))) {
+            return Err<RenderFrameStats>(Status::Internal("Failed to allocate desktop Vulkan VBO"));
         }
-        if (!verts_.empty()) {
-            std::memcpy(vbo_mapped_[fi], verts_.data(), verts_.size() * sizeof(DeskUiVertex));
+        if (!compiled_.vertices.empty()) {
+            std::memcpy(vbo_mapped_[fi], compiled_.vertices.data(),
+                        compiled_.vertices.size() * sizeof(pixelzero::render::UiVertex));
         }
 
         VkCommandBuffer cb = cmd_bufs_[fi];
@@ -173,9 +167,9 @@ public:
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vkBeginCommandBuffer(cb, &bi);
 
-        if (atlas_dirty_) {
+        if (atlas_.has_dirty_upload()) {
             upload_atlas_inline(cb);
-            atlas_dirty_ = false;
+            atlas_.clear_dirty();
         }
         if (pending_video_upload_.valid) {
             VkImageMemoryBarrier b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -213,7 +207,8 @@ public:
         rpbi.pClearValues = &clear;
         vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
 
-        if (ui_pipeline_ != VK_NULL_HANDLE && !steps_.empty()) {
+        uint32_t draw_calls = 0;
+        if (ui_pipeline_ != VK_NULL_HANDLE && !compiled_.steps.empty()) {
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pipeline_);
             VkViewport vp{0.0f, 0.0f, static_cast<float>(extent_.width), static_cast<float>(extent_.height), 0.0f, 1.0f};
             vkCmdSetViewport(cb, 0, 1, &vp);
@@ -222,14 +217,17 @@ public:
             VkDeviceSize off = 0;
             vkCmdBindVertexBuffers(cb, 0, 1, &vbos_[fi], &off);
 
-            for (const auto& st : steps_) {
-                if (st.scissor.extent.width == 0 || st.scissor.extent.height == 0) continue;
-                vkCmdSetScissor(cb, 0, 1, &st.scissor);
-                VkDescriptorSet ds = (st.custom_desc != VK_NULL_HANDLE)
-                    ? st.custom_desc
+            for (const auto& st : compiled_.steps) {
+                if (st.kind != pixelzero::render::RenderStep::Kind::Quads) continue;
+                if (st.scissor.w == 0 || st.scissor.h == 0) continue;
+                VkRect2D sc{{st.scissor.x, st.scissor.y}, {st.scissor.w, st.scissor.h}};
+                vkCmdSetScissor(cb, 0, 1, &sc);
+                VkDescriptorSet ds = (st.texture_id != 0)
+                    ? reinterpret_cast<VkDescriptorSet>(st.texture_id)
                     : (st.use_atlas ? atlas_desc_ : white_desc_);
                 vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pipe_layout_, 0, 1, &ds, 0, nullptr);
-                vkCmdDraw(cb, st.count_v, 1, st.first_v, 0);
+                vkCmdDraw(cb, st.vertex_count, 1, st.first_vertex, 0);
+                ++draw_calls;
             }
         }
 
@@ -249,7 +247,7 @@ public:
         VkResult sub = vkQueueSubmit(queue_, 1, &si, in_flight_[fi]);
         if (sub != VK_SUCCESS) {
             std::fprintf(stderr, "[pixelzero vulkan] vkQueueSubmit failed: %d\n", static_cast<int>(sub));
-            return false;
+            return Err<RenderFrameStats>(Status::Internal("vkQueueSubmit failed"));
         }
 
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -261,14 +259,25 @@ public:
         VkResult pr = vkQueuePresentKHR(queue_, &pi);
         if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
             if (window_ && window_->framebuffer_width() > 0 && window_->framebuffer_height() > 0) {
-                resize(window_->framebuffer_width(), window_->framebuffer_height(), dpr_);
+                (void)resize(window_->framebuffer_width(), window_->framebuffer_height(), dpr_);
             }
         } else if (pr != VK_SUCCESS) {
             std::fprintf(stderr, "[pixelzero vulkan] vkQueuePresentKHR failed: %d\n", static_cast<int>(pr));
         }
 
         cur_frame_ = (cur_frame_ + 1) % kMaxFrames;
-        return true;
+
+        const auto t1 = std::chrono::steady_clock::now();
+        RenderFrameStats stats{};
+        stats.frame_index = snap.frame_index;
+        stats.draw_calls = draw_calls;
+        stats.vertex_count = static_cast<uint32_t>(compiled_.vertices.size());
+        stats.glass_blur_passes = compiled_.glass_passes;
+        stats.glass_cached_hits = compiled_.glass_cached_hits;
+        stats.damage_rect_count = compiled_.damage_rect_count;
+        stats.dynamic_texture_count = static_cast<uint32_t>(img_cache_.size());
+        stats.gpu_submit_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return stats;
     }
 
     void shutdown() override {
@@ -337,21 +346,12 @@ public:
             vkDestroyInstance(instance_, nullptr);
             instance_ = VK_NULL_HANDLE;
         }
-        if (ft_bold_) { FT_Done_Face(ft_bold_); ft_bold_ = nullptr; }
-        if (ft_reg_) { FT_Done_Face(ft_reg_); ft_reg_ = nullptr; }
-        if (ft_lib_) { FT_Done_FreeType(ft_lib_); ft_lib_ = nullptr; }
+        atlas_.shutdown();
+        compiled_.clear(pixelzero::render::QuadTopology::Triangles6);
         window_ = nullptr;
     }
 
 private:
-    struct Step {
-        uint32_t first_v = 0;
-        uint32_t count_v = 0;
-        bool use_atlas = false;
-        VkDescriptorSet custom_desc = VK_NULL_HANDLE;
-        VkRect2D scissor{};
-    };
-
     struct DeskTexEntry {
         VkImage img = VK_NULL_HANDLE;
         VkDeviceMemory mem = VK_NULL_HANDLE;
@@ -360,21 +360,6 @@ private:
         uint32_t w = 0, h = 0;
         float crop_u0 = 0, crop_v0 = 0, crop_u1 = 1, crop_v1 = 1;
     };
-
-    struct RotXform { float cx, cy, c, s; };
-
-    bool init_freetype() {
-        if (ft_lib_) return true;
-        if (FT_Init_FreeType(&ft_lib_) != 0) return false;
-        FT_New_Memory_Face(ft_lib_,
-                           reinterpret_cast<const FT_Byte*>(pixelzero::vendor::fonts::kGoogleSansRegular),
-                           static_cast<FT_ULong>(pixelzero::vendor::fonts::kGoogleSansRegular_len), 0, &ft_reg_);
-        FT_New_Memory_Face(ft_lib_,
-                           reinterpret_cast<const FT_Byte*>(pixelzero::vendor::fonts::kGoogleSansBold),
-                           static_cast<FT_ULong>(pixelzero::vendor::fonts::kGoogleSansBold_len), 0, &ft_bold_);
-        atlas_cpu_.assign(static_cast<size_t>(kAtlasSize) * kAtlasSize, 0);
-        return ft_reg_ != nullptr;
-    }
 
     uint32_t find_mem_type(uint32_t bits, VkMemoryPropertyFlags props) const {
         VkPhysicalDeviceMemoryProperties mp{};
@@ -572,32 +557,35 @@ private:
         plci.pPushConstantRanges = &pcr;
         if (vkCreatePipelineLayout(device_, &plci, nullptr, &ui_pipe_layout_) != VK_SUCCESS) return false;
 
-#if defined(PIXELZERO_HAS_AOT_SPIRV)
-        auto make_mod = [&](const uint32_t* words, size_t count) -> VkShaderModule {
+        auto vert_spv = AotShaders::ui_quad_vert_spv();
+        auto frag_spv = AotShaders::ui_quad_frag_spv();
+        if (vert_spv.empty() || frag_spv.empty()) return false;
+        auto make_mod = [&](std::span<const uint32_t> words) -> VkShaderModule {
             VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-            ci.codeSize = count * sizeof(uint32_t);
-            ci.pCode = words;
+            ci.codeSize = words.size() * sizeof(uint32_t);
+            ci.pCode = words.data();
             VkShaderModule m = VK_NULL_HANDLE;
             vkCreateShaderModule(device_, &ci, nullptr, &m);
             return m;
         };
-        VkShaderModule vm = make_mod(pixelzero::shaders::kUiQuadVertSpv, std::size(pixelzero::shaders::kUiQuadVertSpv));
-        VkShaderModule fm = make_mod(pixelzero::shaders::kUiQuadFragSpv, std::size(pixelzero::shaders::kUiQuadFragSpv));
+        VkShaderModule vm = make_mod(vert_spv);
+        VkShaderModule fm = make_mod(frag_spv);
         if (!vm || !fm) return false;
 
         VkPipelineShaderStageCreateInfo stages[2]{};
         stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vm, "main", nullptr};
         stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fm, "main", nullptr};
 
-        VkVertexInputBindingDescription vbd{0, sizeof(DeskUiVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+        using UiVert = pixelzero::render::UiVertex;
+        VkVertexInputBindingDescription vbd{0, sizeof(UiVert), VK_VERTEX_INPUT_RATE_VERTEX};
         VkVertexInputAttributeDescription attrs[7] = {
-            {0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(DeskUiVertex, pos)},
-            {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(DeskUiVertex, local_pos)},
-            {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(DeskUiVertex, half_size)},
-            {3, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(DeskUiVertex, uv)},
-            {4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(DeskUiVertex, color)},
-            {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(DeskUiVertex, border_col)},
-            {6, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(DeskUiVertex, params)},
+            {0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(UiVert, pos)},
+            {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(UiVert, local_pos)},
+            {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(UiVert, half_size)},
+            {3, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(UiVert, uv)},
+            {4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(UiVert, color)},
+            {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(UiVert, border_col)},
+            {6, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(UiVert, params)},
         };
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         vi.vertexBindingDescriptionCount = 1; vi.pVertexBindingDescriptions = &vbd;
@@ -643,7 +631,6 @@ private:
         vkDestroyShaderModule(device_, vm, nullptr);
         vkDestroyShaderModule(device_, fm, nullptr);
         if (r != VK_SUCCESS) return false;
-#endif
         return true;
     }
 
@@ -735,7 +722,7 @@ private:
         if (vkAllocateMemory(device_, &mai, nullptr, &atlas_staging_mem_) != VK_SUCCESS) return false;
         vkBindBufferMemory(device_, atlas_staging_, atlas_staging_mem_, 0);
         vkMapMemory(device_, atlas_staging_mem_, 0, bci.size, 0, &atlas_staging_mapped_);
-        atlas_dirty_ = true;
+        atlas_ever_uploaded_ = false;
         return true;
     }
 
@@ -762,18 +749,33 @@ private:
     }
 
     void upload_atlas_inline(VkCommandBuffer cb) {
-        std::memcpy(atlas_staging_mapped_, atlas_cpu_.data(), atlas_cpu_.size());
+        const auto& pixels = atlas_.pixels();
+        if (pixels.empty()) return;
+        const bool full = atlas_.was_full_reset() || !atlas_ever_uploaded_;
+        const uint32_t y0 = full ? 0 : std::min(atlas_.dirty_y0(), kAtlasSize);
+        const uint32_t y1 = full ? kAtlasSize : std::min(atlas_.dirty_y1(), kAtlasSize);
+        if (y1 <= y0) return;
+
+        const size_t row_off = static_cast<size_t>(y0) * kAtlasSize;
+        const size_t byte_len = static_cast<size_t>(y1 - y0) * kAtlasSize;
+        std::memcpy(static_cast<uint8_t*>(atlas_staging_mapped_) + row_off, pixels.data() + row_off, byte_len);
+
         VkImageMemoryBarrier b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        b1.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b1.oldLayout = atlas_ever_uploaded_ ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
         b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         b1.image = atlas_img_;
         b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        b1.srcAccessMask = atlas_ever_uploaded_ ? VK_ACCESS_SHADER_READ_BIT : 0;
         b1.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b1);
+        vkCmdPipelineBarrier(cb,
+                             atlas_ever_uploaded_ ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b1);
 
         VkBufferImageCopy reg{};
+        reg.bufferOffset = row_off;
         reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        reg.imageExtent = {kAtlasSize, kAtlasSize, 1};
+        reg.imageOffset = {0, static_cast<int32_t>(y0), 0};
+        reg.imageExtent = {kAtlasSize, y1 - y0, 1};
         vkCmdCopyBufferToImage(cb, atlas_staging_, atlas_img_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
 
         VkImageMemoryBarrier b2{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -784,70 +786,7 @@ private:
         b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         b2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b2);
-    }
-
-    const DeskGlyphInfo* get_or_raster_glyph(uint32_t cp, uint16_t px, bool bold) {
-        DeskGlyphKey key{cp, px, bold};
-        if (auto it = glyph_cache_.find(key); it != glyph_cache_.end()) return &it->second;
-        FT_Face face = (bold && ft_bold_) ? ft_bold_ : ft_reg_;
-        if (!face) return nullptr;
-        FT_Set_Pixel_Sizes(face, 0, px);
-        if (FT_Load_Char(face, cp, FT_LOAD_RENDER) != 0) return nullptr;
-        const auto& bm = face->glyph->bitmap;
-        uint32_t gw = bm.width, gh = bm.rows;
-        if (gw > 0 && gh > 0) {
-            if (shelf_x_ + gw + 2 >= kAtlasSize) { shelf_x_ = 2; shelf_y_ += shelf_row_h_ + 2; shelf_row_h_ = 0; }
-            if (shelf_y_ + gh + 2 >= kAtlasSize) {
-                std::fill(atlas_cpu_.begin(), atlas_cpu_.end(), 0);
-                glyph_cache_.clear();
-                shelf_x_ = 2; shelf_y_ = 2; shelf_row_h_ = 0;
-            }
-            for (uint32_t r = 0; r < gh; ++r) {
-                std::memcpy(atlas_cpu_.data() + static_cast<size_t>(shelf_y_ + r) * kAtlasSize + shelf_x_,
-                            bm.buffer + static_cast<size_t>(r) * gw, gw);
-            }
-            atlas_dirty_ = true;
-        }
-        DeskGlyphInfo info{};
-        info.gw = static_cast<int>(gw);
-        info.gh = static_cast<int>(gh);
-        info.bearing_x = face->glyph->bitmap_left;
-        info.bearing_y = face->glyph->bitmap_top;
-        info.advance_x = static_cast<float>(face->glyph->advance.x) / 64.0f;
-        if (gw > 0 && gh > 0) {
-            info.u0 = static_cast<float>(shelf_x_) / kAtlasSize;
-            info.v0 = static_cast<float>(shelf_y_) / kAtlasSize;
-            info.u1 = static_cast<float>(shelf_x_ + gw) / kAtlasSize;
-            info.v1 = static_cast<float>(shelf_y_ + gh) / kAtlasSize;
-            shelf_x_ += gw + 2;
-            shelf_row_h_ = std::max(shelf_row_h_, gh);
-        }
-        auto [ins, _] = glyph_cache_.emplace(key, info);
-        return &ins->second;
-    }
-
-    void emit_quad(float x, float y, float w, float h, float u0, float v0, float u1, float v1,
-                   const std::array<float, 4>& c0, const std::array<float, 4>& c1,
-                   const std::array<float, 4>& bc, float rad, float bw, float mode) {
-        if (w <= 0.0f || h <= 0.0f) return;
-        float hw = w * 0.5f, hh = h * 0.5f;
-        auto mk = [&](float px, float py, float lx, float ly, float u, float v, const std::array<float, 4>& col) {
-            DeskUiVertex vt{};
-            vt.pos[0] = px; vt.pos[1] = py;
-            vt.local_pos[0] = lx; vt.local_pos[1] = ly;
-            vt.half_size[0] = hw; vt.half_size[1] = hh;
-            vt.uv[0] = u; vt.uv[1] = v;
-            std::memcpy(vt.color, col.data(), 16);
-            std::memcpy(vt.border_col, bc.data(), 16);
-            vt.params[0] = rad; vt.params[1] = bw; vt.params[2] = 0.0f; vt.params[3] = mode;
-            return vt;
-        };
-        auto tl = mk(x, y, -hw, -hh, u0, v0, c0);
-        auto tr = mk(x + w, y, hw, -hh, u1, v0, c0);
-        auto br = mk(x + w, y + h, hw, hh, u1, v1, c1);
-        auto bl = mk(x, y + h, -hw, hh, u0, v1, c1);
-        verts_.push_back(tl); verts_.push_back(tr); verts_.push_back(br);
-        verts_.push_back(tl); verts_.push_back(br); verts_.push_back(bl);
+        atlas_ever_uploaded_ = true;
     }
 
     const DeskTexEntry* get_or_upload_image(const std::string& path) {
@@ -1100,197 +1039,11 @@ private:
         return &ins->second;
     }
 
-    void emit_capsule(float x1, float y1, float x2, float y2, float sw, const std::array<float, 4>& col) {
-        float dx = x2 - x1, dy = y2 - y1;
-        float len = std::sqrt(dx * dx + dy * dy);
-        float half_t = std::max(0.75f, sw * 0.5f);
-        if (len < 0.001f) {
-            emit_quad(x1 - half_t, y1 - half_t, half_t * 2, half_t * 2, 0, 0, 1, 1, col, col, col, half_t, 0, 0);
-            return;
-        }
-        float ux = dx / len, uy = dy / len;
-        float nx = -uy * half_t, ny = ux * half_t;
-        float ax = x1 - ux * half_t, ay = y1 - uy * half_t;
-        float bx = x2 + ux * half_t, by = y2 + uy * half_t;
-        float hw = len * 0.5f + half_t;
-        float hh = half_t;
-        std::array<float, 4> zc{0, 0, 0, 0};
-        auto mk = [&](float px, float py, float lx, float ly) {
-            DeskUiVertex vt{};
-            vt.pos[0] = px; vt.pos[1] = py;
-            vt.local_pos[0] = lx; vt.local_pos[1] = ly;
-            vt.half_size[0] = hw; vt.half_size[1] = hh;
-            std::memcpy(vt.color, col.data(), 16);
-            std::memcpy(vt.border_col, zc.data(), 16);
-            vt.params[0] = half_t; vt.params[1] = 0.0f; vt.params[2] = 0.0f; vt.params[3] = 0.0f;
-            return vt;
-        };
-        auto v0 = mk(ax + nx, ay + ny, -hw, -hh);
-        auto v1 = mk(bx + nx, by + ny, hw, -hh);
-        auto v2 = mk(bx - nx, by - ny, hw, hh);
-        auto v3 = mk(ax - nx, ay - ny, -hw, hh);
-        verts_.push_back(v0); verts_.push_back(v1); verts_.push_back(v2);
-        verts_.push_back(v0); verts_.push_back(v2); verts_.push_back(v3);
-    }
-
-    void build_vertices(const FrameSnapshot& snap) {
-        verts_.clear();
-        steps_.clear();
-        float s = (snap.viewport_width > 0)
-            ? (static_cast<float>(extent_.width) / static_cast<float>(snap.viewport_width))
-            : dpr_;
-        if (s < 0.5f || !std::isfinite(s)) s = dpr_;
-        VkRect2D full{{0, 0}, extent_};
-        std::vector<VkRect2D> clips{full};
-        std::vector<float> ops{1.0f};
-        std::vector<RotXform> rots;
-
-        auto push_step = [&](bool use_atlas, uint32_t fv, VkDescriptorSet custom_ds = VK_NULL_HANDLE) {
-            uint32_t cnt = static_cast<uint32_t>(verts_.size()) - fv;
-            if (cnt == 0) return;
-            if (!rots.empty()) {
-                for (auto it = rots.rbegin(); it != rots.rend(); ++it) {
-                    for (uint32_t i = fv; i < fv + cnt; ++i) {
-                        float dx = verts_[i].pos[0] - it->cx;
-                        float dy = verts_[i].pos[1] - it->cy;
-                        verts_[i].pos[0] = it->cx + dx * it->c - dy * it->s;
-                        verts_[i].pos[1] = it->cy + dx * it->s + dy * it->c;
-                    }
-                }
-            }
-            const auto& sc = clips.back();
-            if (!steps_.empty() && steps_.back().use_atlas == use_atlas &&
-                steps_.back().custom_desc == custom_ds &&
-                std::memcmp(&steps_.back().scissor, &sc, sizeof(VkRect2D)) == 0 &&
-                steps_.back().first_v + steps_.back().count_v == fv) {
-                steps_.back().count_v += cnt;
-            } else {
-                steps_.push_back(Step{fv, cnt, use_atlas, custom_ds, sc});
-            }
-        };
-
-        std::array<float, 4> zc{0, 0, 0, 0};
-        for (const auto& cmd : snap.commands) {
-            if (cmd.type == DrawCommandType::PushClip) {
-                int32_t x0 = std::clamp(static_cast<int32_t>(std::floor(cmd.bounds.x * s)), 0, static_cast<int32_t>(extent_.width));
-                int32_t y0 = std::clamp(static_cast<int32_t>(std::floor(cmd.bounds.y * s)), 0, static_cast<int32_t>(extent_.height));
-                int32_t x1 = std::clamp(static_cast<int32_t>(std::ceil(cmd.bounds.right() * s)), 0, static_cast<int32_t>(extent_.width));
-                int32_t y1 = std::clamp(static_cast<int32_t>(std::ceil(cmd.bounds.bottom() * s)), 0, static_cast<int32_t>(extent_.height));
-                const auto& p = clips.back();
-                int32_t ix0 = std::max(x0, p.offset.x);
-                int32_t iy0 = std::max(y0, p.offset.y);
-                int32_t ix1 = std::min(x1, p.offset.x + static_cast<int32_t>(p.extent.width));
-                int32_t iy1 = std::min(y1, p.offset.y + static_cast<int32_t>(p.extent.height));
-                clips.push_back(VkRect2D{{ix0, iy0}, {static_cast<uint32_t>(std::max(0, ix1 - ix0)), static_cast<uint32_t>(std::max(0, iy1 - iy0))}});
-                continue;
-            }
-            if (cmd.type == DrawCommandType::PopClip) { if (clips.size() > 1) clips.pop_back(); continue; }
-            if (cmd.type == DrawCommandType::PushOpacity) { ops.push_back(ops.back() * cmd.opacity); continue; }
-            if (cmd.type == DrawCommandType::PopOpacity) { if (ops.size() > 1) ops.pop_back(); continue; }
-            if (cmd.type == DrawCommandType::PushRotation) {
-                rots.push_back(RotXform{(cmd.bounds.x + cmd.bounds.w * 0.5f) * s, (cmd.bounds.y + cmd.bounds.h * 0.5f) * s,
-                                        std::cos(cmd.icon_rotation), std::sin(cmd.icon_rotation)});
-                continue;
-            }
-            if (cmd.type == DrawCommandType::PopRotation) { if (!rots.empty()) rots.pop_back(); continue; }
-
-            float op = ops.back() * cmd.opacity;
-            if (op <= 0.004f) continue;
-            Rect pr{cmd.bounds.x * s, cmd.bounds.y * s, cmd.bounds.w * s, cmd.bounds.h * s};
-
-            if (cmd.type == DrawCommandType::RoundedRect || cmd.type == DrawCommandType::LiquidGlassPanel) {
-                uint32_t fv = static_cast<uint32_t>(verts_.size());
-                auto c0 = to_f4(cmd.fill_color, op);
-                auto c1 = cmd.has_gradient ? to_f4(cmd.gradient_end_color, op) : c0;
-                auto bc = to_f4(cmd.border_color, op);
-                emit_quad(pr.x, pr.y, pr.w, pr.h, 0, 0, 1, 1, c0, c1, bc, cmd.radii.tl * s, cmd.border_width * s, 0.0f);
-                push_step(false, fv);
-            } else if (cmd.type == DrawCommandType::ImageQuad && !cmd.image_path.empty()) {
-                if (const auto* tex = get_or_upload_image(cmd.image_path)) {
-                    uint32_t fv = static_cast<uint32_t>(verts_.size());
-                    float cu0 = tex->crop_u0, cv0 = tex->crop_v0, cu1 = tex->crop_u1, cv1 = tex->crop_v1;
-                    float cw = std::max(1.0f, (cu1 - cu0) * static_cast<float>(tex->w));
-                    float ch = std::max(1.0f, (cv1 - cv0) * static_cast<float>(tex->h));
-                    float tex_asp = cw / ch;
-                    float box_asp = pr.w / std::max(1.0f, pr.h);
-                    float u0 = cu0, v0 = cv0, u1 = cu1, v1 = cv1;
-                    if (tex_asp > box_asp) {
-                        float keep = (cu1 - cu0) * (box_asp / tex_asp);
-                        float mid = (cu0 + cu1) * 0.5f;
-                        u0 = mid - keep * 0.5f; u1 = mid + keep * 0.5f;
-                    } else if (tex_asp < box_asp) {
-                        float keep = (cv1 - cv0) * (tex_asp / box_asp);
-                        float mid = (cv0 + cv1) * 0.5f;
-                        v0 = mid - keep * 0.5f; v1 = mid + keep * 0.5f;
-                    }
-                    std::array<float, 4> wc{1, 1, 1, op};
-                    std::array<float, 4> bc{1, 1, 1, 0.14f * op};
-                    emit_quad(pr.x, pr.y, pr.w, pr.h, u0, v0, u1, v1, wc, wc, bc, cmd.radii.tl * s, 0.5f * s, 1.0f);
-                    push_step(false, fv, tex->desc);
-                }
-            } else if (cmd.type == DrawCommandType::GlyphRun) {
-                // Exact 1:1 physical-pixel FreeType rasterization + integer pixel snapping = razor-sharp native text at every DPI!
-                uint16_t px = static_cast<uint16_t>(std::max(10, static_cast<int>(std::round(cmd.font_size * s))));
-                float gs = (cmd.glyph_scale > 0.05f) ? cmd.glyph_scale : 1.0f;
-                FT_Face face = (cmd.font_bold && ft_bold_) ? ft_bold_ : ft_reg_;
-                if (!face) continue;
-                FT_Set_Pixel_Sizes(face, 0, px);
-                float base_y = std::round(pr.y + static_cast<float>(face->ascender) * gs);
-                float pen_x = std::round(pr.x);
-                auto fg = to_f4(cmd.fill_color, op);
-                uint32_t fv = static_cast<uint32_t>(verts_.size());
-                for (const auto& gq : cmd.glyphs) {
-                    const auto* gi = get_or_raster_glyph(gq.codepoint, px, cmd.font_bold);
-                    if (!gi) continue;
-                    if (gi->gw > 0 && gi->gh > 0) {
-                        float gx = std::round(pen_x + gi->bearing_x * gs);
-                        float gy = std::round(base_y - gi->bearing_y * gs);
-                        emit_quad(gx, gy,
-                                  gi->gw * gs, gi->gh * gs, gi->u0, gi->v0, gi->u1, gi->v1,
-                                  fg, fg, zc, 0, 0, 2.0f);
-                    }
-                    pen_x += gi->advance_x * gs;
-                }
-                push_step(true, fv);
-            } else if (cmd.type == DrawCommandType::VectorIcon) {
-                auto prims = vendor::lucide::get_primitives(static_cast<vendor::lucide::LucideId>(cmd.icon_id));
-                if (prims.empty()) continue;
-                float sx = pr.w / 24.0f, sy = pr.h / 24.0f, unit = std::min(sx, sy);
-                float sw = std::max(1.2f, cmd.stroke_width * unit);
-                auto fg = to_f4(cmd.fill_color, op);
-                uint32_t fv = static_cast<uint32_t>(verts_.size());
-                const bool has_rot = std::abs(cmd.icon_rotation) > 1e-4f;
-                const float rc = has_rot ? std::cos(cmd.icon_rotation) : 1.0f;
-                const float rs = has_rot ? std::sin(cmd.icon_rotation) : 0.0f;
-                auto rot_pt = [&](float lx, float ly, float& ox, float& oy) {
-                    if (!has_rot) { ox = pr.x + lx * sx; oy = pr.y + ly * sy; return; }
-                    float dx = lx - 12.0f, dy = ly - 12.0f;
-                    ox = pr.x + (12.0f + dx * rc - dy * rs) * sx;
-                    oy = pr.y + (12.0f + dx * rs + dy * rc) * sy;
-                };
-                for (const auto& p : prims) {
-                    if (p.kind == vendor::lucide::PrimitiveKind::Line) {
-                        float ax, ay, bx, by;
-                        rot_pt(p.x1, p.y1, ax, ay);
-                        rot_pt(p.x2, p.y2, bx, by);
-                        emit_capsule(ax, ay, bx, by, sw, fg);
-                    } else if (p.kind == vendor::lucide::PrimitiveKind::Circle) {
-                        float cx = pr.x + p.x1 * sx, cy = pr.y + p.y1 * sy, rad = p.x2 * unit + sw * 0.5f;
-                        emit_quad(cx - rad, cy - rad, rad * 2, rad * 2, 0, 0, 1, 1, zc, zc, fg, rad, sw, 0.0f);
-                    } else if (p.kind == vendor::lucide::PrimitiveKind::RoundedRect) {
-                        emit_quad(pr.x + p.x1 * sx - sw * 0.5f, pr.y + p.y1 * sy - sw * 0.5f,
-                                  p.x2 * sx + sw, p.y2 * sy + sw, 0, 0, 1, 1, zc, zc, fg, p.r * unit + sw * 0.5f, sw, 0.0f);
-                    }
-                }
-                push_step(false, fv);
-            }
-        }
-    }
-
     DesktopPlatform& platform_;
     const DesktopWindow* window_ = nullptr;
     bool ready_ = false;
     float dpr_ = 1.0f;
+    uint32_t configured_hz_ = 0;
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
@@ -1337,11 +1090,8 @@ private:
     std::array<VkDeviceSize, kMaxFrames> vbo_caps_{};
     uint32_t cur_frame_ = 0;
 
-    FT_Library ft_lib_ = nullptr;
-    FT_Face ft_reg_ = nullptr;
-    FT_Face ft_bold_ = nullptr;
-    std::vector<uint8_t> atlas_cpu_;
-    std::unordered_map<DeskGlyphKey, DeskGlyphInfo, DeskGlyphKeyHash> glyph_cache_;
+    pixelzero::render::GpuGlyphAtlas atlas_;
+    bool atlas_ever_uploaded_ = false;
     std::unordered_map<std::string, DeskTexEntry> img_cache_;
     struct PendingVideoUpload {
         bool valid = false;
@@ -1360,16 +1110,13 @@ private:
     PendingVideoUpload pending_video_upload_{};
     uint64_t video_tex_seq_ = 0;
     std::vector<uint8_t> video_scratch_rgba_;
-    uint32_t shelf_x_ = 2, shelf_y_ = 2, shelf_row_h_ = 0;
-    bool atlas_dirty_ = true;
 
-    std::vector<DeskUiVertex> verts_;
-    std::vector<Step> steps_;
+    pixelzero::render::CompiledFrame compiled_;
 };
 
 } // namespace
 
-std::unique_ptr<DesktopRendererSurface> create_vulkan_desktop_renderer(DesktopPlatform& platform) {
+std::unique_ptr<IRenderer> create_vulkan_desktop_renderer(DesktopPlatform& platform) {
     return std::make_unique<VulkanDesktopRenderer>(platform);
 }
 

@@ -5,6 +5,7 @@
 #include "pixelzero/foundation/audio/audio_player.hpp"
 #include "pixelzero/foundation/video/video_player.hpp"
 #include "pixelzero/foundation/debug/profiler.hpp"
+#include "pixelzero/foundation/platform/host_coordinator.hpp"
 #include "pixelzero/foundation/platform/native_modules.hpp"
 #include "pixelzero/foundation/render/pacing.hpp"
 #include "pixelzero/foundation/ui/ime.hpp"
@@ -1148,13 +1149,34 @@ static void JNICALL pz_native_on_safe_insets(JNIEnv* /*env*/, jclass /*clazz*/, 
     wake_looper_thread();
 }
 
-static jclass load_android_ime_bridge_class(JNIEnv* env, jobject cl, jmethodID load_cls) {
-    static const char* kCandidates[] = {
-        "com.pixelzero.bridge.Pixel0ImeBridge",
-        "com.pixelzero.pixel0music.Pixel0ImeBridge"
-    };
-    for (const char* cname : kCandidates) {
-        jstring jname = env->NewStringUTF(cname);
+static std::string get_android_package_name(JNIEnv* env, jobject act_obj) {
+    if (!env || !act_obj) return {};
+    jclass ctx_cls = env->GetObjectClass(act_obj);
+    if (!ctx_cls) return {};
+    jmethodID get_pkg = env->GetMethodID(ctx_cls, "getPackageName", "()Ljava/lang/String;");
+    std::string pkg;
+    if (get_pkg) {
+        auto jpkg = static_cast<jstring>(env->CallObjectMethod(act_obj, get_pkg));
+        if (jpkg && !env->ExceptionCheck()) {
+            const char* s = env->GetStringUTFChars(jpkg, nullptr);
+            if (s) { pkg = s; env->ReleaseStringUTFChars(jpkg, s); }
+            env->DeleteLocalRef(jpkg);
+        }
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(ctx_cls);
+    return pkg;
+}
+
+static jclass load_app_or_bridge_class(JNIEnv* env, jobject act_obj, jobject cl, jmethodID load_cls, const char* simple_name) {
+    if (!env || !cl || !load_cls || !simple_name) return nullptr;
+    std::vector<std::string> candidates;
+    candidates.push_back(std::string("com.pixelzero.bridge.") + simple_name);
+    if (auto pkg = get_android_package_name(env, act_obj); !pkg.empty()) {
+        candidates.push_back(pkg + "." + simple_name);
+    }
+    for (const auto& cname : candidates) {
+        jstring jname = env->NewStringUTF(cname.c_str());
         auto cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, jname));
         env->DeleteLocalRef(jname);
         if (env->ExceptionCheck()) {
@@ -1164,6 +1186,18 @@ static jclass load_android_ime_bridge_class(JNIEnv* env, jobject cl, jmethodID l
         if (cls) return cls;
     }
     return nullptr;
+}
+
+static jclass load_android_ime_bridge_class(JNIEnv* env, jobject cl, jmethodID load_cls) {
+    // Try shared bridge package first; falls back to active app package when called with activity context
+    jstring jname = env->NewStringUTF("com.pixelzero.bridge.Pixel0ImeBridge");
+    auto cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, jname));
+    env->DeleteLocalRef(jname);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        cls = nullptr;
+    }
+    return cls;
 }
 
 static void call_java_ime_show(ANativeActivity* act, const std::string& initial_text, int input_type, int ime_action) {
@@ -1768,27 +1802,41 @@ struct AndroidHost {
     std::thread ticker_thread;
 
     App app;
-    FramePacer pacer{{.min_hz = 10, .max_hz = 120}};
-    std::unique_ptr<UiPipeline> ui;
-    FrameSnapshot cached_snapshot;
     render::VulkanAndroidGpu vulkan_gpu;
     bool use_vulkan = false;
     std::unique_ptr<testing::SoftwareRenderer> renderer;
+
+    struct Adapter final : public HostAdapter {
+        AndroidHost* host = nullptr;
+        void request_vsync() override {
+            if (host) host->schedule_frame();
+        }
+        void on_before_tick(uint64_t frame_number) override {
+            if (host && host->media_bridge && (frame_number % 20) == 0) {
+                host->media_bridge->sync_hardware_position();
+            }
+        }
+        [[nodiscard]] bool has_external_activity() const noexcept override {
+            return AudioPlayer::instance().state().is_playing ||
+                   VideoPlayer::instance().has_active_playback();
+        }
+        bool fallback_software_render(const FrameSnapshot& snap) override {
+            return host ? host->render_software_fallback(snap) : false;
+        }
+    };
+
+    Adapter host_adapter;
+    HostCoordinator coordinator;
     int32_t phys_w = 0;
     int32_t phys_h = 0;
     uint32_t logical_w = 390;
     uint32_t logical_h = 844;
     float scale = 1.0f;
     float render_dpr = 2.0f;
-    bool in_render = false;
     bool in_input_batch = false;
-    bool pending_rebuild = false;
     bool back_down_consumed = false;
     uint64_t prof_log_counter = 0;
-    uint64_t skipped_idle_frames = 0;
     std::chrono::steady_clock::time_point last_frame_time = std::chrono::steady_clock::now();
-    std::chrono::steady_clock::time_point grace_until =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
 
     static void on_choreographer_frame(long /*frameTimeNanos*/, void* data) {
         auto* host = static_cast<AndroidHost*>(data);
@@ -1815,9 +1863,7 @@ struct AndroidHost {
 
     void mark_dirty(bool with_grace = true) {
         frame_dirty.store(true, std::memory_order_release);
-        if (with_grace) {
-            grace_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(160);
-        }
+        coordinator.mark_dirty(with_grace, 160);
         schedule_frame();
     }
 
@@ -1825,6 +1871,7 @@ struct AndroidHost {
         widget_tree_dirty.store(true, std::memory_order_release);
         frame_dirty.store(true, std::memory_order_release);
         live_active.store(true, std::memory_order_release);
+        coordinator.request_rebuild(false, 250);
         if (wake_pipe[1] >= 0) {
             char b = 1;
             (void)write(wake_pipe[1], &b, 1);
@@ -1843,9 +1890,7 @@ struct AndroidHost {
                     next_tick = clock::now();
                     continue;
                 }
-                if (!frame_dirty.load(std::memory_order_acquire) &&
-                    !live_active.load(std::memory_order_acquire) &&
-                    !fast_anim_active.load(std::memory_order_acquire)) {
+                if (!coordinator.needs_continuous_frames()) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(32));
                     next_tick = clock::now();
                     continue;
@@ -1865,37 +1910,8 @@ struct AndroidHost {
     }
 
     void tick_and_render_if_needed() {
-        if (!window || !ui || in_render) return;
-        const auto now = std::chrono::steady_clock::now();
-        const bool in_grace = (now < grace_until);
-        const bool dirty = frame_dirty.exchange(false, std::memory_order_acq_rel);
-        const bool playing = AudioPlayer::instance().state().is_playing;
-        const bool anims = fast_anim_active.load(std::memory_order_acquire) ||
-                           live_active.load(std::memory_order_acquire) ||
-                           ui->has_active_animations() ||
-                           Navigator::is_animating();
-
-        if (!dirty && !pending_rebuild && !in_grace && !anims && !playing) {
-            pacer.update_activity({.has_active_animations = false});
-            ++skipped_idle_frames;
-            return;
-        }
-
+        if (!window) return;
         render_now();
-
-        // Keep VSync armed only while genuinely active or inside the short post-activity grace window
-        const bool still_active =
-            pending_rebuild ||
-            frame_dirty.load(std::memory_order_acquire) ||
-            fast_anim_active.load(std::memory_order_acquire) ||
-            live_active.load(std::memory_order_acquire) ||
-            AudioPlayer::instance().state().is_playing ||
-            VideoPlayer::instance().has_active_playback() ||
-            (std::chrono::steady_clock::now() < grace_until);
-
-        if (still_active) {
-            schedule_frame();
-        }
     }
 
     explicit AndroidHost(ANativeActivity* act) : activity(act) {
@@ -1952,9 +1968,7 @@ struct AndroidHost {
                 jobject cl = env->CallObjectMethod(act_obj, get_cl);
                 jclass cl_cls = env->GetObjectClass(cl);
                 jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-                jstring jname = env->NewStringUTF("com.pixelzero.pixel0music.Pixel0GoogleAuthActivity");
-                auto auth_cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, jname));
-                env->DeleteLocalRef(jname);
+                auto auth_cls = load_app_or_bridge_class(env, act_obj, cl, load_cls, "Pixel0GoogleAuthActivity");
                 if (auth_cls && !env->ExceptionCheck()) {
                     jmethodID intent_ctor = env->GetMethodID(intent_cls, "<init>", "(Landroid/content/Context;Ljava/lang/Class;)V");
                     jobject intent = env->NewObject(intent_cls, intent_ctor, act_obj, auth_cls);
@@ -1982,9 +1996,7 @@ struct AndroidHost {
                 jobject cl = env->CallObjectMethod(act_obj, get_cl);
                 jclass cl_cls = env->GetObjectClass(cl);
                 jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-                jstring jname = env->NewStringUTF("com.pixelzero.pixel0music.Pixel0FilePickerActivity");
-                auto picker_cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, jname));
-                env->DeleteLocalRef(jname);
+                auto picker_cls = load_app_or_bridge_class(env, act_obj, cl, load_cls, "Pixel0FilePickerActivity");
                 if (picker_cls && !env->ExceptionCheck()) {
                     jmethodID intent_ctor = env->GetMethodID(intent_cls, "<init>", "(Landroid/content/Context;Ljava/lang/Class;)V");
                     jmethodID put_extra = env->GetMethodID(intent_cls, "putExtra", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;");
@@ -2021,9 +2033,7 @@ struct AndroidHost {
                 jobject cl = env->CallObjectMethod(act_obj, get_cl);
                 jclass cl_cls = env->GetObjectClass(cl);
                 jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-                jstring jname = env->NewStringUTF("com.pixelzero.pixel0music.Pixel0FilePickerActivity");
-                auto picker_cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, jname));
-                env->DeleteLocalRef(jname);
+                auto picker_cls = load_app_or_bridge_class(env, act_obj, cl, load_cls, "Pixel0FilePickerActivity");
                 if (picker_cls && !env->ExceptionCheck()) {
                     jmethodID intent_ctor = env->GetMethodID(intent_cls, "<init>", "(Landroid/content/Context;Ljava/lang/Class;)V");
                     jmethodID put_extra = env->GetMethodID(intent_cls, "putExtra", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;");
@@ -2316,14 +2326,14 @@ struct AndroidHost {
         if (auto entry = registered_app_entry()) {
             entry(app);
         }
-        ui = std::make_unique<UiPipeline>(app.app_theme());
+        host_adapter.host = this;
+        (void)coordinator.initialize(app, &vulkan_gpu, host_adapter, TargetPlatform::Android);
         app.set_rebuild_callback([this]() {
             widget_tree_dirty.store(true, std::memory_order_release);
             live_active.store(true, std::memory_order_release);
             frame_dirty.store(true, std::memory_order_release);
-            if (in_render || in_input_batch) {
-                pending_rebuild = true;
-            } else {
+            coordinator.request_rebuild(false, 250);
+            if (!in_input_batch) {
                 wake_from_any_thread();
             }
         });
@@ -2340,9 +2350,7 @@ struct AndroidHost {
                     if (cl && !env->ExceptionCheck()) {
                         jclass cl_cls = env->GetObjectClass(cl);
                         jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-                        jstring jname = env->NewStringUTF("com.pixelzero.pixel0music.Pixel0PlaybackService");
-                        auto svc_cls = static_cast<jclass>(env->CallObjectMethod(cl, load_cls, jname));
-                        env->DeleteLocalRef(jname);
+                        auto svc_cls = load_app_or_bridge_class(env, act->clazz, cl, load_cls, "Pixel0PlaybackService");
                         if (env->ExceptionCheck()) {
                             env->ExceptionClear();
                             svc_cls = nullptr;
@@ -2417,6 +2425,7 @@ struct AndroidHost {
     }
 
     ~AndroidHost() {
+        coordinator.shutdown();
         VideoPlayer::instance().dispose();
         AudioPlayer::instance().stop_and_clear_session();
         media_bridge.reset();
@@ -2429,7 +2438,7 @@ struct AndroidHost {
                 jobject cl = env->CallObjectMethod(activity->clazz, get_cl);
                 jclass cl_cls = env->GetObjectClass(cl);
                 jmethodID load_cls = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-                if (jclass svc_cls = load_android_bridge_class(env, cl, load_cls, "com.pixelzero.pixel0music.Pixel0PlaybackService")) {
+                if (jclass svc_cls = load_app_or_bridge_class(env, activity->clazz, cl, load_cls, "Pixel0PlaybackService")) {
                     jmethodID stop_mid = env->GetStaticMethodID(svc_cls, "stopPlayback", "(Landroid/content/Context;)V");
                     if (stop_mid && !env->ExceptionCheck()) {
                         env->CallStaticVoidMethod(svc_cls, stop_mid, activity->clazz);
@@ -2448,123 +2457,71 @@ struct AndroidHost {
         if (wake_pipe[1] >= 0) close(wake_pipe[1]);
     }
 
+    bool render_software_fallback(const FrameSnapshot& snap) {
+        if (!window) return false;
+        render_dpr = std::clamp(scale, 1.0f, 2.0f);
+        if (!renderer || renderer->logical_width() != logical_w || renderer->logical_height() != logical_h) {
+            renderer = std::make_unique<testing::SoftwareRenderer>(logical_w, logical_h, render_dpr);
+        }
+        renderer->render(snap);
+
+        uint32_t fb_w = renderer->width();
+        uint32_t fb_h = renderer->height();
+        ANativeWindow_setBuffersGeometry(window, static_cast<int32_t>(fb_w),
+                                         static_cast<int32_t>(fb_h),
+                                         WINDOW_FORMAT_RGBA_8888);
+        ANativeWindow_Buffer buf{};
+        if (ANativeWindow_lock(window, &buf, nullptr) == 0) {
+            const uint8_t* src = renderer->rgba().data();
+            auto* dst = static_cast<uint8_t*>(buf.bits);
+            uint32_t copy_w = std::min<uint32_t>(fb_w, static_cast<uint32_t>(buf.width));
+            uint32_t copy_h = std::min<uint32_t>(fb_h, static_cast<uint32_t>(buf.height));
+            for (uint32_t y = 0; y < copy_h; ++y) {
+                std::memcpy(dst + static_cast<size_t>(y) * static_cast<size_t>(buf.stride) * 4,
+                            src + static_cast<size_t>(y) * fb_w * 4,
+                            copy_w * 4);
+            }
+            ANativeWindow_unlockAndPost(window);
+            return true;
+        }
+        return false;
+    }
+
     void render_now() {
-        if (!window || !ui || in_render) return;
-        in_render = true;
+        if (!window) return;
+        if (phys_w <= 0 || phys_h <= 0) {
+            phys_w = ANativeWindow_getWidth(window);
+            phys_h = ANativeWindow_getHeight(window);
+        }
+        if (phys_w <= 0 || phys_h <= 0) return;
 
-        do {
-            pending_rebuild = false;
-            if (phys_w <= 0 || phys_h <= 0) {
-                phys_w = ANativeWindow_getWidth(window);
-                phys_h = ANativeWindow_getHeight(window);
+        int32_t short_side = std::min(phys_w, phys_h);
+        scale = static_cast<float>(short_side > 0 ? short_side : phys_w) / 390.0f;
+        if (scale < 1.0f) scale = 1.0f;
+        logical_w = std::max<uint32_t>(1, static_cast<uint32_t>(std::round(phys_w / scale)));
+        logical_h = std::max<uint32_t>(1, static_cast<uint32_t>(std::round(phys_h / scale)));
+
+        coordinator.on_surface_changed(logical_w, logical_h,
+                                       static_cast<uint32_t>(phys_w), static_cast<uint32_t>(phys_h),
+                                       scale, nullptr);
+
+        auto frame_start = std::chrono::steady_clock::now();
+        float raw_dt = std::chrono::duration<float>(frame_start - last_frame_time).count();
+        last_frame_time = frame_start;
+
+        if (widget_tree_dirty.exchange(false, std::memory_order_acq_rel)) {
+            coordinator.request_rebuild(false, 200);
+        }
+        if (frame_dirty.exchange(false, std::memory_order_acq_rel)) {
+            coordinator.mark_dirty(true, 160);
+        }
+
+        auto outcome = coordinator.step_frame(raw_dt);
+        if (outcome == FrameStepOutcome::Rendered) {
+            if ((++prof_log_counter % 30) == 1) {
+                PZ_PROFI("%s", FrameProfiler::instance().format_compact().c_str());
             }
-            if (phys_w <= 0 || phys_h <= 0) break;
-
-            auto frame_start = std::chrono::steady_clock::now();
-            float raw_dt = std::chrono::duration<float>(frame_start - last_frame_time).count();
-            float frame_dt_ms = raw_dt * 1000.0f;
-            // Clamp dt after idle sleep so springs & scroll physics never see a multi-second jump
-            float dt = std::clamp(raw_dt, 0.001f, 0.05f);
-            last_frame_time = frame_start;
-
-            bool app_tick = app.tick_fn() ? app.tick_fn()(dt) : false;
-            if (media_bridge && (prof_log_counter % 20) == 0) {
-                media_bridge->sync_hardware_position();
-            }
-            bool nav_tick = Navigator::tick(dt);
-            bool spring_tick = ui->step_animations(dt);
-
-            // Use shortest physical dimension for DPR so rotating to landscape expands logical width naturally!
-            int32_t short_side = std::min(phys_w, phys_h);
-            scale = static_cast<float>(short_side > 0 ? short_side : phys_w) / 390.0f;
-            if (scale < 1.0f) scale = 1.0f;
-            logical_w = std::max<uint32_t>(1, static_cast<uint32_t>(std::round(phys_w / scale)));
-            logical_h = std::max<uint32_t>(1, static_cast<uint32_t>(std::round(phys_h / scale)));
-            MediaQuery::update(static_cast<float>(logical_w), static_cast<float>(logical_h), scale);
-
-            bool theme_changed = (ui->theme().colors.surface != app.app_theme().colors.surface);
-            if (theme_changed) {
-                ui->set_theme(app.app_theme());
-                widget_tree_dirty.store(true, std::memory_order_release);
-            }
-            auto t_build0 = std::chrono::steady_clock::now();
-            bool do_rebuild = widget_tree_dirty.exchange(false, std::memory_order_acq_rel) ||
-                              app_tick || nav_tick || !ui->root_id().is_valid();
-            if (do_rebuild && app.root_builder()) {
-                ui->mount_or_update(app.root_builder()());
-            }
-            auto t_build1 = std::chrono::steady_clock::now();
-
-            bool fast_more = nav_tick || spring_tick || ui->has_active_animations();
-            bool needs_more = fast_more || app_tick;
-            fast_anim_active.store(fast_more, std::memory_order_release);
-            live_active.store(needs_more, std::memory_order_release);
-            pacer.update_activity({.has_active_animations = fast_more});
-
-            ui->build_frame_into(logical_w, logical_h, cached_snapshot);
-            const auto& snap = cached_snapshot;
-
-            auto t_gpu0 = std::chrono::steady_clock::now();
-            bool vk_ok = false;
-            if (use_vulkan && vulkan_gpu.is_ready()) {
-                vk_ok = vulkan_gpu.render_snapshot(snap);
-            }
-            auto t_gpu1 = std::chrono::steady_clock::now();
-
-            if (vk_ok) {
-                const auto& m = ui->last_metrics();
-                FrameProfileSample prof{
-                    .total_ms = std::chrono::duration<float, std::milli>(t_gpu1 - frame_start).count(),
-                    .frame_dt_ms = frame_dt_ms,
-                    .build_ms = std::chrono::duration<float, std::milli>(t_build1 - t_build0).count(),
-                    .layout_ms = m.layout_ms,
-                    .paint_ms = m.paint_ms,
-                    .gpu_ms = std::chrono::duration<float, std::milli>(t_gpu1 - t_gpu0).count(),
-                    .nodes_total = m.total_elements,
-                    .nodes_laid_out = m.nodes_laid_out,
-                    .nodes_painted = m.nodes_painted,
-                    .nodes_culled = m.nodes_culled,
-                    .nodes_occluded = m.nodes_occluded,
-                    .draw_cmds = static_cast<uint32_t>(snap.commands.size()),
-                    .glass_passes = vulkan_gpu.last_glass_passes(),
-                    .dynamic_textures = vulkan_gpu.dynamic_texture_count()
-                };
-                FrameProfiler::instance().record(prof);
-                GlassSystemConfig::report_frame_time_ms(prof.total_ms);
-                if ((++prof_log_counter % 30) == 1 || prof.total_ms > 22.0f) {
-                    PZ_PROFI("%s", FrameProfiler::instance().format_compact().c_str());
-                }
-                continue;
-            }
-
-            // Software fallback only if Vulkan unavailable
-            render_dpr = std::clamp(scale, 1.0f, 2.0f);
-            if (!renderer || renderer->logical_width() != logical_w || renderer->logical_height() != logical_h) {
-                renderer = std::make_unique<testing::SoftwareRenderer>(logical_w, logical_h, render_dpr);
-            }
-            renderer->render(snap);
-
-            uint32_t fb_w = renderer->width();
-            uint32_t fb_h = renderer->height();
-            ANativeWindow_setBuffersGeometry(window, static_cast<int32_t>(fb_w),
-                                             static_cast<int32_t>(fb_h),
-                                             WINDOW_FORMAT_RGBA_8888);
-            ANativeWindow_Buffer buf{};
-            if (ANativeWindow_lock(window, &buf, nullptr) == 0) {
-                const uint8_t* src = renderer->rgba().data();
-                auto* dst = static_cast<uint8_t*>(buf.bits);
-                uint32_t copy_w = std::min<uint32_t>(fb_w, static_cast<uint32_t>(buf.width));
-                uint32_t copy_h = std::min<uint32_t>(fb_h, static_cast<uint32_t>(buf.height));
-                for (uint32_t y = 0; y < copy_h; ++y) {
-                    std::memcpy(dst + static_cast<size_t>(y) * static_cast<size_t>(buf.stride) * 4,
-                                src + static_cast<size_t>(y) * fb_w * 4,
-                                copy_w * 4);
-                }
-                ANativeWindow_unlockAndPost(window);
-            }
-        } while (pending_rebuild);
-
-        in_render = false;
+        }
     }
 };
 
@@ -2632,10 +2589,11 @@ int on_tick_fd(int fd, int /*events*/, void* data) {
 
 int on_input_event(int /*fd*/, int /*events*/, void* data) {
     auto* host = static_cast<AndroidHost*>(data);
-    if (!host || !host->input_queue || !host->ui) return 1;
+    if (!host || !host->input_queue || !host->coordinator.pipeline()) return 1;
 
     // Drain ALL queued input events in a single batch before rendering ONCE (eliminates slider/scroll lag!)
     host->in_input_batch = true;
+    host->coordinator.begin_input_batch();
     bool needs_render = false;
 
     AInputEvent* ev = nullptr;
@@ -2649,15 +2607,15 @@ int on_input_event(int /*fd*/, int /*events*/, void* data) {
             float y = AMotionEvent_getY(ev, 0) / host->scale;
             uint64_t ts_ms = static_cast<uint64_t>(std::max<int64_t>(0, AMotionEvent_getEventTime(ev) / 1000000LL));
             if (action == AMOTION_EVENT_ACTION_DOWN) {
-                host->ui->dispatch_pointer(PointerEvent{.type = PointerEventType::Down, .x = x, .y = y, .timestamp_ms = ts_ms});
+                host->coordinator.pipeline()->dispatch_pointer(PointerEvent{.type = PointerEventType::Down, .x = x, .y = y, .timestamp_ms = ts_ms});
                 needs_render = true;
                 handled = 1;
             } else if (action == AMOTION_EVENT_ACTION_MOVE) {
-                host->ui->dispatch_pointer(PointerEvent{.type = PointerEventType::Move, .x = x, .y = y, .timestamp_ms = ts_ms});
+                host->coordinator.pipeline()->dispatch_pointer(PointerEvent{.type = PointerEventType::Move, .x = x, .y = y, .timestamp_ms = ts_ms});
                 needs_render = true;
                 handled = 1;
             } else if (action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_CANCEL) {
-                host->ui->dispatch_pointer(PointerEvent{
+                host->coordinator.pipeline()->dispatch_pointer(PointerEvent{
                     .type = (action == AMOTION_EVENT_ACTION_UP) ? PointerEventType::Up : PointerEventType::Cancel,
                     .x = x, .y = y, .timestamp_ms = ts_ms
                 });
@@ -2728,7 +2686,8 @@ int on_input_event(int /*fd*/, int /*events*/, void* data) {
     }
 
     host->in_input_batch = false;
-    if (needs_render || host->pending_rebuild) {
+    host->coordinator.end_input_batch(needs_render);
+    if (needs_render || host->coordinator.needs_continuous_frames()) {
         host->fast_anim_active.store(true, std::memory_order_release);
         host->live_active.store(true, std::memory_order_release);
         host->mark_dirty(true);
@@ -2745,8 +2704,8 @@ void on_window_created(ANativeActivity* activity, ANativeWindow* window) {
     host->phys_w = ANativeWindow_getWidth(window);
     host->phys_h = ANativeWindow_getHeight(window);
     float dpr = std::max(1.0f, static_cast<float>(std::min(host->phys_w, host->phys_h)) / 390.0f);
-    host->use_vulkan = host->vulkan_gpu.initialize_for_window(
-        window, static_cast<uint32_t>(host->phys_w), static_cast<uint32_t>(host->phys_h), dpr);
+    host->use_vulkan = host->vulkan_gpu.initialize(SurfaceHandle{
+        window, static_cast<uint32_t>(host->phys_w), static_cast<uint32_t>(host->phys_h), dpr}).ok();
     if (activity && activity->vm && activity->clazz) {
         ScopedJniEnv jni(activity->vm);
         if (JNIEnv* env = jni.env) {
@@ -2885,6 +2844,7 @@ void on_resume(ANativeActivity* activity) {
     CacheManager::instance().notify_app_resumed();
     if (host) {
         host->foreground.store(true, std::memory_order_release);
+        host->coordinator.on_resume();
         if (host->window) {
             host->live_active.store(true, std::memory_order_release);
             host->mark_dirty(true);
@@ -2899,6 +2859,15 @@ void on_pause(ANativeActivity* activity) {
     if (host) {
         host->foreground.store(false, std::memory_order_release);
         host->choreographer_posted = false;
+        host->coordinator.on_pause();
+    }
+}
+
+void on_stop(ANativeActivity* activity) {
+    auto* host = static_cast<AndroidHost*>(activity->instance);
+    if (host && host->foreground.exchange(false, std::memory_order_acq_rel)) {
+        host->choreographer_posted = false;
+        host->coordinator.on_pause();
     }
 }
 
@@ -2910,8 +2879,8 @@ void on_window_resized(ANativeActivity* activity, ANativeWindow* window) {
     if (host->use_vulkan && nw > 0 && nh > 0) {
         host->phys_w = nw;
         host->phys_h = nh;
-        host->vulkan_gpu.resize(static_cast<uint32_t>(nw), static_cast<uint32_t>(nh),
-                                std::max(1.0f, static_cast<float>(std::min(nw, nh)) / 390.0f));
+        (void)host->vulkan_gpu.resize(static_cast<uint32_t>(nw), static_cast<uint32_t>(nh),
+                                      std::max(1.0f, static_cast<float>(std::min(nw, nh)) / 390.0f));
     }
     host->widget_tree_dirty.store(true, std::memory_order_release);
     host->mark_dirty(true);
@@ -2920,7 +2889,7 @@ void on_window_resized(ANativeActivity* activity, ANativeWindow* window) {
 
 void on_window_destroyed(ANativeActivity* activity, ANativeWindow* /*window*/) {
     auto* host = static_cast<AndroidHost*>(activity->instance);
-    if (host->use_vulkan) host->vulkan_gpu.destroy_surface();
+    if (host->use_vulkan) host->vulkan_gpu.shutdown();
     host->window = nullptr;
     host->choreographer_posted = false;
 }
@@ -2997,6 +2966,7 @@ extern "C" JNIEXPORT void ANativeActivity_onCreate(ANativeActivity* activity,
     activity->callbacks->onNativeWindowCreated = pixelzero::platform::on_window_created;
     activity->callbacks->onResume = pixelzero::platform::on_resume;
     activity->callbacks->onPause = pixelzero::platform::on_pause;
+    activity->callbacks->onStop = pixelzero::platform::on_stop;
     activity->callbacks->onNativeWindowResized = pixelzero::platform::on_window_resized;
     activity->callbacks->onNativeWindowDestroyed = pixelzero::platform::on_window_destroyed;
     activity->callbacks->onInputQueueCreated = pixelzero::platform::on_input_queue_created;
