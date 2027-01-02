@@ -2327,7 +2327,7 @@ struct AndroidHost {
             entry(app);
         }
         host_adapter.host = this;
-        (void)coordinator.initialize(app, &vulkan_gpu, host_adapter, TargetPlatform::Android);
+        (void)coordinator.initialize(app, &vulkan_gpu, host_adapter, TargetPlatform::Android, true);
         app.set_rebuild_callback([this]() {
             widget_tree_dirty.store(true, std::memory_order_release);
             live_active.store(true, std::memory_order_release);
@@ -2704,8 +2704,10 @@ void on_window_created(ANativeActivity* activity, ANativeWindow* window) {
     host->phys_w = ANativeWindow_getWidth(window);
     host->phys_h = ANativeWindow_getHeight(window);
     float dpr = std::max(1.0f, static_cast<float>(std::min(host->phys_w, host->phys_h)) / 390.0f);
-    host->use_vulkan = host->vulkan_gpu.initialize(SurfaceHandle{
-        window, static_cast<uint32_t>(host->phys_w), static_cast<uint32_t>(host->phys_h), dpr}).ok();
+    if (auto* active_r = host->coordinator.active_renderer()) {
+        host->use_vulkan = active_r->initialize(SurfaceHandle{
+            window, static_cast<uint32_t>(host->phys_w), static_cast<uint32_t>(host->phys_h), dpr}).ok();
+    }
     if (activity && activity->vm && activity->clazz) {
         ScopedJniEnv jni(activity->vm);
         if (JNIEnv* env = jni.env) {
@@ -2879,8 +2881,10 @@ void on_window_resized(ANativeActivity* activity, ANativeWindow* window) {
     if (host->use_vulkan && nw > 0 && nh > 0) {
         host->phys_w = nw;
         host->phys_h = nh;
-        (void)host->vulkan_gpu.resize(static_cast<uint32_t>(nw), static_cast<uint32_t>(nh),
-                                      std::max(1.0f, static_cast<float>(std::min(nw, nh)) / 390.0f));
+        if (auto* active_r = host->coordinator.active_renderer()) {
+            (void)active_r->resize(static_cast<uint32_t>(nw), static_cast<uint32_t>(nh),
+                                   std::max(1.0f, static_cast<float>(std::min(nw, nh)) / 390.0f));
+        }
     }
     host->widget_tree_dirty.store(true, std::memory_order_release);
     host->mark_dirty(true);
@@ -2889,7 +2893,11 @@ void on_window_resized(ANativeActivity* activity, ANativeWindow* window) {
 
 void on_window_destroyed(ANativeActivity* activity, ANativeWindow* /*window*/) {
     auto* host = static_cast<AndroidHost*>(activity->instance);
-    if (host->use_vulkan) host->vulkan_gpu.shutdown();
+    if (host->use_vulkan) {
+        if (auto* active_r = host->coordinator.active_renderer()) {
+            active_r->shutdown();
+        }
+    }
     host->window = nullptr;
     host->choreographer_posted = false;
 }

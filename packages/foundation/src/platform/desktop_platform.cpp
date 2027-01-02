@@ -268,11 +268,11 @@ void DesktopApplication::wire_window_events() {
                                platform_ ? platform_->capabilities().platform : compile_time_platform(),
                                static_cast<float>(fb_w), static_cast<float>(fb_h));
         }
-        if (renderer_) {
-            if (!renderer_->is_ready() && window_) {
-                (void)renderer_->initialize(make_desktop_surface(*window_));
+        if (auto* active_r = ui_state_->coordinator.active_renderer()) {
+            if (!active_r->is_ready() && window_) {
+                (void)active_r->initialize(make_desktop_surface(*window_));
             } else {
-                (void)renderer_->resize(fb_w, fb_h, dpr);
+                (void)active_r->resize(fb_w, fb_h, dpr);
             }
         }
         widget_tree_dirty_ = true;
@@ -287,8 +287,9 @@ void DesktopApplication::wire_window_events() {
                            platform_ ? platform_->capabilities().platform : compile_time_platform(),
                            static_cast<float>(window_->framebuffer_width()),
                            static_cast<float>(window_->framebuffer_height()));
-        if (renderer_ && renderer_->is_ready() && window_->framebuffer_width() > 0 && window_->framebuffer_height() > 0) {
-            (void)renderer_->resize(window_->framebuffer_width(), window_->framebuffer_height(), dpr);
+        if (auto* active_r = ui_state_->coordinator.active_renderer();
+            active_r && active_r->is_ready() && window_->framebuffer_width() > 0 && window_->framebuffer_height() > 0) {
+            (void)active_r->resize(window_->framebuffer_width(), window_->framebuffer_height(), dpr);
         }
         widget_tree_dirty_ = true;
     };
@@ -775,15 +776,16 @@ Status DesktopApplication::initialize(App& app, const WindowConfig& window_cfg) 
 
     ui_state_->adapter.owner = this;
     ui_state_->adapter.platform = platform_.get();
-    (void)ui_state_->coordinator.initialize(app, renderer_.get(), ui_state_->adapter, platform_->capabilities().platform);
+    (void)ui_state_->coordinator.initialize(
+        app, renderer_.get(), ui_state_->adapter, platform_->capabilities().platform, use_render_thread_);
     app.set_rebuild_callback(mark_active);
 
     wire_window_events();
 
     render_suspended_ = window_->is_minimized() || !window_->is_visible() || (last_fb_w_ == 0 || last_fb_h_ == 0);
     SurfaceHandle init_surf = make_desktop_surface(*window_);
-    if (renderer_ && !render_suspended_) {
-        auto rst = renderer_->initialize(init_surf);
+    if (auto* active_r = ui_state_->coordinator.active_renderer(); active_r && !render_suspended_) {
+        auto rst = active_r->initialize(init_surf);
         if (!rst.ok()) {
             ui_state_->coordinator.shutdown();
             window_.reset();
@@ -843,8 +845,8 @@ bool DesktopApplication::step(float dt_sec) {
             fb_w, fb_h, dpr, &surf);
     }
 
-    if (renderer_ && !renderer_->is_ready()) {
-        (void)renderer_->initialize(make_desktop_surface(*window_));
+    if (auto* active_r = ui_state_->coordinator.active_renderer(); active_r && !active_r->is_ready()) {
+        (void)active_r->initialize(make_desktop_surface(*window_));
     }
 
     // Delegate tick -> rebuild -> paint -> render to unified HostCoordinator
@@ -1025,6 +1027,7 @@ int run_desktop_app(int argc, char** argv) {
 
     auto renderer = create_default_desktop_renderer(*platform);
     DesktopApplication desktop_app(std::move(platform), std::move(renderer));
+    desktop_app.set_render_thread_enabled(true);
 
     const auto& wopt = app.app_window_options();
     WindowConfig cfg{};

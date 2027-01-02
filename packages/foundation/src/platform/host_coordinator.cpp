@@ -48,13 +48,19 @@ bool HostCoordinator::needs_continuous_frames() const noexcept {
 Status HostCoordinator::initialize(App& app,
                                    IRenderer* renderer,
                                    HostAdapter& adapter,
-                                   TargetPlatform platform) {
+                                   TargetPlatform platform,
+                                   bool use_render_thread) {
     if (initialized_) return Status::Ok();
 
     app_ = &app;
     renderer_ = renderer;
     adapter_ = &adapter;
     platform_ = platform;
+    if (use_render_thread && renderer_) {
+        threaded_renderer_ = std::make_unique<render::ThreadedRenderer>(renderer_, true);
+    } else {
+        threaded_renderer_.reset();
+    }
 
     pipeline_ = std::make_unique<UiPipeline>(app.app_theme());
     has_mounted_ = false;
@@ -87,7 +93,10 @@ void HostCoordinator::shutdown() {
     if (app_) {
         app_->set_rebuild_callback(nullptr);
     }
-    if (renderer_) {
+    if (threaded_renderer_) {
+        threaded_renderer_->shutdown();
+        threaded_renderer_.reset();
+    } else if (renderer_) {
         renderer_->shutdown();
     }
     pipeline_.reset();
@@ -115,8 +124,8 @@ void HostCoordinator::on_pause() {
     if (!initialized_) return;
     foreground_ = false;
     pacer_.update_activity({.has_dirty_nodes = false, .has_active_animations = false});
-    if (renderer_ && renderer_->is_ready()) {
-        (void)renderer_->configure_pacing(pacer_);
+    if (auto* r = active_renderer(); r && r->is_ready()) {
+        (void)r->configure_pacing(pacer_);
     }
     native::AppLifecycle::dispatch(native::LifecycleEvent::Pause);
     if (adapter_) adapter_->on_lifecycle_changed(native::LifecycleEvent::Pause);
@@ -162,11 +171,11 @@ void HostCoordinator::on_surface_changed(uint32_t logical_w, uint32_t logical_h,
                        static_cast<float>(phys_w),
                        static_cast<float>(phys_h));
 
-    if (renderer_) {
-        if (!renderer_->is_ready() && init_surface) {
-            (void)renderer_->initialize(*init_surface);
-        } else if (renderer_->is_ready()) {
-            (void)renderer_->resize(phys_w, phys_h, dpr_);
+    if (auto* r = active_renderer()) {
+        if (!r->is_ready() && init_surface) {
+            (void)r->initialize(*init_surface);
+        } else if (r->is_ready()) {
+            (void)r->resize(phys_w, phys_h, dpr_);
         }
     }
 
@@ -311,8 +320,8 @@ FrameStepOutcome HostCoordinator::step_frame(float raw_dt_sec) {
             .has_dirty_nodes = do_rebuild,
             .has_active_animations = fast_anim || app_tick
         });
-        if (renderer_ && renderer_->is_ready()) {
-            (void)renderer_->configure_pacing(pacer_);
+        if (auto* r = active_renderer(); r && r->is_ready()) {
+            (void)r->configure_pacing(pacer_);
         }
 
         // 8) Layout & Paint phase
@@ -327,12 +336,12 @@ FrameStepOutcome HostCoordinator::step_frame(float raw_dt_sec) {
         uint32_t dyn_textures = 0;
         bool rendered_ok = false;
 
-        if (renderer_ && renderer_->is_ready()) {
-            auto r = renderer_->render_frame(cached_snapshot_);
-            if (r.has_value()) {
+        if (auto* r = active_renderer(); r && r->is_ready()) {
+            auto res = r->render_frame(cached_snapshot_);
+            if (res.has_value()) {
                 rendered_ok = true;
-                glass_passes = r->glass_blur_passes;
-                dyn_textures = r->dynamic_texture_count;
+                glass_passes = res->glass_blur_passes;
+                dyn_textures = res->dynamic_texture_count;
             }
         }
         if (!rendered_ok) {

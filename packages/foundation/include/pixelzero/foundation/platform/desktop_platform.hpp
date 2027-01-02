@@ -277,6 +277,7 @@ public:
     int run(App& app, const WindowConfig& window_cfg);
     void request_shutdown();
     void shutdown();
+    void set_render_thread_enabled(bool enabled) noexcept { use_render_thread_ = enabled; }
 
     [[nodiscard]] bool is_running() const noexcept { return running_; }
     [[nodiscard]] bool is_render_suspended() const noexcept { return render_suspended_; }
@@ -311,6 +312,7 @@ private:
     bool initialized_ = false;
     bool running_ = false;
     bool render_suspended_ = false;
+    bool use_render_thread_ = false;
     std::atomic<bool> widget_tree_dirty_{true};
     uint32_t last_fb_w_ = 0;
     uint32_t last_fb_h_ = 0;

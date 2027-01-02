@@ -6,6 +6,7 @@
 #include "pixelzero/foundation/render/frame_snapshot.hpp"
 #include "pixelzero/foundation/render/pacing.hpp"
 #include "pixelzero/foundation/render/renderer.hpp"
+#include "pixelzero/foundation/render/threaded_renderer.hpp"
 #include "pixelzero/foundation/status.hpp"
 #include "pixelzero/foundation/ui/layout.hpp"
 
@@ -77,11 +78,13 @@ public:
     HostCoordinator& operator=(const HostCoordinator&) = delete;
 
     // Initializes the coordinator, creates UiPipeline, wires app rebuild callback,
+    // optionally spins up a dedicated RenderInstance thread (SPSC frame channel),
     // and dispatches AppLifecycle::Launch.
     Status initialize(App& app,
                       IRenderer* renderer,
                       HostAdapter& adapter,
-                      TargetPlatform platform = compile_time_platform());
+                      TargetPlatform platform = compile_time_platform(),
+                      bool use_render_thread = false);
 
     // Dispatches AppLifecycle::Terminate, shuts down renderer (if owned/ready), and resets pipeline.
     void shutdown();
@@ -129,11 +132,24 @@ public:
     // Allows hosts to swap the active IRenderer pointer (e.g., surface recreation on mobile)
     void set_renderer(IRenderer* renderer) noexcept { renderer_ = renderer; }
 
+    // Returns the active IRenderer (ThreadedRenderer wrapper when render thread is enabled, else raw backend).
+    [[nodiscard]] IRenderer* active_renderer() noexcept {
+        return threaded_renderer_ ? static_cast<IRenderer*>(threaded_renderer_.get()) : renderer_;
+    }
+    [[nodiscard]] bool is_render_thread_active() const noexcept { return threaded_renderer_ != nullptr; }
+    [[nodiscard]] std::thread::id render_thread_id() const noexcept {
+        return threaded_renderer_ ? threaded_renderer_->render_thread_id() : std::thread::id{};
+    }
+    void flush_render_thread() {
+        if (threaded_renderer_) threaded_renderer_->wait_idle();
+    }
+
 private:
     static int64_t monotonic_now_ns() noexcept;
 
     App* app_ = nullptr;
     IRenderer* renderer_ = nullptr;
+    std::unique_ptr<render::ThreadedRenderer> threaded_renderer_;
     HostAdapter* adapter_ = nullptr;
     TargetPlatform platform_ = compile_time_platform();
 

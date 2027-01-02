@@ -54,6 +54,7 @@ add_library(pixelzero_foundation STATIC
   src/platform/desktop_platform.cpp
   src/platform/host_coordinator.cpp
   src/platform/native_modules.cpp
+  src/render/threaded_renderer.cpp
   src/render/vulkan_common.cpp
   src/render/text_engine.cpp
   src/ui/pipeline.cpp

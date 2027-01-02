@@ -3,7 +3,9 @@
 #include "pixelzero/foundation/ui/components.hpp"
 
 #include <cassert>
+#include <chrono>
 #include <iostream>
+#include <thread>
 #include <vector>
 
 using namespace pixelzero;
@@ -191,11 +193,125 @@ void test_software_fallback_when_no_gpu_renderer() {
     coord.shutdown();
 }
 
+// Slow GPU renderer mock that verifies all GPU calls run exclusively on the render thread
+// and that a 20ms raster pass never stalls UI/input frame submission on the UI thread.
+class SlowThreadCheckingRenderer final : public IRenderer {
+public:
+    explicit SlowThreadCheckingRenderer(std::thread::id ui_tid, int sleep_ms)
+        : ui_tid_(ui_tid), sleep_ms_(sleep_ms) {}
+
+    [[nodiscard]] RendererType type() const noexcept override { return RendererType::VulkanDesktop; }
+    [[nodiscard]] std::string_view name() const noexcept override { return "SlowThreadCheck"; }
+    [[nodiscard]] bool is_ready() const noexcept override { return ready_.load(std::memory_order_acquire); }
+
+    Status initialize(const SurfaceHandle& s) override {
+        auto tid = std::this_thread::get_id();
+        assert(tid != ui_tid_ && "initialize() must execute on dedicated render thread");
+        owner_tid_ = tid;
+        ready_.store(s.width > 0 && s.height > 0, std::memory_order_release);
+        ++init_calls;
+        return Status::Ok();
+    }
+
+    Status resize(uint32_t w, uint32_t h, float) override {
+        assert(std::this_thread::get_id() == owner_tid_ && "resize() must execute on render thread");
+        ready_.store(w > 0 && h > 0, std::memory_order_release);
+        ++resize_calls;
+        return Status::Ok();
+    }
+
+    Status configure_pacing(const FramePacer&) override {
+        assert(std::this_thread::get_id() == owner_tid_ && "configure_pacing() must execute on render thread");
+        return Status::Ok();
+    }
+
+    Result<RenderFrameStats> render_frame(const FrameSnapshot& snap) override {
+        assert(std::this_thread::get_id() == owner_tid_ && "render_frame() must execute on render thread");
+        if (sleep_ms_ > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms_));
+        }
+        last_rendered_frame_idx.store(snap.frame_index, std::memory_order_release);
+        render_calls.fetch_add(1, std::memory_order_release);
+        RenderFrameStats st{};
+        st.frame_index = snap.frame_index;
+        st.draw_calls = 1;
+        return st;
+    }
+
+    void shutdown() override {
+        if (owner_tid_ != std::thread::id{}) {
+            assert(std::this_thread::get_id() == owner_tid_ && "shutdown() must execute on render thread");
+        }
+        ready_.store(false, std::memory_order_release);
+        ++shutdown_calls;
+    }
+
+    std::atomic<int> init_calls{0};
+    std::atomic<int> resize_calls{0};
+    std::atomic<int> render_calls{0};
+    std::atomic<int> shutdown_calls{0};
+    std::atomic<uint64_t> last_rendered_frame_idx{0};
+
+private:
+    std::thread::id ui_tid_;
+    std::thread::id owner_tid_{};
+    int sleep_ms_ = 0;
+    std::atomic<bool> ready_{false};
+};
+
+void test_render_thread_pipelining_and_isolation() {
+    const auto ui_tid = std::this_thread::get_id();
+    SlowThreadCheckingRenderer slow_gpu(ui_tid, 20);
+
+    App app;
+    app.theme(ExpressiveTheme::dark());
+    app.root([]() {
+        return Container({.width = 300.0f, .height = 120.0f, .color = Color::from_rgb(0x2563EB)});
+    });
+
+    TestHostAdapter adapter;
+    HostCoordinator coord;
+    assert(coord.initialize(app, &slow_gpu, adapter, TargetPlatform::Windows, true).ok());
+    assert(coord.is_render_thread_active());
+
+    SurfaceHandle surf{nullptr, 1280, 800, 1.0f};
+    coord.on_surface_changed(1280, 800, 1280, 800, 1.0f, &surf);
+    assert(slow_gpu.init_calls.load() == 1);
+    assert(coord.render_thread_id() != std::thread::id{});
+    assert(coord.render_thread_id() != ui_tid);
+
+    // Submit 6 frames back-to-back on UI thread while render thread takes 20ms/frame.
+    // UI thread must NOT stall for 6 * 20ms = 120ms!
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 6; ++i) {
+        coord.mark_dirty(true, 200);
+        assert(coord.step_frame(0.016f) == FrameStepOutcome::Rendered);
+    }
+    const auto ui_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    assert(ui_elapsed_ms < 80 && "Slow render thread must not stall UI/input thread!");
+
+    // Resize executes synchronously on render thread with zero data races
+    coord.on_surface_changed(1440, 900, 1440, 900, 1.0f, nullptr);
+    assert(slow_gpu.resize_calls.load() == 1);
+
+    // Flush ensures all submitted work completes cleanly on render thread
+    coord.flush_render_thread();
+    assert(slow_gpu.render_calls.load() >= 1);
+    assert(slow_gpu.render_calls.load() <= 6); // Stale coalescing may drop intermediate queued snapshots
+
+    // Shutdown executes on render thread and joins cleanly
+    coord.shutdown();
+    assert(slow_gpu.shutdown_calls.load() == 1);
+    assert(!coord.is_render_thread_active());
+}
+
 } // namespace
 
 int main() {
     test_lifecycle_and_frame_loop();
     test_software_fallback_when_no_gpu_renderer();
-    std::cout << "[PASS] HostCoordinator & HostAdapter unified loop + AppLifecycle tests passed!\n";
+    test_render_thread_pipelining_and_isolation();
+    std::cout << "[PASS] HostCoordinator, HostAdapter, AppLifecycle & Render-Thread Runtime tests passed!\n";
     return 0;
 }
