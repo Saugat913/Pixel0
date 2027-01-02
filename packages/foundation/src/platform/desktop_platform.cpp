@@ -201,8 +201,21 @@ struct DesktopApplication::UiState {
     }
 };
 
+namespace {
+
+SurfaceHandle make_desktop_surface(const DesktopWindow& w) noexcept {
+    return SurfaceHandle{
+        const_cast<DesktopWindow*>(&w),
+        w.framebuffer_width(),
+        w.framebuffer_height(),
+        std::max(0.5f, w.content_scale_x())
+    };
+}
+
+} // namespace
+
 DesktopApplication::DesktopApplication(std::unique_ptr<DesktopPlatform> platform,
-                                       std::unique_ptr<DesktopRendererSurface> renderer)
+                                       std::unique_ptr<IRenderer> renderer)
     : platform_(std::move(platform)),
       renderer_(std::move(renderer)),
       ui_state_(std::make_unique<UiState>()) {}
@@ -243,9 +256,9 @@ void DesktopApplication::wire_window_events() {
         }
         if (renderer_) {
             if (!renderer_->is_ready() && window_) {
-                (void)renderer_->initialize(*window_);
+                (void)renderer_->initialize(make_desktop_surface(*window_));
             } else {
-                renderer_->resize(fb_w, fb_h, dpr);
+                (void)renderer_->resize(fb_w, fb_h, dpr);
             }
         }
         widget_tree_dirty_ = true;
@@ -261,7 +274,7 @@ void DesktopApplication::wire_window_events() {
                            static_cast<float>(window_->framebuffer_width()),
                            static_cast<float>(window_->framebuffer_height()));
         if (renderer_ && renderer_->is_ready() && window_->framebuffer_width() > 0 && window_->framebuffer_height() > 0) {
-            renderer_->resize(window_->framebuffer_width(), window_->framebuffer_height(), dpr);
+            (void)renderer_->resize(window_->framebuffer_width(), window_->framebuffer_height(), dpr);
         }
         widget_tree_dirty_ = true;
     };
@@ -774,7 +787,7 @@ Status DesktopApplication::initialize(App& app, const WindowConfig& window_cfg) 
 
     render_suspended_ = window_->is_minimized() || !window_->is_visible() || (last_fb_w_ == 0 || last_fb_h_ == 0);
     if (renderer_ && !render_suspended_) {
-        auto rst = renderer_->initialize(*window_);
+        auto rst = renderer_->initialize(make_desktop_surface(*window_));
         if (!rst.ok()) {
             window_.reset();
             platform_->shutdown();
@@ -824,7 +837,7 @@ bool DesktopApplication::step(float dt_sec) {
         last_fb_h_ = fb_h;
         float dpr = std::max(0.5f, window_->content_scale_x());
         if (renderer_) {
-            if (!renderer_->is_ready()) (void)renderer_->initialize(*window_);
+            if (!renderer_->is_ready()) (void)renderer_->initialize(make_desktop_surface(*window_));
             else renderer_->resize(fb_w, fb_h, dpr);
         }
         widget_tree_dirty_.store(true, std::memory_order_release);
@@ -857,10 +870,10 @@ bool DesktopApplication::step(float dt_sec) {
             std::max<uint32_t>(1, window_->logical_height()));
         if (renderer_) {
             if (!renderer_->is_ready()) {
-                (void)renderer_->initialize(*window_);
+                (void)renderer_->initialize(make_desktop_surface(*window_));
             }
             if (renderer_->is_ready()) {
-                (void)renderer_->render_snapshot(snap);
+                (void)renderer_->render_frame(snap);
             }
         }
         ++rendered_frames_;
@@ -927,7 +940,7 @@ std::unique_ptr<DesktopPlatform> create_default_desktop_platform() {
 #endif
 }
 
-std::unique_ptr<DesktopRendererSurface> create_default_desktop_renderer(DesktopPlatform& platform) {
+std::unique_ptr<IRenderer> create_default_desktop_renderer(DesktopPlatform& platform) {
 #if defined(__ANDROID__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
     (void)platform;
     return nullptr;
