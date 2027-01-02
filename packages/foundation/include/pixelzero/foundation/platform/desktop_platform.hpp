@@ -3,6 +3,7 @@
 #include "pixelzero/foundation/app.hpp"
 #include "pixelzero/foundation/platform/platform_capabilities.hpp"
 #include "pixelzero/foundation/render/frame_snapshot.hpp"
+#include "pixelzero/foundation/render/renderer.hpp"
 #include "pixelzero/foundation/status.hpp"
 
 #include <atomic>
@@ -166,19 +167,6 @@ public:
     virtual void set_events(DesktopWindowEvents events) = 0;
 };
 
-// Abstract renderer surface hook used by DesktopApplication to stay decoupled from Vulkan/Metal/GLFW.
-class DesktopRendererSurface {
-public:
-    virtual ~DesktopRendererSurface() = default;
-
-    [[nodiscard]] virtual RendererBackendKind backend_kind() const noexcept = 0;
-    virtual Status initialize(const DesktopWindow& window) = 0;
-    virtual void resize(uint32_t fb_w, uint32_t fb_h, float dpr) = 0;
-    virtual bool render_snapshot(const FrameSnapshot& snapshot) = 0;
-    virtual void shutdown() = 0;
-    [[nodiscard]] virtual bool is_ready() const noexcept = 0;
-};
-
 // Cross-platform desktop platform factory & event pump.
 // On mobile platforms (Android/iOS), returns Unsupported / no-ops safely.
 class DesktopPlatform {
@@ -276,7 +264,7 @@ public:
 class DesktopApplication {
 public:
     DesktopApplication(std::unique_ptr<DesktopPlatform> platform,
-                       std::unique_ptr<DesktopRendererSurface> renderer);
+                       std::unique_ptr<IRenderer> renderer);
     ~DesktopApplication();
 
     DesktopApplication(const DesktopApplication&) = delete;
@@ -289,6 +277,7 @@ public:
     int run(App& app, const WindowConfig& window_cfg);
     void request_shutdown();
     void shutdown();
+    void set_render_thread_enabled(bool enabled) noexcept { use_render_thread_ = enabled; }
 
     [[nodiscard]] bool is_running() const noexcept { return running_; }
     [[nodiscard]] bool is_render_suspended() const noexcept { return render_suspended_; }
@@ -296,7 +285,7 @@ public:
     [[nodiscard]] uint64_t skipped_minimized_frames() const noexcept { return skipped_minimized_frames_; }
     [[nodiscard]] DesktopPlatform* platform() const noexcept { return platform_.get(); }
     [[nodiscard]] DesktopWindow* window() const noexcept { return window_.get(); }
-    [[nodiscard]] DesktopRendererSurface* renderer() const noexcept { return renderer_.get(); }
+    [[nodiscard]] IRenderer* renderer() const noexcept { return renderer_.get(); }
 
     // Title bar mode resolution & window action handlers (enforces strictly ONE bar active at a time!)
     [[nodiscard]] static TitleBarStyle resolve_title_bar_style(const DesktopWindowOptions& opts) noexcept;
@@ -313,7 +302,7 @@ private:
     Widget wrap_with_title_bar(Widget content);
 
     std::unique_ptr<DesktopPlatform> platform_;
-    std::unique_ptr<DesktopRendererSurface> renderer_;
+    std::unique_ptr<IRenderer> renderer_;
     std::unique_ptr<DesktopWindow> window_;
     App* app_ = nullptr;
     struct UiState;
@@ -323,6 +312,7 @@ private:
     bool initialized_ = false;
     bool running_ = false;
     bool render_suspended_ = false;
+    bool use_render_thread_ = false;
     std::atomic<bool> widget_tree_dirty_{true};
     uint32_t last_fb_w_ = 0;
     uint32_t last_fb_h_ = 0;
@@ -333,13 +323,13 @@ private:
 // Factory helpers (automatically select GLFW+Vulkan on Win/Linux, GLFW+Metal on macOS,
 // and MobileUnsupportedDesktopPlatform on Android/iOS).
 using DesktopPlatformFactoryFn = std::unique_ptr<DesktopPlatform>(*)();
-using DesktopRendererFactoryFn = std::unique_ptr<DesktopRendererSurface>(*)(DesktopPlatform&);
+using DesktopRendererFactoryFn = std::unique_ptr<IRenderer>(*)(DesktopPlatform&);
 
 void register_desktop_platform_factory(DesktopPlatformFactoryFn fn) noexcept;
 void register_desktop_renderer_factory(DesktopRendererFactoryFn fn) noexcept;
 
 std::unique_ptr<DesktopPlatform> create_default_desktop_platform();
-std::unique_ptr<DesktopRendererSurface> create_default_desktop_renderer(DesktopPlatform& platform);
+std::unique_ptr<IRenderer> create_default_desktop_renderer(DesktopPlatform& platform);
 
 // Desktop runner invoked by PIXELZERO_APP / PIXELZERO_RUN_APP on Windows/Linux/macOS.
 int run_desktop_app(int argc = 0, char** argv = nullptr);
