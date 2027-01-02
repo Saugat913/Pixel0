@@ -3,17 +3,9 @@
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #include "vulkan_android_gpu.hpp"
 
-#include "ft2build.h"
-#include "lucide_icons.hpp"
 #include "pixelzero/foundation/assets/cache_manager.hpp"
+#include "pixelzero/foundation/render/vulkan_common.hpp"
 #include "pixelzero/foundation/video/video_player.hpp"
-
-#if defined(PIXELZERO_HAS_AOT_SPIRV) && PIXELZERO_HAS_AOT_SPIRV
-#include "liquid_glass_frag_spv.hpp"
-#include "liquid_glass_vert_spv.hpp"
-#include "ui_quad_frag_spv.hpp"
-#include "ui_quad_vert_spv.hpp"
-#endif
 
 #include <android/hardware_buffer.h>
 #include <android/log.h>
@@ -22,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -34,66 +27,11 @@ namespace pixelzero::render {
 
 namespace {
 
-struct UiVertex {
-    float pos[2];
-    float local_pos[2];
-    float half_size[2];
-    float uv[2];
-    float color[4];
-    float border_color[4];
-    float params[4]; // x=cornerRadius, y=borderWidth, z=softness, w=mode
-};
-static_assert(sizeof(UiVertex) == 80, "UiVertex must be 80 bytes");
-
 struct UiPushConstants {
     float viewport[2];
 };
 
-struct LiquidGlassPC {
-    float size[2];
-    float touch_pos[2];
-    float rect[4];       // left, top, right, bottom (physical px)
-    float tint_color[4]; // rgb + tintOpacity
-    float optics_a[4];   // x=uRadius, y=uBend, z=uBand, w=uDispersion
-    float optics_b[4];   // x=uFrost, y=uDiffusion, z=uDiffusionSpread, w=uHighlight
-    float optics_c[4];   // x=uLightAngle, y=uSaturation, z=uDim, w=uGlassOpacity
-    float optics_d[4];   // x=uGlow, y=borderWidth, z=borderAlpha, w=borderIsLight
-};
-static_assert(sizeof(LiquidGlassPC) == 112, "LiquidGlassPC must be 112 bytes");
-
-struct GpuGlyphKey {
-    uint32_t codepoint = 0;
-    uint16_t px_size = 16;
-    bool bold = false;
-    bool operator==(const GpuGlyphKey&) const noexcept = default;
-};
-
-struct GpuGlyphKeyHash {
-    size_t operator()(const GpuGlyphKey& k) const noexcept {
-        return (static_cast<size_t>(k.codepoint) << 17) ^
-               (static_cast<size_t>(k.px_size) << 1) ^
-               (k.bold ? 1ULL : 0ULL);
-    }
-};
-
-struct GpuGlyphInfo {
-    float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
-    int gw = 0, gh = 0;
-    int bearing_x = 0, bearing_y = 0;
-    float advance_x = 0.0f;
-};
-
-struct RenderStep {
-    bool is_glass = false;
-    bool uses_atlas = false;
-    VkDescriptorSet custom_tex = VK_NULL_HANDLE;
-    VkRect2D scissor{};
-    uint32_t first_vertex = 0;
-    uint32_t vertex_count = 0;
-    LiquidGlassPC glass_pc{};
-    VkPipeline custom_pipe = VK_NULL_HANDLE;
-    VkPipelineLayout custom_pipe_layout = VK_NULL_HANDLE;
-};
+using LiquidGlassPC = LiquidGlassUniforms;
 
 struct GpuImageTex {
     VkImage img = VK_NULL_HANDLE;
@@ -118,22 +56,6 @@ struct PendingUpload {
     uint32_t width = 0;
     uint32_t height = 0;
 };
-
-bool rects_equal(const VkRect2D& a, const VkRect2D& b) noexcept {
-    return a.offset.x == b.offset.x && a.offset.y == b.offset.y &&
-           a.extent.width == b.extent.width && a.extent.height == b.extent.height;
-}
-
-VkRect2D intersect_scissor(const VkRect2D& a, const VkRect2D& b) noexcept {
-    int32_t x0 = std::max(a.offset.x, b.offset.x);
-    int32_t y0 = std::max(a.offset.y, b.offset.y);
-    int32_t x1 = std::min(a.offset.x + static_cast<int32_t>(a.extent.width),
-                          b.offset.x + static_cast<int32_t>(b.extent.width));
-    int32_t y1 = std::min(a.offset.y + static_cast<int32_t>(a.extent.height),
-                          b.offset.y + static_cast<int32_t>(b.extent.height));
-    if (x1 <= x0 || y1 <= y0) return VkRect2D{{0, 0}, {0, 0}};
-    return VkRect2D{{x0, y0}, {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)}};
-}
 
 } // namespace
 
@@ -167,13 +89,7 @@ struct VulkanAndroidGpu::Impl {
     VkBuffer atlas_staging = VK_NULL_HANDLE;
     VkDeviceMemory atlas_staging_mem = VK_NULL_HANDLE;
     void* atlas_mapped = nullptr;
-    std::vector<uint8_t> atlas_cpu;
-    uint32_t shelf_x = 2, shelf_y = 2, shelf_row_h = 0;
-    uint32_t atlas_dirty_y0 = kAtlasSize;
-    uint32_t atlas_dirty_y1 = 0;
-    bool atlas_dirty = true;
-    bool atlas_full_reset = true;
-    std::unordered_map<GpuGlyphKey, GpuGlyphInfo, GpuGlyphKeyHash> glyph_cache;
+    GpuGlyphAtlas atlas;
     std::unordered_map<std::string, GpuImageTex> image_cache;
     std::unordered_map<std::string, GpuImageTex> complex_text_cache;
     struct PendingVideoUpload {
@@ -219,43 +135,9 @@ struct VulkanAndroidGpu::Impl {
     VkDeviceMemory quad_ibo_mem = VK_NULL_HANDLE;
     size_t quad_ibo_quad_cap = 0;
 
-    // Persistent per-frame scratch buffers (zero heap allocation after warm-up)
-    std::vector<UiVertex> scratch_verts;
-    std::vector<RenderStep> scratch_steps;
-    std::vector<VkRect2D> scratch_clips;
-    std::vector<float> scratch_opacities;
-
-    static bool contains_complex_script(const std::string& utf8) noexcept {
-        const auto* p = reinterpret_cast<const uint8_t*>(utf8.data());
-        const size_t n = utf8.size();
-        for (size_t i = 0; i < n; ) {
-            uint8_t c = p[i];
-            if (c < 0x80) { ++i; continue; }
-            uint32_t cp = 0;
-            if ((c & 0xE0) == 0xC0 && i + 1 < n) {
-                cp = ((c & 0x1F) << 6) | (p[i + 1] & 0x3F);
-                i += 2;
-            } else if ((c & 0xF0) == 0xE0 && i + 2 < n) {
-                cp = ((c & 0x0F) << 12) | ((p[i + 1] & 0x3F) << 6) | (p[i + 2] & 0x3F);
-                i += 3;
-            } else if ((c & 0xF8) == 0xF0 && i + 3 < n) {
-                cp = ((c & 0x07) << 18) | ((p[i + 1] & 0x3F) << 12) | ((p[i + 2] & 0x3F) << 6) | (p[i + 3] & 0x3F);
-                i += 4;
-            } else {
-                ++i;
-                continue;
-            }
-            // Devanagari (Nepali/Hindi), Indic, Arabic, Hebrew, Thai, Myanmar, Khmer, Emoji
-            if ((cp >= 0x0590 && cp <= 0x17FF) || cp >= 0x1F000) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    FT_Library ft_lib = nullptr;
-    FT_Face ft_reg = nullptr;
-    FT_Face ft_bold = nullptr;
+    // Persistent per-frame compiled geometry buffer (shared vulkan_common compiler)
+    CompiledFrame compiled_frame;
+    uint32_t configured_hz = 0;
 
     // Surface & Swapchain
     ANativeWindow* native_win = nullptr;
@@ -544,11 +426,7 @@ struct VulkanAndroidGpu::Impl {
 #else
         if (device_ready) return true;
 
-        if (FT_Init_FreeType(&ft_lib) == 0) {
-            static const FT_Byte kStub[4] = {'P','Z','F','T'};
-            FT_New_Memory_Face(ft_lib, kStub, 4, 0, &ft_reg);
-            FT_New_Memory_Face(ft_lib, kStub, 4, 1, &ft_bold);
-        }
+        (void)atlas.initialize();
 
         VkApplicationInfo app_info{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app_info.pApplicationName = "PixelZero";
@@ -694,7 +572,6 @@ struct VulkanAndroidGpu::Impl {
         vkUnmapMemory(device, wmem);
 
         // 2) R8 2048x2048 Glyph Atlas
-        atlas_cpu.assign(static_cast<size_t>(kAtlasSize) * kAtlasSize, 0);
         create_image_2d(kAtlasSize, kAtlasSize, VK_FORMAT_R8_UNORM,
                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                         atlas_img, atlas_mem, atlas_view);
@@ -725,10 +602,7 @@ struct VulkanAndroidGpu::Impl {
         vkFreeCommandBuffers(device, cmd_pool, 1, &init_cmd);
         vkDestroyBuffer(device, wbuf, nullptr);
         vkFreeMemory(device, wmem, nullptr);
-        atlas_dirty = false;
-        atlas_full_reset = false;
-        atlas_dirty_y0 = kAtlasSize;
-        atlas_dirty_y1 = 0;
+        atlas.clear_dirty();
 
         // 3) Shared reusable quad index buffer (4 vertices per quad -> 33% less VBO bandwidth!)
         ensure_quad_ibo(16384);
@@ -936,10 +810,15 @@ struct VulkanAndroidGpu::Impl {
         }
 
         // Build UI Quad Pipeline + Liquid Glass Pipeline from AOT glslc SPIR-V!
-        VkShaderModule ui_vs = make_shader(shaders::kUiQuadVertSpv, sizeof(shaders::kUiQuadVertSpv));
-        VkShaderModule ui_fs = make_shader(shaders::kUiQuadFragSpv, sizeof(shaders::kUiQuadFragSpv));
-        VkShaderModule lg_vs = make_shader(shaders::kLiquidGlassVertSpv, sizeof(shaders::kLiquidGlassVertSpv));
-        VkShaderModule lg_fs = make_shader(shaders::kLiquidGlassFragSpv, sizeof(shaders::kLiquidGlassFragSpv));
+        auto ui_vs_spv = AotShaders::ui_quad_vert_spv();
+        auto ui_fs_spv = AotShaders::ui_quad_frag_spv();
+        auto lg_vs_spv = AotShaders::liquid_glass_vert_spv();
+        auto lg_fs_spv = AotShaders::liquid_glass_frag_spv();
+        if (ui_vs_spv.empty() || ui_fs_spv.empty() || lg_vs_spv.empty() || lg_fs_spv.empty()) return false;
+        VkShaderModule ui_vs = make_shader(ui_vs_spv.data(), ui_vs_spv.size() * sizeof(uint32_t));
+        VkShaderModule ui_fs = make_shader(ui_fs_spv.data(), ui_fs_spv.size() * sizeof(uint32_t));
+        VkShaderModule lg_vs = make_shader(lg_vs_spv.data(), lg_vs_spv.size() * sizeof(uint32_t));
+        VkShaderModule lg_fs = make_shader(lg_fs_spv.data(), lg_fs_spv.size() * sizeof(uint32_t));
 
         VkPushConstantRange ui_pcr{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(UiPushConstants)};
         VkPipelineLayoutCreateInfo ui_plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -964,7 +843,7 @@ struct VulkanAndroidGpu::Impl {
             {2, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(UiVertex, half_size)},
             {3, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(UiVertex, uv)},
             {4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(UiVertex, color)},
-            {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(UiVertex, border_color)},
+            {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(UiVertex, border_col)},
             {6, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(UiVertex, params)},
         };
 
@@ -1126,8 +1005,10 @@ struct VulkanAndroidGpu::Impl {
             vkCreateShaderModule(device, &smci, nullptr, &m);
             return m;
         };
-        VkShaderModule vs = mk_mod(shaders::kUiQuadVertSpv, sizeof(shaders::kUiQuadVertSpv) / sizeof(uint32_t));
-        VkShaderModule fs = mk_mod(shaders::kUiQuadFragSpv, sizeof(shaders::kUiQuadFragSpv) / sizeof(uint32_t));
+        auto ui_vs_spv = AotShaders::ui_quad_vert_spv();
+        auto ui_fs_spv = AotShaders::ui_quad_frag_spv();
+        VkShaderModule vs = mk_mod(ui_vs_spv.data(), ui_vs_spv.size());
+        VkShaderModule fs = mk_mod(ui_fs_spv.data(), ui_fs_spv.size());
 
         VkVertexInputBindingDescription vib{0, sizeof(UiVertex), VK_VERTEX_INPUT_RATE_VERTEX};
         VkVertexInputAttributeDescription attrs[7] = {
@@ -1136,7 +1017,7 @@ struct VulkanAndroidGpu::Impl {
             {2, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(UiVertex, half_size)},
             {3, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(UiVertex, uv)},
             {4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(UiVertex, color)},
-            {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(UiVertex, border_color)},
+            {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(UiVertex, border_col)},
             {6, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(UiVertex, params)},
         };
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -1487,109 +1368,6 @@ struct VulkanAndroidGpu::Impl {
         auto [ins, _] = complex_text_cache.emplace(std::move(key), tex);
         return &ins->second;
     }
-
-    const GpuGlyphInfo* get_or_raster_glyph(uint32_t cp, uint16_t px_size, bool bold) {
-        GpuGlyphKey key{cp, px_size, bold};
-        auto it = glyph_cache.find(key);
-        if (it != glyph_cache.end()) return &it->second;
-
-        FT_Face face = (bold && ft_bold) ? ft_bold : ft_reg;
-        if (!face) return nullptr;
-        FT_Set_Pixel_Sizes(face, 0, px_size);
-        if (FT_Load_Char(face, cp, FT_LOAD_RENDER) != 0) return nullptr;
-
-        const auto& bm = face->glyph->bitmap;
-        uint32_t gw = bm.width;
-        uint32_t gh = bm.rows;
-
-        if (gw > 0 && gh > 0) {
-            if (shelf_x + gw + 2 >= kAtlasSize) {
-                shelf_x = 2;
-                shelf_y += shelf_row_h + 2;
-                shelf_row_h = 0;
-            }
-            if (shelf_y + gh + 2 >= kAtlasSize) {
-                // Reset atlas on overflow
-                std::fill(atlas_cpu.begin(), atlas_cpu.end(), 0);
-                glyph_cache.clear();
-                shelf_x = 2; shelf_y = 2; shelf_row_h = 0;
-                atlas_dirty_y0 = 0;
-                atlas_dirty_y1 = kAtlasSize;
-                atlas_full_reset = true;
-            }
-            for (uint32_t r = 0; r < gh; ++r) {
-                std::memcpy(atlas_cpu.data() + static_cast<size_t>(shelf_y + r) * kAtlasSize + shelf_x,
-                            bm.buffer + static_cast<size_t>(r) * gw, gw);
-            }
-            atlas_dirty_y0 = std::min(atlas_dirty_y0, shelf_y);
-            atlas_dirty_y1 = std::max(atlas_dirty_y1, std::min(kAtlasSize, shelf_y + gh));
-            atlas_dirty = true;
-        }
-
-        GpuGlyphInfo info{};
-        info.gw = static_cast<int>(gw);
-        info.gh = static_cast<int>(gh);
-        info.bearing_x = face->glyph->bitmap_left;
-        info.bearing_y = face->glyph->bitmap_top;
-        info.advance_x = static_cast<float>(face->glyph->advance.x) / 64.0f;
-        if (gw > 0 && gh > 0) {
-            info.u0 = static_cast<float>(shelf_x) / static_cast<float>(kAtlasSize);
-            info.v0 = static_cast<float>(shelf_y) / static_cast<float>(kAtlasSize);
-            info.u1 = static_cast<float>(shelf_x + gw) / static_cast<float>(kAtlasSize);
-            info.v1 = static_cast<float>(shelf_y + gh) / static_cast<float>(kAtlasSize);
-            shelf_x += gw + 2;
-            shelf_row_h = std::max(shelf_row_h, gh);
-        }
-        auto [ins, _] = glyph_cache.emplace(key, info);
-        return &ins->second;
-    }
-
-    static void emit_axis_quad(std::vector<UiVertex>& verts,
-                               float x, float y, float w, float h,
-                               float u0, float v0, float u1, float v1,
-                               const float c_tl[4], const float c_tr[4], const float c_br[4], const float c_bl[4],
-                               const float bc[4], float radius, float border_w, float softness, float mode) {
-        float hw = w * 0.5f;
-        float hh = h * 0.5f;
-        UiVertex tl{{x,     y},     {-hw, -hh}, {hw, hh}, {u0, v0}, {c_tl[0],c_tl[1],c_tl[2],c_tl[3]}, {bc[0],bc[1],bc[2],bc[3]}, {radius, border_w, softness, mode}};
-        UiVertex tr{{x + w, y},     { hw, -hh}, {hw, hh}, {u1, v0}, {c_tr[0],c_tr[1],c_tr[2],c_tr[3]}, {bc[0],bc[1],bc[2],bc[3]}, {radius, border_w, softness, mode}};
-        UiVertex br{{x + w, y + h}, { hw,  hh}, {hw, hh}, {u1, v1}, {c_br[0],c_br[1],c_br[2],c_br[3]}, {bc[0],bc[1],bc[2],bc[3]}, {radius, border_w, softness, mode}};
-        UiVertex bl{{x,     y + h}, {-hw,  hh}, {hw, hh}, {u0, v1}, {c_bl[0],c_bl[1],c_bl[2],c_bl[3]}, {bc[0],bc[1],bc[2],bc[3]}, {radius, border_w, softness, mode}};
-        verts.push_back(tl); verts.push_back(tr); verts.push_back(br); verts.push_back(bl);
-    }
-
-    // Analytical SDF oriented round-cap capsule segment (for razor-sharp Lucide icons & CircularArc!)
-    static void emit_capsule_segment(std::vector<UiVertex>& verts,
-                                     float ax, float ay, float bx, float by,
-                                     float stroke_w, const float col[4]) {
-        float dx = bx - ax;
-        float dy = by - ay;
-        float len = std::hypot(dx, dy);
-        float ux = (len > 1e-4f) ? (dx / len) : 1.0f;
-        float uy = (len > 1e-4f) ? (dy / len) : 0.0f;
-        float nx = -uy;
-        float ny = ux;
-
-        float pad = 1.5f; // extra AA margin outside SDF
-        float hw = len * 0.5f + stroke_w * 0.5f;
-        float hh = stroke_w * 0.5f;
-        float qhw = hw + pad;
-        float qhh = hh + pad;
-        float cx = (ax + bx) * 0.5f;
-        float cy = (ay + by) * 0.5f;
-
-        auto make_v = [&](float lx, float ly) {
-            float sx = cx + ux * lx + nx * ly;
-            float sy = cy + uy * lx + ny * ly;
-            return UiVertex{{sx, sy}, {lx, ly}, {hw, hh}, {0, 0},
-                            {col[0], col[1], col[2], col[3]}, {0, 0, 0, 0}, {hh, 0.0f, 0.0f, 0.0f}};
-        };
-        UiVertex tl = make_v(-qhw, -qhh);
-        UiVertex tr = make_v( qhw, -qhh);
-        UiVertex br = make_v( qhw,  qhh);
-        UiVertex bl = make_v(-qhw,  qhh);
-        verts.push_back(tl); verts.push_back(tr); verts.push_back(br); verts.push_back(bl);
-    }
 };
 
 VulkanAndroidGpu::VulkanAndroidGpu() : impl_(std::make_unique<Impl>()) {}
@@ -1644,9 +1422,18 @@ VulkanAndroidGpu::~VulkanAndroidGpu() {
         vkDestroyDevice(impl_->device, nullptr);
     }
     if (impl_->instance) vkDestroyInstance(impl_->instance, nullptr);
-    if (impl_->ft_reg) FT_Done_Face(impl_->ft_reg);
-    if (impl_->ft_bold) FT_Done_Face(impl_->ft_bold);
-    if (impl_->ft_lib) FT_Done_FreeType(impl_->ft_lib);
+    impl_->atlas.shutdown();
+}
+
+Status VulkanAndroidGpu::initialize(const SurfaceHandle& surface) {
+    auto* win = static_cast<ANativeWindow*>(surface.native_handle);
+    if (!win || surface.width == 0 || surface.height == 0) {
+        return Status::InvalidArgument("VulkanAndroidGpu requires a valid ANativeWindow and non-zero dimensions");
+    }
+    if (!initialize_for_window(win, surface.width, surface.height, surface.dpr)) {
+        return Status::Internal("Failed to initialize Android Vulkan surface/swapchain");
+    }
+    return Status::Ok();
 }
 
 bool VulkanAndroidGpu::initialize_for_window(ANativeWindow* window, uint32_t phys_w, uint32_t phys_h, float dpr) {
@@ -1668,14 +1455,26 @@ bool VulkanAndroidGpu::initialize_for_window(ANativeWindow* window, uint32_t phy
     return impl_->build_swapchain();
 }
 
-void VulkanAndroidGpu::resize(uint32_t phys_w, uint32_t phys_h, float dpr) {
-    if (phys_w == 0 || phys_h == 0) return;
+Status VulkanAndroidGpu::resize(uint32_t phys_w, uint32_t phys_h, float dpr) {
+    if (phys_w == 0 || phys_h == 0) return Status::Ok();
     impl_->dpr = std::max(1.0f, dpr);
     if (phys_w != impl_->target_w || phys_h != impl_->target_h) {
         impl_->target_w = phys_w;
         impl_->target_h = phys_h;
-        if (impl_->surface) impl_->build_swapchain();
+        if (impl_->surface && !impl_->build_swapchain()) {
+            return Status::Internal("Failed to rebuild Android Vulkan swapchain on resize");
+        }
     }
+    return Status::Ok();
+}
+
+Status VulkanAndroidGpu::configure_pacing(const FramePacer& pacer) {
+    impl_->configured_hz = pacer.is_display_link_paused() ? 0 : pacer.target_hz();
+    return Status::Ok();
+}
+
+void VulkanAndroidGpu::shutdown() {
+    destroy_surface();
 }
 
 void VulkanAndroidGpu::destroy_surface() {
@@ -1703,14 +1502,19 @@ uint32_t VulkanAndroidGpu::dynamic_texture_count() const noexcept {
     return impl_ ? static_cast<uint32_t>(impl_->image_cache.size() + impl_->complex_text_cache.size()) : 0;
 }
 
-bool VulkanAndroidGpu::render_snapshot(const FrameSnapshot& snapshot) {
-    if (!is_ready()) return false;
+Result<RenderFrameStats> VulkanAndroidGpu::render_frame(const FrameSnapshot& snapshot) {
+    if (!is_ready()) {
+        return Err<RenderFrameStats>(Status::Error(ErrorDomain::Render, 2, "Android Vulkan renderer not ready"));
+    }
+    const auto t0 = std::chrono::steady_clock::now();
     auto& d = *impl_;
 
     // 0) Ensure swapchain is ready & wait (bounded) for this frame slot's fence BEFORE building draws
     //    so retired resources from 3 frames ago are safely freed before allocating new textures/VBOs!
     if (d.swapchain_dirty || !d.swapchain_ready) {
-        if (!d.build_swapchain()) return false;
+        if (!d.build_swapchain()) {
+            return Err<RenderFrameStats>(Status::Internal("Failed to rebuild Android Vulkan swapchain"));
+        }
         d.swapchain_dirty = false;
     }
 
@@ -1718,349 +1522,57 @@ bool VulkanAndroidGpu::render_snapshot(const FrameSnapshot& snapshot) {
     VkResult fence_res = vkWaitForFences(d.device, 1, &f.fence, VK_TRUE, 100'000'000ULL);
     if (fence_res != VK_SUCCESS) {
         // Bounded timeout or device error: skip frame safely without resetting fence or freezing loop
-        return false;
+        return Err<RenderFrameStats>(Status::Internal("Android Vulkan vkWaitForFences failed"));
     }
     d.drain_retired(f);
     ++d.frame_counter;
     d.uploads_this_frame = 0;
 
-    // 1) Translate FrameSnapshot commands into persistent scratch buffers (zero heap churn!)
-    auto& verts = d.scratch_verts;
-    verts.clear();
-    if (verts.capacity() < 4096) verts.reserve(4096);
-    auto& steps = d.scratch_steps;
-    steps.clear();
-    if (steps.capacity() < 128) steps.reserve(128);
-
-    VkRect2D full_sc{{0, 0}, d.swap_extent};
-    auto& clip_stack = d.scratch_clips;
-    clip_stack.clear();
-    clip_stack.push_back(full_sc);
-    auto& opacity_stack = d.scratch_opacities;
-    opacity_stack.clear();
-    opacity_stack.push_back(1.0f);
-
-    struct Rot2D { float px, py, c, s; };
-    std::vector<Rot2D> rot_stack;
-    rot_stack.reserve(4);
-
-    auto push_quad_step = [&](bool uses_atlas, uint32_t first_v, uint32_t v_cnt,
-                              VkDescriptorSet custom_tex = VK_NULL_HANDLE,
-                              VkPipeline custom_pipe = VK_NULL_HANDLE,
-                              VkPipelineLayout custom_pipe_layout = VK_NULL_HANDLE) {
-        if (v_cnt == 0) return;
-        const VkRect2D& sc = clip_stack.back();
-        if (sc.extent.width == 0 || sc.extent.height == 0) return;
-        if (!rot_stack.empty()) {
-            for (auto rit = rot_stack.rbegin(); rit != rot_stack.rend(); ++rit) {
-                for (uint32_t vi = first_v; vi < first_v + v_cnt; ++vi) {
-                    float dx = verts[vi].pos[0] - rit->px;
-                    float dy = verts[vi].pos[1] - rit->py;
-                    verts[vi].pos[0] = rit->px + dx * rit->c - dy * rit->s;
-                    verts[vi].pos[1] = rit->py + dx * rit->s + dy * rit->c;
-                }
-            }
-        }
-        if (!steps.empty() && !steps.back().is_glass &&
-            steps.back().uses_atlas == uses_atlas &&
-            steps.back().custom_tex == custom_tex &&
-            steps.back().custom_pipe == custom_pipe &&
-            rects_equal(steps.back().scissor, sc) &&
-            steps.back().first_vertex + steps.back().vertex_count == first_v) {
-            steps.back().vertex_count += v_cnt;
-        } else {
-            steps.push_back(RenderStep{false, uses_atlas, custom_tex, sc, first_v, v_cnt, {}, custom_pipe, custom_pipe_layout});
-        }
+    // 1) Compile FrameSnapshot commands via shared vulkan_common compiler (Indexed4 topology)
+    FrameCompilerCallbacks cbs{};
+    cbs.enable_glass_steps = (d.supports_transfer_src && d.frames[0].backdrop_img != VK_NULL_HANDLE);
+    cbs.snap_glyph_pixels = false;
+    cbs.resolve_image = [&d](const std::string& path, ResolvedTexture& out) -> bool {
+        const auto* tex = d.get_or_upload_image(path);
+        if (!tex || tex->desc == VK_NULL_HANDLE) return false;
+        out.texture_id = reinterpret_cast<uint64_t>(tex->desc);
+        out.pipeline_tag = (tex->custom_pipe != VK_NULL_HANDLE && tex->custom_pipe_layout != VK_NULL_HANDLE)
+            ? reinterpret_cast<uint64_t>(tex)
+            : 0;
+        out.width = tex->width;
+        out.height = tex->height;
+        out.crop_u0 = tex->crop_u0;
+        out.crop_v0 = tex->crop_v0;
+        out.crop_u1 = tex->crop_u1;
+        out.crop_v1 = tex->crop_v1;
+        return true;
     };
-
-    auto to_f4 = [](Color c, float op) {
-        return std::array<float, 4>{c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, (c.a / 255.0f) * op};
+    cbs.resolve_complex_text = [&d](const std::string& text, uint16_t px_size, bool bold, ResolvedTexture& out) -> bool {
+        const auto* ctex = d.get_or_raster_complex_line(text, px_size, bold);
+        if (!ctex || ctex->desc == VK_NULL_HANDLE) return false;
+        out.texture_id = reinterpret_cast<uint64_t>(ctex->desc);
+        out.width = ctex->width;
+        out.height = ctex->height;
+        return true;
     };
+    compile_frame_snapshot(snapshot, d.swap_extent.width, d.swap_extent.height, d.dpr,
+                           QuadTopology::Indexed4, d.atlas, cbs, d.compiled_frame);
 
-    const float s = d.dpr;
-
-    for (const auto& cmd : snapshot.commands) {
-        float cur_op = opacity_stack.back() * cmd.opacity;
-
-        if (cmd.type == DrawCommandType::PushClip) {
-            int32_t cx = std::max<int32_t>(0, static_cast<int32_t>(std::floor(cmd.bounds.x * s)));
-            int32_t cy = std::max<int32_t>(0, static_cast<int32_t>(std::floor(cmd.bounds.y * s)));
-            int32_t cr = std::max<int32_t>(cx, static_cast<int32_t>(std::ceil(cmd.bounds.right() * s)));
-            int32_t cb = std::max<int32_t>(cy, static_cast<int32_t>(std::ceil(cmd.bounds.bottom() * s)));
-            VkRect2D r{{cx, cy}, {static_cast<uint32_t>(cr - cx), static_cast<uint32_t>(cb - cy)}};
-            clip_stack.push_back(intersect_scissor(clip_stack.back(), r));
-            continue;
-        }
-        if (cmd.type == DrawCommandType::PopClip) {
-            if (clip_stack.size() > 1) clip_stack.pop_back();
-            continue;
-        }
-        if (cmd.type == DrawCommandType::PushOpacity) {
-            opacity_stack.push_back(cur_op);
-            continue;
-        }
-        if (cmd.type == DrawCommandType::PopOpacity) {
-            if (opacity_stack.size() > 1) opacity_stack.pop_back();
-            continue;
-        }
-        if (cmd.type == DrawCommandType::PushRotation) {
-            rot_stack.push_back(Rot2D{
-                cmd.bounds.x * s,
-                cmd.bounds.y * s,
-                std::cos(cmd.icon_rotation),
-                std::sin(cmd.icon_rotation)
-            });
-            continue;
-        }
-        if (cmd.type == DrawCommandType::PopRotation) {
-            if (!rot_stack.empty()) rot_stack.pop_back();
-            continue;
-        }
-
-        const VkRect2D& sc = clip_stack.back();
-        if (sc.extent.width == 0 || sc.extent.height == 0) continue;
-
-        Rect pr{cmd.bounds.x * s, cmd.bounds.y * s, cmd.bounds.w * s, cmd.bounds.h * s};
-        if (pr.w <= 0.0f || pr.h <= 0.0f) continue;
-
-        if (cmd.type == DrawCommandType::RoundedRect) {
-            uint32_t first_v = static_cast<uint32_t>(verts.size());
-            auto c0 = to_f4(cmd.fill_color, cur_op);
-            auto bc = to_f4(cmd.border_color, cur_op);
-            if (!cmd.has_gradient) {
-                Impl::emit_axis_quad(verts, pr.x, pr.y, pr.w, pr.h, 0, 0, 1, 1,
-                                     c0.data(), c0.data(), c0.data(), c0.data(),
-                                     bc.data(), cmd.radii.tl * s, cmd.border_width * s, 0.0f, 0.0f);
-            } else {
-                auto c1 = to_f4(cmd.gradient_end_color, cur_op);
-                float ang = cmd.gradient_angle_deg * (3.14159265f / 180.0f);
-                float gx = std::cos(ang), gy = std::sin(ang);
-                auto corner_col = [&](float nx, float ny) {
-                    float t = std::clamp(0.5f + nx * gx + ny * gy, 0.0f, 1.0f);
-                    return std::array<float, 4>{
-                        c0[0] + (c1[0] - c0[0]) * t,
-                        c0[1] + (c1[1] - c0[1]) * t,
-                        c0[2] + (c1[2] - c0[2]) * t,
-                        c0[3] + (c1[3] - c0[3]) * t
-                    };
-                };
-                auto ctl = corner_col(-0.5f, -0.5f);
-                auto ctr = corner_col( 0.5f, -0.5f);
-                auto cbr = corner_col( 0.5f,  0.5f);
-                auto cbl = corner_col(-0.5f,  0.5f);
-                Impl::emit_axis_quad(verts, pr.x, pr.y, pr.w, pr.h, 0, 0, 1, 1,
-                                     ctl.data(), ctr.data(), cbr.data(), cbl.data(),
-                                     bc.data(), cmd.radii.tl * s, cmd.border_width * s, 0.0f, 0.0f);
-            }
-            push_quad_step(false, first_v, static_cast<uint32_t>(verts.size()) - first_v);
-        } else if (cmd.type == DrawCommandType::LiquidGlassPanel) {
-            const auto& g = cmd.glass;
-            // Hollowed outer Gaussian drop shadow BEFORE backdrop copy (never darkens glass interior!)
-            if (g.lighting.show_shadow && g.lighting.shadow_opacity > 0.005f) {
-                uint32_t first_v = static_cast<uint32_t>(verts.size());
-                float soft = g.lighting.shadow_blur * s;
-                float pad = soft * 1.5f;
-                float oy = g.lighting.shadow_offset_y * s;
-                float sc_col[4] = {0.0f, 0.0f, 0.0f, g.lighting.shadow_opacity * cur_op};
-                float zc[4] = {0, 0, 0, 0};
-                Impl::emit_axis_quad(verts, pr.x - pad, pr.y - pad + oy, pr.w + pad * 2.0f, pr.h + pad * 2.0f,
-                                     0, 0, 1, 1, sc_col, sc_col, sc_col, sc_col, zc,
-                                     cmd.radii.tl * s, 0.0f, soft, 0.0f);
-                push_quad_step(false, first_v, static_cast<uint32_t>(verts.size()) - first_v);
-            }
-
-            if (d.supports_transfer_src && d.frames[0].backdrop_img != VK_NULL_HANDLE) {
-                LiquidGlassPC pc{};
-                pc.size[0] = static_cast<float>(d.swap_extent.width);
-                pc.size[1] = static_cast<float>(d.swap_extent.height);
-                pc.touch_pos[0] = cmd.local_touch_pos.x * s;
-                pc.touch_pos[1] = cmd.local_touch_pos.y * s;
-                pc.rect[0] = pr.x;
-                pc.rect[1] = pr.y;
-                pc.rect[2] = pr.right();
-                pc.rect[3] = pr.bottom();
-                pc.tint_color[0] = g.tint_color.r / 255.0f;
-                pc.tint_color[1] = g.tint_color.g / 255.0f;
-                pc.tint_color[2] = g.tint_color.b / 255.0f;
-                pc.tint_color[3] = g.tint_opacity;
-                pc.optics_a[0] = cmd.radii.tl * s;
-                pc.optics_a[1] = g.refraction.refraction_strength * 26.0f * s;
-                pc.optics_a[2] = g.refraction.edge_refraction_width * s;
-                pc.optics_a[3] = g.refraction.chromatic_aberration;
-                pc.optics_b[0] = g.blur_radius * s;
-                pc.optics_b[1] = g.diffusion;
-                pc.optics_b[2] = g.diffusion_spread * s;
-                pc.optics_b[3] = g.lighting.specular_intensity;
-                pc.optics_c[0] = g.lighting.light_angle_deg * (3.14159265f / 180.0f);
-                pc.optics_c[1] = g.backdrop_saturation;
-                pc.optics_c[2] = g.lighting.dim;
-                pc.optics_c[3] = cur_op;
-                pc.optics_d[0] = cmd.local_touch_glow * 0.78f;
-                pc.optics_d[1] = (cmd.border_width > 0.0f ? cmd.border_width : g.lighting.border_width) * s;
-                pc.optics_d[2] = g.lighting.border_alpha;
-                pc.optics_d[3] = g.lighting.border_is_light ? 1.0f : 0.0f;
-                steps.push_back(RenderStep{true, false, VK_NULL_HANDLE, sc, 0, 6, pc});
-            }
-        } else if (cmd.type == DrawCommandType::ImageQuad && !cmd.image_path.empty()) {
-            const auto* tex = d.get_or_upload_image(cmd.image_path);
-            if (tex && tex->desc != VK_NULL_HANDLE) {
-                uint32_t first_v = static_cast<uint32_t>(verts.size());
-                // True object-fit: cover UV crop inside detected content bounds (trims baked letterbox/pillarbox bars!)
-                float cu0 = tex->crop_u0, cv0 = tex->crop_v0, cu1 = tex->crop_u1, cv1 = tex->crop_v1;
-                float cw = std::max(1.0f, (cu1 - cu0) * static_cast<float>(tex->width));
-                float ch = std::max(1.0f, (cv1 - cv0) * static_cast<float>(tex->height));
-                float box_aspect = pr.w / std::max(1.0f, pr.h);
-                float tex_aspect = cw / ch;
-                float u0 = cu0, v0 = cv0, u1 = cu1, v1 = cv1;
-                if (tex_aspect > box_aspect) {
-                    float keep = (cu1 - cu0) * (box_aspect / tex_aspect);
-                    float mid = (cu0 + cu1) * 0.5f;
-                    u0 = mid - keep * 0.5f;
-                    u1 = mid + keep * 0.5f;
-                } else if (tex_aspect < box_aspect) {
-                    float keep = (cv1 - cv0) * (tex_aspect / box_aspect);
-                    float mid = (cv0 + cv1) * 0.5f;
-                    v0 = mid - keep * 0.5f;
-                    v1 = mid + keep * 0.5f;
-                }
-                float wc[4] = {1.0f, 1.0f, 1.0f, cur_op};
-                float bc[4] = {1.0f, 1.0f, 1.0f, 0.14f * cur_op};
-                Impl::emit_axis_quad(verts, pr.x, pr.y, pr.w, pr.h, u0, v0, u1, v1,
-                                     wc, wc, wc, wc, bc, cmd.radii.tl * s, 0.6f * s, 0.0f, 1.0f);
-                push_quad_step(false, first_v, static_cast<uint32_t>(verts.size()) - first_v,
-                               tex->desc, tex->custom_pipe, tex->custom_pipe_layout);
-            }
-        } else if (cmd.type == DrawCommandType::GlyphRun) {
-            uint16_t px_size = static_cast<uint16_t>(std::max(8, static_cast<int>(std::round(cmd.font_size * s))));
-            float gs = (cmd.glyph_scale > 0.05f) ? cmd.glyph_scale : 1.0f;
-            auto fg = to_f4(cmd.fill_color, cur_op);
-            float zc[4] = {0, 0, 0, 0};
-
-            // Native OS HarfBuzz/Minikin shaping for Devanagari (Nepali/Hindi), Arabic, Thai, Emoji!
-            if (!cmd.text.empty() && Impl::contains_complex_script(cmd.text)) {
-                if (const auto* ctex = d.get_or_raster_complex_line(cmd.text, px_size, cmd.font_bold)) {
-                    uint32_t first_v = static_cast<uint32_t>(verts.size());
-                    float qw = static_cast<float>(ctex->width) * gs;
-                    float qh = static_cast<float>(ctex->height) * gs;
-                    Impl::emit_axis_quad(verts, pr.x - 4.0f * gs, pr.y - 2.0f * gs, qw, qh,
-                                         0.0f, 0.0f, 1.0f, 1.0f,
-                                         fg.data(), fg.data(), fg.data(), fg.data(), zc,
-                                         0.0f, 0.0f, 0.0f, 1.0f);
-                    push_quad_step(false, first_v, static_cast<uint32_t>(verts.size()) - first_v, ctex->desc);
-                    continue;
-                }
-            }
-
-            FT_Face face = (cmd.font_bold && d.ft_bold) ? d.ft_bold : d.ft_reg;
-            if (!face) continue;
-            FT_Set_Pixel_Sizes(face, 0, px_size);
-            float base_y = pr.y + static_cast<float>(face->ascender) * gs;
-            float pen_x = pr.x;
-
-            uint32_t first_v = static_cast<uint32_t>(verts.size());
-            for (const auto& gq : cmd.glyphs) {
-                const auto* gi = d.get_or_raster_glyph(gq.codepoint, px_size, cmd.font_bold);
-                if (!gi) continue;
-                if (gi->gw > 0 && gi->gh > 0) {
-                    float gx = pen_x + static_cast<float>(gi->bearing_x) * gs;
-                    float gy = base_y - static_cast<float>(gi->bearing_y) * gs;
-                    float gw = static_cast<float>(gi->gw) * gs;
-                    float gh = static_cast<float>(gi->gh) * gs;
-                    Impl::emit_axis_quad(verts, gx, gy, gw, gh,
-                                         gi->u0, gi->v0, gi->u1, gi->v1,
-                                         fg.data(), fg.data(), fg.data(), fg.data(), zc,
-                                         0.0f, 0.0f, 0.0f, 2.0f);
-                }
-                pen_x += gi->advance_x * gs;
-            }
-            push_quad_step(true, first_v, static_cast<uint32_t>(verts.size()) - first_v);
-        } else if (cmd.type == DrawCommandType::VectorIcon) {
-            auto prims = vendor::lucide::get_primitives(static_cast<vendor::lucide::LucideId>(cmd.icon_id));
-            if (prims.empty()) continue;
-            float sx = pr.w / 24.0f;
-            float sy = pr.h / 24.0f;
-            float unit = std::min(sx, sy);
-            float sw = std::max(1.2f, cmd.stroke_width * unit);
-            auto fg = to_f4(cmd.fill_color, cur_op);
-            float zc[4] = {0, 0, 0, 0};
-
-            uint32_t first_v = static_cast<uint32_t>(verts.size());
-            const bool has_rot = std::abs(cmd.icon_rotation) > 1e-4f;
-            const float rc = has_rot ? std::cos(cmd.icon_rotation) : 1.0f;
-            const float rs = has_rot ? std::sin(cmd.icon_rotation) : 0.0f;
-            auto rot_pt = [&](float lx, float ly, float& ox, float& oy) {
-                if (!has_rot) { ox = pr.x + lx * sx; oy = pr.y + ly * sy; return; }
-                float dx = lx - 12.0f;
-                float dy = ly - 12.0f;
-                ox = pr.x + (12.0f + dx * rc - dy * rs) * sx;
-                oy = pr.y + (12.0f + dx * rs + dy * rc) * sy;
-            };
-            for (const auto& p : prims) {
-                if (p.kind == vendor::lucide::PrimitiveKind::Line) {
-                    float ax, ay, bx, by;
-                    rot_pt(p.x1, p.y1, ax, ay);
-                    rot_pt(p.x2, p.y2, bx, by);
-                    Impl::emit_capsule_segment(verts, ax, ay, bx, by, sw, fg.data());
-                } else if (p.kind == vendor::lucide::PrimitiveKind::Circle) {
-                    float cx = pr.x + p.x1 * sx;
-                    float cy = pr.y + p.y1 * sy;
-                    float rad = p.x2 * unit + sw * 0.5f;
-                    Impl::emit_axis_quad(verts, cx - rad, cy - rad, rad * 2.0f, rad * 2.0f,
-                                         0, 0, 1, 1, zc, zc, zc, zc, fg.data(), rad, sw, 0.0f, 0.0f);
-                } else if (p.kind == vendor::lucide::PrimitiveKind::RoundedRect) {
-                    float rx = pr.x + p.x1 * sx - sw * 0.5f;
-                    float ry = pr.y + p.y1 * sy - sw * 0.5f;
-                    float rw = p.x2 * sx + sw;
-                    float rh = p.y2 * sy + sw;
-                    Impl::emit_axis_quad(verts, rx, ry, rw, rh,
-                                         0, 0, 1, 1, zc, zc, zc, zc, fg.data(),
-                                         p.r * unit + sw * 0.5f, sw, 0.0f, 0.0f);
-                }
-            }
-            push_quad_step(false, first_v, static_cast<uint32_t>(verts.size()) - first_v);
-        } else if (cmd.type == DrawCommandType::CircularArc) {
-            uint32_t first_v = static_cast<uint32_t>(verts.size());
-            float sw = std::max(2.0f, cmd.stroke_width * s);
-            auto track_c = to_f4(cmd.border_color, cur_op);
-            auto act_c = to_f4(cmd.fill_color, cur_op);
-            float zc[4] = {0, 0, 0, 0};
-
-            // Full track circle in 1 analytical SDF quad
-            Impl::emit_axis_quad(verts, pr.x, pr.y, pr.w, pr.h,
-                                 0, 0, 1, 1, zc, zc, zc, zc, track_c.data(),
-                                 std::min(pr.w, pr.h) * 0.5f, sw, 0.0f, 0.0f);
-
-            // Smooth active arc via 64 round-cap SDF capsule segments
-            float prog = std::clamp(cmd.progress, 0.0f, 1.0f);
-            if (prog > 0.005f) {
-                float cx = pr.x + pr.w * 0.5f;
-                float cy = pr.y + pr.h * 0.5f;
-                float rad = std::min(pr.w, pr.h) * 0.5f - sw * 0.5f;
-                int segs = std::max(4, static_cast<int>(std::ceil(prog * 64.0f)));
-                constexpr float kTwoPi = 6.28318530718f;
-                constexpr float kHalfPi = 1.57079632679f;
-                float total_ang = prog * kTwoPi;
-                for (int i = 0; i < segs; ++i) {
-                    float a0 = -kHalfPi + total_ang * (static_cast<float>(i) / segs);
-                    float a1 = -kHalfPi + total_ang * (static_cast<float>(i + 1) / segs);
-                    Impl::emit_capsule_segment(verts,
-                                               cx + std::cos(a0) * rad, cy + std::sin(a0) * rad,
-                                               cx + std::cos(a1) * rad, cy + std::sin(a1) * rad,
-                                               sw, act_c.data());
-                }
-            }
-            push_quad_step(false, first_v, static_cast<uint32_t>(verts.size()) - first_v);
-        }
-    }
+    const auto& verts = d.compiled_frame.vertices;
+    const auto& steps = d.compiled_frame.steps;
 
     // 2) Acquire swapchain image & record Vulkan command buffer
     uint32_t img_idx = 0;
     VkResult acq = vkAcquireNextImageKHR(d.device, d.swapchain, 100'000'000ULL, f.img_avail, VK_NULL_HANDLE, &img_idx);
     if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
-        if (!d.build_swapchain()) return false;
+        if (!d.build_swapchain()) {
+            return Err<RenderFrameStats>(Status::Internal("Failed to rebuild Android Vulkan swapchain on acquire"));
+        }
         acq = vkAcquireNextImageKHR(d.device, d.swapchain, 100'000'000ULL, f.img_avail, VK_NULL_HANDLE, &img_idx);
     }
-    if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) return false;
+    if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
+        return Err<RenderFrameStats>(Status::Internal("Android Vulkan vkAcquireNextImageKHR failed"));
+    }
 
     vkResetFences(d.device, 1, &f.fence);
     vkResetCommandBuffer(f.cmd, 0);
@@ -2122,19 +1634,18 @@ bool VulkanAndroidGpu::render_snapshot(const FrameSnapshot& snapshot) {
     }
 
     // Partial row-band upload for R8 glyph atlas (full upload only on atlas reset)
-    if (d.atlas_dirty && d.atlas_dirty_y1 > d.atlas_dirty_y0) {
-        uint32_t y0 = d.atlas_full_reset ? 0u : d.atlas_dirty_y0;
-        uint32_t y1 = d.atlas_full_reset ? Impl::kAtlasSize : std::min(Impl::kAtlasSize, d.atlas_dirty_y1);
-        size_t row_off = static_cast<size_t>(y0) * Impl::kAtlasSize;
-        size_t byte_len = static_cast<size_t>(y1 - y0) * Impl::kAtlasSize;
-        std::memcpy(static_cast<uint8_t*>(d.atlas_mapped) + row_off, d.atlas_cpu.data() + row_off, byte_len);
-        d.record_upload_atlas_band(f.cmd, d.atlas_staging, d.atlas_img,
-                                   static_cast<VkDeviceSize>(row_off), y0, Impl::kAtlasSize, y1 - y0,
-                                   d.atlas_full_reset);
-        d.atlas_dirty = false;
-        d.atlas_full_reset = false;
-        d.atlas_dirty_y0 = Impl::kAtlasSize;
-        d.atlas_dirty_y1 = 0;
+    if (d.atlas.has_dirty_upload()) {
+        const bool full = d.atlas.was_full_reset();
+        const uint32_t y0 = full ? 0u : std::min(d.atlas.dirty_y0(), Impl::kAtlasSize);
+        const uint32_t y1 = full ? Impl::kAtlasSize : std::min(Impl::kAtlasSize, d.atlas.dirty_y1());
+        if (y1 > y0 && !d.atlas.pixels().empty()) {
+            const size_t row_off = static_cast<size_t>(y0) * Impl::kAtlasSize;
+            const size_t byte_len = static_cast<size_t>(y1 - y0) * Impl::kAtlasSize;
+            std::memcpy(static_cast<uint8_t*>(d.atlas_mapped) + row_off, d.atlas.pixels().data() + row_off, byte_len);
+            d.record_upload_atlas_band(f.cmd, d.atlas_staging, d.atlas_img,
+                                       static_cast<VkDeviceSize>(row_off), y0, Impl::kAtlasSize, y1 - y0, full);
+        }
+        d.atlas.clear_dirty();
     }
 
     VkViewport viewport{0.0f, 0.0f, static_cast<float>(d.swap_extent.width), static_cast<float>(d.swap_extent.height), 0.0f, 1.0f};
@@ -2157,29 +1668,35 @@ bool VulkanAndroidGpu::render_snapshot(const FrameSnapshot& snapshot) {
     begin_pass(d.clear_pass, true);
     VkDeviceSize vbo_off = 0;
     uint32_t glass_passes = 0;
+    uint32_t draw_calls = 0;
     bool ui_bound = false;
     VkDescriptorSet bound_ds = VK_NULL_HANDLE;
     VkRect2D bound_scissor{{INT32_MIN, INT32_MIN}, {0, 0}};
 
     for (size_t si = 0; si < steps.size(); ) {
         const auto& step = steps[si];
-        if (!step.is_glass) {
-            if (step.custom_pipe != VK_NULL_HANDLE && step.custom_pipe_layout != VK_NULL_HANDLE) {
-                // Zero-copy external YCbCr AHardwareBuffer video pipeline
-                vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, step.custom_pipe);
-                vkCmdPushConstants(f.cmd, step.custom_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(UiPushConstants), &ui_pc);
-                vkCmdBindVertexBuffers(f.cmd, 0, 1, &f.vbo, &vbo_off);
-                vkCmdBindIndexBuffer(f.cmd, d.quad_ibo, 0, VK_INDEX_TYPE_UINT32);
-                vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, step.custom_pipe_layout, 0, 1, &step.custom_tex, 0, nullptr);
-                vkCmdSetScissor(f.cmd, 0, 1, &step.scissor);
-                uint32_t first_idx = (step.first_vertex / 4) * 6;
-                uint32_t idx_count = (step.vertex_count / 4) * 6;
-                vkCmdDrawIndexed(f.cmd, idx_count, 1, first_idx, 0, 0);
-                ui_bound = false;
-                bound_ds = VK_NULL_HANDLE;
-                bound_scissor = {{INT32_MIN, INT32_MIN}, {0, 0}};
-                ++si;
-                continue;
+        VkRect2D sc{{step.scissor.x, step.scissor.y}, {step.scissor.w, step.scissor.h}};
+        if (step.kind == RenderStep::Kind::Quads) {
+            if (step.pipeline_tag != 0) {
+                const auto* tex = reinterpret_cast<const GpuImageTex*>(step.pipeline_tag);
+                if (tex && tex->custom_pipe != VK_NULL_HANDLE && tex->custom_pipe_layout != VK_NULL_HANDLE) {
+                    VkDescriptorSet cds = reinterpret_cast<VkDescriptorSet>(step.texture_id);
+                    vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, tex->custom_pipe);
+                    vkCmdPushConstants(f.cmd, tex->custom_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(UiPushConstants), &ui_pc);
+                    vkCmdBindVertexBuffers(f.cmd, 0, 1, &f.vbo, &vbo_off);
+                    vkCmdBindIndexBuffer(f.cmd, d.quad_ibo, 0, VK_INDEX_TYPE_UINT32);
+                    vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, tex->custom_pipe_layout, 0, 1, &cds, 0, nullptr);
+                    vkCmdSetScissor(f.cmd, 0, 1, &sc);
+                    uint32_t first_idx = (step.first_vertex / 4) * 6;
+                    uint32_t idx_count = (step.vertex_count / 4) * 6;
+                    vkCmdDrawIndexed(f.cmd, idx_count, 1, first_idx, 0, 0);
+                    ++draw_calls;
+                    ui_bound = false;
+                    bound_ds = VK_NULL_HANDLE;
+                    bound_scissor = {{INT32_MIN, INT32_MIN}, {0, 0}};
+                    ++si;
+                    continue;
+                }
             }
             if (!ui_bound) {
                 vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.ui_pipeline);
@@ -2190,21 +1707,24 @@ bool VulkanAndroidGpu::render_snapshot(const FrameSnapshot& snapshot) {
                 bound_ds = VK_NULL_HANDLE;
                 bound_scissor = {{INT32_MIN, INT32_MIN}, {0, 0}};
             }
-            VkDescriptorSet ds = step.custom_tex ? step.custom_tex : (step.uses_atlas ? d.atlas_desc : d.white_desc);
+            VkDescriptorSet ds = (step.texture_id != 0)
+                ? reinterpret_cast<VkDescriptorSet>(step.texture_id)
+                : (step.use_atlas ? d.atlas_desc : d.white_desc);
             if (ds != bound_ds) {
                 vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.ui_layout, 0, 1, &ds, 0, nullptr);
                 bound_ds = ds;
             }
-            if (step.scissor.offset.x != bound_scissor.offset.x ||
-                step.scissor.offset.y != bound_scissor.offset.y ||
-                step.scissor.extent.width != bound_scissor.extent.width ||
-                step.scissor.extent.height != bound_scissor.extent.height) {
-                vkCmdSetScissor(f.cmd, 0, 1, &step.scissor);
-                bound_scissor = step.scissor;
+            if (sc.offset.x != bound_scissor.offset.x ||
+                sc.offset.y != bound_scissor.offset.y ||
+                sc.extent.width != bound_scissor.extent.width ||
+                sc.extent.height != bound_scissor.extent.height) {
+                vkCmdSetScissor(f.cmd, 0, 1, &sc);
+                bound_scissor = sc;
             }
             uint32_t first_idx = (step.first_vertex / 4) * 6;
             uint32_t idx_count = (step.vertex_count / 4) * 6;
             vkCmdDrawIndexed(f.cmd, idx_count, 1, first_idx, 0, 0);
+            ++draw_calls;
             ++si;
         } else {
             // Merge consecutive glass steps into a SINGLE render-pass break & union backdrop copy!
@@ -2213,17 +1733,17 @@ bool VulkanAndroidGpu::render_snapshot(const FrameSnapshot& snapshot) {
             int32_t uy0 = static_cast<int32_t>(d.swap_extent.height);
             int32_t ux1 = 0;
             int32_t uy1 = 0;
-            while (glass_end < steps.size() && steps[glass_end].is_glass) {
+            while (glass_end < steps.size() && steps[glass_end].kind == RenderStep::Kind::Glass) {
                 const auto& g = steps[glass_end];
-                float pad = std::ceil(g.glass_pc.optics_b[0] * 3.0f + g.glass_pc.optics_b[2] +
-                                      g.glass_pc.optics_a[1] + 16.0f);
-                int32_t gx0 = std::clamp<int32_t>(static_cast<int32_t>(std::floor(g.glass_pc.rect[0] - pad)),
+                float pad = std::ceil(g.glass.optics_b[0] * 3.0f + g.glass.optics_b[2] +
+                                      g.glass.optics_a[1] + 16.0f);
+                int32_t gx0 = std::clamp<int32_t>(static_cast<int32_t>(std::floor(g.glass.rect[0] - pad)),
                                                   0, static_cast<int32_t>(d.swap_extent.width));
-                int32_t gy0 = std::clamp<int32_t>(static_cast<int32_t>(std::floor(g.glass_pc.rect[1] - pad)),
+                int32_t gy0 = std::clamp<int32_t>(static_cast<int32_t>(std::floor(g.glass.rect[1] - pad)),
                                                   0, static_cast<int32_t>(d.swap_extent.height));
-                int32_t gx1 = std::clamp<int32_t>(static_cast<int32_t>(std::ceil(g.glass_pc.rect[2] + pad)),
+                int32_t gx1 = std::clamp<int32_t>(static_cast<int32_t>(std::ceil(g.glass.rect[2] + pad)),
                                                   gx0, static_cast<int32_t>(d.swap_extent.width));
-                int32_t gy1 = std::clamp<int32_t>(static_cast<int32_t>(std::ceil(g.glass_pc.rect[3] + pad)),
+                int32_t gy1 = std::clamp<int32_t>(static_cast<int32_t>(std::ceil(g.glass.rect[3] + pad)),
                                                   gy0, static_cast<int32_t>(d.swap_extent.height));
                 ux0 = std::min(ux0, gx0);
                 uy0 = std::min(uy0, gy0);
@@ -2294,11 +1814,13 @@ bool VulkanAndroidGpu::render_snapshot(const FrameSnapshot& snapshot) {
             vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.glass_layout,
                                     0, 1, &f.backdrop_desc, 0, nullptr);
             for (size_t gi = si; gi < glass_end; ++gi) {
+                VkRect2D gsc{{steps[gi].scissor.x, steps[gi].scissor.y}, {steps[gi].scissor.w, steps[gi].scissor.h}};
                 vkCmdPushConstants(f.cmd, d.glass_layout,
                                    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                   0, sizeof(LiquidGlassPC), &steps[gi].glass_pc);
-                vkCmdSetScissor(f.cmd, 0, 1, &steps[gi].scissor);
+                                   0, sizeof(LiquidGlassPC), &steps[gi].glass);
+                vkCmdSetScissor(f.cmd, 0, 1, &gsc);
                 vkCmdDraw(f.cmd, 6, 1, 0, 0);
+                ++draw_calls;
             }
             si = glass_end;
         }
@@ -2331,7 +1853,9 @@ bool VulkanAndroidGpu::render_snapshot(const FrameSnapshot& snapshot) {
     si.pCommandBuffers = &f.cmd;
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &f.render_done;
-    if (vkQueueSubmit(d.queue, 1, &si, f.fence) != VK_SUCCESS) return false;
+    if (vkQueueSubmit(d.queue, 1, &si, f.fence) != VK_SUCCESS) {
+        return Err<RenderFrameStats>(Status::Internal("Android Vulkan vkQueueSubmit failed"));
+    }
 
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
@@ -2345,7 +1869,18 @@ bool VulkanAndroidGpu::render_snapshot(const FrameSnapshot& snapshot) {
     }
 
     d.frame_idx = (d.frame_idx + 1) % Impl::kMaxFrames;
-    return true;
+
+    const auto t1 = std::chrono::steady_clock::now();
+    RenderFrameStats stats{};
+    stats.frame_index = snapshot.frame_index;
+    stats.draw_calls = draw_calls;
+    stats.vertex_count = static_cast<uint32_t>(verts.size());
+    stats.glass_blur_passes = glass_passes;
+    stats.glass_cached_hits = d.compiled_frame.glass_cached_hits;
+    stats.damage_rect_count = d.compiled_frame.damage_rect_count;
+    stats.dynamic_texture_count = dynamic_texture_count();
+    stats.gpu_submit_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return stats;
 }
 
 } // namespace pixelzero::render

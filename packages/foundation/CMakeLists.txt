@@ -53,8 +53,7 @@ add_library(pixelzero_foundation STATIC
   src/router.cpp
   src/platform/desktop_platform.cpp
   src/platform/native_modules.cpp
-  src/render/vulkan_backend.cpp
-  src/render/metal_backend.cpp
+  src/render/vulkan_common.cpp
   src/render/text_engine.cpp
   src/ui/pipeline.cpp
   ${_GENERATED_SHADER_HEADERS}
@@ -75,6 +74,7 @@ target_link_libraries(pixelzero_foundation PUBLIC
   pixelzero::vendor::harfbuzz
   pixelzero::vendor::stb
   pixelzero::vendor::lucide
+  pixelzero::vendor::fonts
 )
 if(WIN32)
   target_link_libraries(pixelzero_foundation PUBLIC ws2_32 shell32 iphlpapi)
