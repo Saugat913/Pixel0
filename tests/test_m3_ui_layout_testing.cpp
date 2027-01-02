@@ -470,6 +470,82 @@ int main() {
         assert(std::abs(sui.intrinsic_size(sid, IntrinsicAxis::Height) - 70.0f) < 0.5f);
     }
 
-    std::cout << "[PASS] M3 Retained UI, Sliver Protocol, Intrinsic Layout (Wrap/Table/Baseline), Gestures, IME, Lucide SystemIcons, Spring Physics & Software Renderer tests passed!\n";
+    // 10) Two-Dimensional Scrolling (1,000 x 1,000 = 1,000,000-cell virtualized TwoDimensionalScrollView + pinned row/col)
+    {
+        int cell_builds = 0;
+        auto make_sheet = [&](float sx, float sy) {
+            return TwoDimensionalScrollView({
+                .key = "sheet_2d",
+                .row_count = 1000,
+                .col_count = 1000,
+                .cell_width = 100.0f,
+                .cell_height = 40.0f,
+                .pinned_rows = 1,
+                .pinned_cols = 1,
+                .scroll_offset_x = sx,
+                .scroll_offset_y = sy,
+                .cache_extent = 40.0f,
+                .cell_builder = [&](ChildVicinity v) {
+                    ++cell_builds;
+                    return Container({
+                        .key = "cell_" + std::to_string(v.y_index) + "_" + std::to_string(v.x_index),
+                        .color = (v.y_index == 0 || v.x_index == 0)
+                            ? Color::from_rgb(0x1E293B)
+                            : Color::from_rgb(0x0F172A)
+                    });
+                }
+            });
+        };
+
+        UiPipeline sheet_ui(ExpressiveTheme::dark());
+        sheet_ui.mount_or_update(make_sheet(0.0f, 0.0f));
+        auto s0 = sheet_ui.build_frame(400, 300);
+        assert(!s0.commands.empty());
+
+        const auto* sn0 = sheet_ui.find_by_key("sheet_2d").value();
+        assert(std::abs(sn0->viewport_2d_geometry.horizontal.scroll_extent - 100000.0f) < 1.0f);
+        assert(std::abs(sn0->viewport_2d_geometry.vertical.scroll_extent - 40000.0f) < 1.0f);
+        assert(sn0->viewport_2d_geometry.materialized_cell_count > 0);
+        assert(sn0->viewport_2d_geometry.materialized_cell_count < 120 && "1M-cell sheet must virtualize both axes!");
+
+        // Jump to (x=5000, y=2000) -> col 50, row 50, while pinned row 0 & col 0 stay anchored at viewport edge!
+        int builds_before = cell_builds;
+        UiPipeline scrolled_sheet(ExpressiveTheme::dark());
+        scrolled_sheet.mount_or_update(make_sheet(5000.0f, 2000.0f));
+        (void)scrolled_sheet.build_frame(400, 300);
+
+        const auto* sn1 = scrolled_sheet.find_by_key("sheet_2d").value();
+        assert(sn1->viewport_2d_geometry.first_visible_col == 50);
+        assert(sn1->viewport_2d_geometry.first_visible_row == 50);
+        assert(sn1->viewport_2d_geometry.materialized_cell_count < 120);
+        assert(cell_builds - builds_before < 120);
+
+        const auto* corner = scrolled_sheet.find_by_key("cell_0_0").value();
+        const auto* hdr_c50 = scrolled_sheet.find_by_key("cell_0_50").value();
+        const auto* idx_r50 = scrolled_sheet.find_by_key("cell_50_0").value();
+        assert(std::abs(corner->layout_rect.x - 0.0f) < 0.5f && std::abs(corner->layout_rect.y - 0.0f) < 0.5f);
+        assert(std::abs(hdr_c50->layout_rect.y - 0.0f) < 0.5f);
+        assert(std::abs(idx_r50->layout_rect.x - 0.0f) < 0.5f);
+
+        // Independent X & Y scroll wheel + diagonal drag
+        sheet_ui.dispatch_scroll(200.0f, 150.0f, -2.0f, -1.5f);
+        for (int i = 0; i < 12; ++i) sheet_ui.step_animations(0.016f);
+        (void)sheet_ui.build_frame(400, 300);
+        const auto* sn_wheel = sheet_ui.find_by_key("sheet_2d").value();
+        assert(sn_wheel->live_scroll_offset_x > 10.0f);
+        assert(sn_wheel->live_scroll_offset > 10.0f);
+
+        const float prev_x = sn_wheel->live_scroll_offset_x;
+        const float prev_y = sn_wheel->live_scroll_offset;
+        sheet_ui.dispatch_pointer(PointerEvent{.type = PointerEventType::Down, .x = 250.0f, .y = 200.0f, .timestamp_ms = 100});
+        sheet_ui.dispatch_pointer(PointerEvent{.type = PointerEventType::Move, .x = 180.0f, .y = 140.0f, .timestamp_ms = 116});
+        sheet_ui.dispatch_pointer(PointerEvent{.type = PointerEventType::Up,   .x = 180.0f, .y = 140.0f, .timestamp_ms = 132});
+        (void)sheet_ui.build_frame(400, 300);
+        const auto* sn_drag = sheet_ui.find_by_key("sheet_2d").value();
+        assert(sn_drag->live_scroll_offset_x > prev_x + 20.0f);
+        assert(sn_drag->live_scroll_offset > prev_y + 20.0f);
+    }
+
+    std::cout << "[PASS] M3 Retained UI, Sliver Protocol, Intrinsic Layout, TwoDimensionalScrollView, Gestures, IME, Lucide SystemIcons, Spring Physics & Software Renderer tests passed!\n";
     return 0;
 }

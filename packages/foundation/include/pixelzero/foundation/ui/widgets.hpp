@@ -57,6 +57,7 @@ enum class WidgetKind : uint8_t {
     ListView,
     ScrollView,
     CustomScrollView,
+    TwoDimensionalScrollView,
     SliverToBoxAdapter,
     SliverList,
     SliverGrid,
@@ -102,6 +103,18 @@ struct SliverSpec {
     size_t item_count = 0;              // Lazy builder item count (SliverList / SliverGrid)
     std::function<Widget(size_t index)> item_builder{};
     std::function<Widget(float shrink_offset, bool overlaps_content)> header_builder{};
+
+    // TwoDimensionalScrollView (2D sliver viewport over independent X & Y axes)
+    size_t row_count = 0;
+    size_t col_count = 0;
+    float cell_width = 120.0f;
+    float cell_height = 44.0f;
+    uint32_t pinned_rows = 0;
+    uint32_t pinned_cols = 0;
+    float scroll_offset_x = 0.0f;
+    float scroll_offset_y = 0.0f;
+    std::function<Widget(ChildVicinity vicinity)> cell_builder{};
+    std::function<void(float x, float y)> on_scroll_2d{};
 };
 
 struct Widget {
@@ -1346,6 +1359,48 @@ inline Widget SliverFillRemaining(Widget child, std::string key = {}) {
     };
 }
 
+struct TwoDimensionalScrollViewProps {
+    std::string key{};
+    size_t row_count = 0;
+    size_t col_count = 0;
+    float cell_width = 120.0f;
+    float cell_height = 44.0f;
+    float column_spacing = 0.0f;
+    float row_spacing = 0.0f;
+    uint32_t pinned_rows = 0;
+    uint32_t pinned_cols = 0;
+    float scroll_offset_x = 0.0f;
+    float scroll_offset_y = 0.0f;
+    float cache_extent = 120.0f;
+    EdgeInsets padding{};
+    std::function<Widget(ChildVicinity vicinity)> cell_builder{};
+    std::function<void(float x, float y)> on_scroll_2d{};
+};
+
+inline Widget TwoDimensionalScrollView(TwoDimensionalScrollViewProps p) {
+    auto spec = std::make_shared<SliverSpec>();
+    spec->row_count = p.row_count;
+    spec->col_count = p.col_count;
+    spec->cell_width = std::max(1.0f, p.cell_width);
+    spec->cell_height = std::max(1.0f, p.cell_height);
+    spec->cross_axis_spacing = p.column_spacing;
+    spec->main_axis_spacing = p.row_spacing;
+    spec->pinned_rows = p.pinned_rows;
+    spec->pinned_cols = p.pinned_cols;
+    spec->scroll_offset_x = p.scroll_offset_x;
+    spec->scroll_offset_y = p.scroll_offset_y;
+    spec->cache_extent = std::max(0.0f, p.cache_extent);
+    spec->cell_builder = std::move(p.cell_builder);
+    spec->on_scroll_2d = std::move(p.on_scroll_2d);
+    return Widget{
+        .kind = WidgetKind::TwoDimensionalScrollView,
+        .key = std::move(p.key),
+        .padding = p.padding,
+        .scroll_offset = p.scroll_offset_y,
+        .sliver = std::move(spec)
+    };
+}
+
 // --- Intrinsic Layout Widgets (Wrap, Table, Baseline) ---
 
 struct WrapProps {
@@ -1465,6 +1520,12 @@ struct ElementNode {
     float max_scroll_extent = 0.0f;
     float wheel_target_scroll = 0.0f;
     bool has_wheel_target = false;
+    // Independent horizontal axis state for TwoDimensionalScrollView
+    float live_scroll_offset_x = 0.0f;
+    float scroll_velocity_x = 0.0f;
+    float max_scroll_extent_x = 0.0f;
+    float wheel_target_scroll_x = 0.0f;
+    bool has_wheel_target_x = false;
     bool scroll_dragging = false;
     float user_scroll_hold_sec = 0.0f;
     float last_auto_scroll_target = -1.0f;
@@ -1505,6 +1566,8 @@ struct ElementNode {
     SliverGeometry sliver_geometry{};
     size_t sliver_materialized_first = 0;
     size_t sliver_materialized_count = 0;
+    TwoDimensionalViewportGeometry viewport_2d_geometry{};
+    std::vector<ChildVicinity> materialized_2d_vicinities{};
 
     // Intrinsic Layout Protocol memoization cache (invalidated whenever DirtyNeedsLayout is set)
     struct IntrinsicMemo {

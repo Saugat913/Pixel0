@@ -57,7 +57,10 @@ void UiPipeline::mount_or_update(const Widget& root_widget) {
 }
 
 static inline bool is_scrollable_kind(WidgetKind k) noexcept {
-    return k == WidgetKind::ScrollView || k == WidgetKind::ListView || k == WidgetKind::CustomScrollView;
+    return k == WidgetKind::ScrollView ||
+           k == WidgetKind::ListView ||
+           k == WidgetKind::CustomScrollView ||
+           k == WidgetKind::TwoDimensionalScrollView;
 }
 
 static inline bool is_sliver_kind(WidgetKind k) noexcept {
@@ -188,9 +191,9 @@ ElementId UiPipeline::reconcile(ElementId existing, ElementId parent, const Widg
         }
     }
 
-    // Lazy builder slivers (SliverList / SliverGrid / SliverPersistentHeader with builder)
-    // defer child materialization to layout_sliver() so only the visible + cached range is built!
-    if (w.children.empty() && w.sliver && (w.sliver->item_builder || w.sliver->header_builder)) {
+    // Lazy builder slivers (SliverList / SliverGrid / SliverPersistentHeader / TwoDimensionalScrollView)
+    // defer child materialization to layout so only the visible + cached range is built!
+    if (w.children.empty() && w.sliver && (w.sliver->item_builder || w.sliver->header_builder || w.sliver->cell_builder)) {
         node->dirty |= (DirtyNeedsLayout | DirtyNeedsPaint | DirtyNeedsComposite);
         return id;
     }
@@ -794,6 +797,156 @@ Size UiPipeline::layout_node(ElementId id, BoxConstraints constraints, Vec2 orig
 
             node = elements_.get(id).value();
             node->max_scroll_extent = std::max(0.0f, preceding_scroll + pad_main - (is_horiz ? final_size.width : final_size.height));
+            break;
+        }
+
+        case WidgetKind::TwoDimensionalScrollView: {
+            float view_w = std::isinf(constraints.max_width) ? w.width.value_or(0.0f) : constraints.max_width;
+            float view_h = std::isinf(constraints.max_height) ? w.height.value_or(0.0f) : constraints.max_height;
+            final_size = constraints.constrain({w.width.value_or(view_w), w.height.value_or(view_h)});
+
+            const float inner_w = std::max(0.0f, final_size.width - w.padding.horizontal());
+            const float inner_h = std::max(0.0f, final_size.height - w.padding.vertical());
+            const auto spec = w.sliver;
+            if (!spec || !spec->cell_builder || spec->row_count == 0 || spec->col_count == 0) {
+                node->viewport_2d_geometry = TwoDimensionalViewportGeometry{};
+                node->max_scroll_extent = 0.0f;
+                node->max_scroll_extent_x = 0.0f;
+                break;
+            }
+
+            const size_t rows = spec->row_count;
+            const size_t cols = spec->col_count;
+            const float cw = std::max(1.0f, spec->cell_width);
+            const float ch = std::max(1.0f, spec->cell_height);
+            const float col_sp = spec->cross_axis_spacing;
+            const float row_sp = spec->main_axis_spacing;
+            const float col_stride = cw + col_sp;
+            const float row_stride = ch + row_sp;
+            const float total_w = static_cast<float>(cols) * cw + static_cast<float>(cols > 1 ? cols - 1 : 0) * col_sp;
+            const float total_h = static_cast<float>(rows) * ch + static_cast<float>(rows > 1 ? rows - 1 : 0) * row_sp;
+            const float cache_ext = spec->cache_extent;
+            const size_t pin_r = std::min<size_t>(spec->pinned_rows, rows);
+            const size_t pin_c = std::min<size_t>(spec->pinned_cols, cols);
+
+            if (!node->scroll_dragging && std::abs(node->scroll_velocity_x) < 1.0f &&
+                spec->scroll_offset_x != 0.0f && node->live_scroll_offset_x == 0.0f) {
+                node->live_scroll_offset_x = spec->scroll_offset_x;
+            }
+            if (!node->scroll_dragging && std::abs(node->scroll_velocity) < 1.0f &&
+                spec->scroll_offset_y != 0.0f && node->live_scroll_offset == 0.0f) {
+                node->live_scroll_offset = spec->scroll_offset_y;
+            }
+
+            const float max_x = std::max(0.0f, total_w + w.padding.horizontal() - final_size.width);
+            const float max_y = std::max(0.0f, total_h + w.padding.vertical() - final_size.height);
+            const float sx = std::clamp(node->live_scroll_offset_x, 0.0f, max_x);
+            const float sy = std::clamp(node->live_scroll_offset, 0.0f, max_y);
+
+            // Compute visible + cached ranges independently on both Sliver axes
+            const float cx0 = std::max(0.0f, sx - cache_ext);
+            const float cx1 = std::min(total_w, sx + inner_w + cache_ext);
+            const float cy0 = std::max(0.0f, sy - cache_ext);
+            const float cy1 = std::min(total_h, sy + inner_h + cache_ext);
+
+            const size_t first_col = std::min(cols - 1, static_cast<size_t>(std::floor(cx0 / col_stride)));
+            const size_t last_col  = std::min(cols - 1, static_cast<size_t>(std::floor(std::max(cx0, cx1 - 0.5f) / col_stride)));
+            const size_t first_row = std::min(rows - 1, static_cast<size_t>(std::floor(cy0 / row_stride)));
+            const size_t last_row  = std::min(rows - 1, static_cast<size_t>(std::floor(std::max(cy0, cy1 - 0.5f) / row_stride)));
+
+            std::vector<size_t> mat_rows;
+            for (size_t r = 0; r < pin_r; ++r) mat_rows.push_back(r);
+            for (size_t r = std::max(pin_r, first_row); r <= last_row; ++r) mat_rows.push_back(r);
+
+            std::vector<size_t> mat_cols;
+            for (size_t c = 0; c < pin_c; ++c) mat_cols.push_back(c);
+            for (size_t c = std::max(pin_c, first_col); c <= last_col; ++c) mat_cols.push_back(c);
+
+            std::vector<ElementId> old_kids = std::move(node->children);
+            std::vector<ElementId> new_kids;
+            std::vector<ChildVicinity> vicinities;
+            const size_t mat_total = mat_rows.size() * mat_cols.size();
+            new_kids.reserve(mat_total);
+            vicinities.reserve(mat_total);
+
+            const std::string base_key = w.key.empty() ? "cell2d" : w.key;
+            size_t slot = 0;
+            for (size_t r : mat_rows) {
+                for (size_t c : mat_cols) {
+                    ChildVicinity vic{c, r};
+                    Widget built = spec->cell_builder(vic);
+                    if (built.key.empty()) {
+                        built.key = base_key + "_" + std::to_string(r) + "_" + std::to_string(c);
+                    }
+                    ElementId match = (slot < old_kids.size()) ? old_kids[slot] : ElementId{};
+                    ElementId cid = reconcile(match, id, built);
+                    node = elements_.get(id).value();
+                    new_kids.push_back(cid);
+                    vicinities.push_back(vic);
+                    ++slot;
+                }
+            }
+            if (old_kids.size() > slot) {
+                std::vector<ElementId> stack_del(old_kids.begin() + static_cast<std::ptrdiff_t>(slot), old_kids.end());
+                while (!stack_del.empty()) {
+                    ElementId cur = stack_del.back();
+                    stack_del.pop_back();
+                    if (auto rr = elements_.get(cur); rr.has_value()) {
+                        for (ElementId ch_id : rr.value()->children) {
+                            if (ch_id.is_valid()) stack_del.push_back(ch_id);
+                        }
+                        elements_.remove(cur);
+                    }
+                }
+                node = elements_.get(id).value();
+            }
+
+            const Vec2 vp_orig{origin.x + w.padding.left, origin.y + w.padding.top};
+            for (size_t i = 0; i < new_kids.size(); ++i) {
+                const auto vic = vicinities[i];
+                const float cell_x = (vic.x_index < pin_c)
+                    ? (vp_orig.x + static_cast<float>(vic.x_index) * col_stride)
+                    : (vp_orig.x + static_cast<float>(vic.x_index) * col_stride - sx);
+                const float cell_y = (vic.y_index < pin_r)
+                    ? (vp_orig.y + static_cast<float>(vic.y_index) * row_stride)
+                    : (vp_orig.y + static_cast<float>(vic.y_index) * row_stride - sy);
+                layout_node(new_kids[i], BoxConstraints::tight(cw, ch), {cell_x, cell_y});
+                node = elements_.get(id).value();
+            }
+
+            const size_t fv_col = std::min(cols - 1, static_cast<size_t>(std::floor(sx / col_stride)));
+            const size_t lv_col = std::min(cols - 1, static_cast<size_t>(std::floor(std::max(sx, sx + inner_w - 0.5f) / col_stride)));
+            const size_t fv_row = std::min(rows - 1, static_cast<size_t>(std::floor(sy / row_stride)));
+            const size_t lv_row = std::min(rows - 1, static_cast<size_t>(std::floor(std::max(sy, sy + inner_h - 0.5f) / row_stride)));
+
+            TwoDimensionalViewportGeometry g2d{};
+            g2d.horizontal.scroll_extent = total_w;
+            g2d.horizontal.paint_extent = std::min(total_w, inner_w);
+            g2d.horizontal.layout_extent = g2d.horizontal.paint_extent;
+            g2d.horizontal.first_progress = (max_x > 0.0f) ? std::clamp(sx / max_x, 0.0f, 1.0f) : 0.0f;
+            g2d.horizontal.first_visible_index = fv_col;
+            g2d.horizontal.visible_count = (lv_col >= fv_col) ? (lv_col - fv_col + 1) : 0;
+            g2d.horizontal.visible = g2d.horizontal.paint_extent > 0.0f;
+
+            g2d.vertical.scroll_extent = total_h;
+            g2d.vertical.paint_extent = std::min(total_h, inner_h);
+            g2d.vertical.layout_extent = g2d.vertical.paint_extent;
+            g2d.vertical.first_progress = (max_y > 0.0f) ? std::clamp(sy / max_y, 0.0f, 1.0f) : 0.0f;
+            g2d.vertical.first_visible_index = fv_row;
+            g2d.vertical.visible_count = (lv_row >= fv_row) ? (lv_row - fv_row + 1) : 0;
+            g2d.vertical.visible = g2d.vertical.paint_extent > 0.0f;
+
+            g2d.first_visible_row = fv_row;
+            g2d.visible_row_count = g2d.vertical.visible_count;
+            g2d.first_visible_col = fv_col;
+            g2d.visible_col_count = g2d.horizontal.visible_count;
+            g2d.materialized_cell_count = new_kids.size();
+
+            node->children = std::move(new_kids);
+            node->materialized_2d_vicinities = std::move(vicinities);
+            node->viewport_2d_geometry = g2d;
+            node->max_scroll_extent_x = max_x;
+            node->max_scroll_extent = max_y;
             break;
         }
 
@@ -2661,6 +2814,23 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
             });
             paint_node(active_reorder_item_id_, snap, next_glass_depth, child_clip, eff_opacity);
         }
+    } else if (w.kind == WidgetKind::TwoDimensionalScrollView && w.sliver &&
+               (w.sliver->pinned_rows > 0 || w.sliver->pinned_cols > 0) &&
+               node->materialized_2d_vicinities.size() == node->children.size()) {
+        // Layer 0: scrolling body cells, Layer 1: pinned row/col headers, Layer 2: top-left corner cells
+        const size_t pr = w.sliver->pinned_rows;
+        const size_t pc = w.sliver->pinned_cols;
+        for (int pass = 0; pass < 3; ++pass) {
+            for (size_t ci = start_child; ci < node->children.size(); ++ci) {
+                const auto& vic = node->materialized_2d_vicinities[ci];
+                const bool is_pr = vic.y_index < pr;
+                const bool is_pc = vic.x_index < pc;
+                const int layer = (is_pr && is_pc) ? 2 : ((is_pr || is_pc) ? 1 : 0);
+                if (layer == pass) {
+                    paint_node(node->children[ci], snap, next_glass_depth, child_clip, eff_opacity);
+                }
+            }
+        }
     } else if (w.kind == WidgetKind::CustomScrollView) {
         // Paint non-pinned slivers first, then pinned SliverPersistentHeaders on top!
         for (size_t ci = start_child; ci < node->children.size(); ++ci) {
@@ -3055,7 +3225,7 @@ void UiPipeline::dispatch_scroll(float x, float y, float dx, float dy) {
     const bool prefer_horiz = std::abs(dx) > std::abs(dy);
     ElementId target = find_scroll([prefer_horiz](const ElementNode& n) {
         return is_scrollable_kind(n.widget.kind) &&
-               n.widget.scroll_horizontal == prefer_horiz;
+               (n.widget.kind == WidgetKind::TwoDimensionalScrollView || n.widget.scroll_horizontal == prefer_horiz);
     });
     if (!target.is_valid()) {
         target = find_scroll([](const ElementNode& n) {
@@ -3065,6 +3235,23 @@ void UiPipeline::dispatch_scroll(float x, float y, float dx, float dy) {
     if (!target.is_valid()) return;
     if (auto res = elements_.get(target); res.has_value()) {
         auto* sn = res.value();
+        if (sn->widget.kind == WidgetKind::TwoDimensionalScrollView) {
+            if (std::abs(dx) > 0.001f) {
+                float base_x = sn->has_wheel_target_x ? sn->wheel_target_scroll_x : sn->live_scroll_offset_x;
+                sn->wheel_target_scroll_x = std::clamp(base_x - dx * 88.0f, 0.0f, std::max(0.0f, sn->max_scroll_extent_x));
+                sn->has_wheel_target_x = true;
+                sn->scroll_velocity_x = 0.0f;
+            }
+            if (std::abs(dy) > 0.001f) {
+                float base_y = sn->has_wheel_target ? sn->wheel_target_scroll : sn->live_scroll_offset;
+                sn->wheel_target_scroll = std::clamp(base_y - dy * 88.0f, 0.0f, std::max(0.0f, sn->max_scroll_extent));
+                sn->has_wheel_target = true;
+                sn->scroll_velocity = 0.0f;
+            }
+            sn->user_scroll_hold_sec = 2.8f;
+            mark_needs_layout(target);
+            return;
+        }
         float delta = sn->widget.scroll_horizontal ? (dx * 88.0f) : (dy * 88.0f);
         float base = sn->has_wheel_target ? sn->wheel_target_scroll : sn->live_scroll_offset;
         sn->wheel_target_scroll = std::clamp(base - delta, 0.0f, std::max(0.0f, sn->max_scroll_extent));
@@ -3484,7 +3671,7 @@ void UiPipeline::dispatch_pointer(const PointerEvent& ev) {
             bool horiz_gesture = std::abs(ev.x - pointer_down_x_) > std::abs(ev.y - pointer_down_y_);
             ElementId matched_scroll = find_innermost(pointer_down_x_, pointer_down_y_, [horiz_gesture](const ElementNode& n) {
                 return is_scrollable_kind(n.widget.kind) &&
-                       n.widget.scroll_horizontal == horiz_gesture;
+                       (n.widget.kind == WidgetKind::TwoDimensionalScrollView || n.widget.scroll_horizontal == horiz_gesture);
             });
             if (matched_scroll.is_valid()) {
                 active_scroll_id_ = matched_scroll;
@@ -3512,9 +3699,24 @@ void UiPipeline::dispatch_pointer(const PointerEvent& ev) {
             if (auto sres = elements_.get(active_scroll_id_); sres.has_value()) {
                 auto* sn = sres.value();
                 sn->scroll_dragging = true;
-                sn->user_scroll_hold_sec = 2.8f; // Let user freely browse lyrics before resuming auto-center
-                float raw_delta = sn->widget.scroll_horizontal ? (last_pointer_x_ - ev.x) : (last_pointer_y_ - ev.y);
+                sn->user_scroll_hold_sec = 2.8f; // Let user freely browse before resuming auto-center
                 float dt_s = std::clamp(static_cast<float>(ev.timestamp_ms > last_pointer_ms_ ? (ev.timestamp_ms - last_pointer_ms_) : 16) * 0.001f, 0.004f, 0.05f);
+
+                if (sn->widget.kind == WidgetKind::TwoDimensionalScrollView) {
+                    const float raw_dx = last_pointer_x_ - ev.x;
+                    const float raw_dy = last_pointer_y_ - ev.y;
+                    sn->has_wheel_target_x = false;
+                    sn->has_wheel_target = false;
+                    sn->live_scroll_offset_x = std::clamp(sn->live_scroll_offset_x + raw_dx * 0.92f, 0.0f, sn->max_scroll_extent_x);
+                    sn->live_scroll_offset   = std::clamp(sn->live_scroll_offset   + raw_dy * 0.92f, 0.0f, sn->max_scroll_extent);
+                    sn->scroll_velocity_x = sn->scroll_velocity_x * 0.50f + (raw_dx * 0.92f / dt_s) * 0.50f;
+                    sn->scroll_velocity   = sn->scroll_velocity   * 0.50f + (raw_dy * 0.92f / dt_s) * 0.50f;
+                    if (sn->widget.sliver && sn->widget.sliver->on_scroll_2d) {
+                        sn->widget.sliver->on_scroll_2d(sn->live_scroll_offset_x, sn->live_scroll_offset);
+                    }
+                    mark_needs_layout(active_scroll_id_);
+                } else {
+                float raw_delta = sn->widget.scroll_horizontal ? (last_pointer_x_ - ev.x) : (last_pointer_y_ - ev.y);
 
                 float resist = 0.92f;
                 if (sn->live_scroll_offset < 0.0f) {
@@ -3535,6 +3737,7 @@ void UiPipeline::dispatch_pointer(const PointerEvent& ev) {
                     sn->scroll_velocity = sn->scroll_velocity * 0.50f + (applied / dt_s) * 0.50f;
                 }
                 mark_needs_layout(active_scroll_id_);
+                }
             }
         } else if (pressed_glass_id_.is_valid()) {
             if (auto res = elements_.get(pressed_glass_id_); res.has_value()) {
@@ -3910,6 +4113,29 @@ bool UiPipeline::step_animations(float dt_sec) {
                     mark_needs_layout(n->id);
                 }
             }
+            if (n->widget.kind == WidgetKind::TwoDimensionalScrollView && !n->scroll_dragging) {
+                if (n->has_wheel_target_x) {
+                    float diff_x = n->wheel_target_scroll_x - n->live_scroll_offset_x;
+                    if (std::abs(diff_x) > 0.25f) {
+                        float k = 1.0f - std::exp(-14.0f * dt_sec);
+                        n->live_scroll_offset_x += diff_x * k;
+                        mark_needs_layout(n->id);
+                        any_active = true;
+                    } else {
+                        n->live_scroll_offset_x = n->wheel_target_scroll_x;
+                        n->has_wheel_target_x = false;
+                        mark_needs_layout(n->id);
+                    }
+                } else if (std::abs(n->scroll_velocity_x) > 6.0f) {
+                    n->live_scroll_offset_x = std::clamp(n->live_scroll_offset_x + n->scroll_velocity_x * dt_sec,
+                                                         0.0f, n->max_scroll_extent_x);
+                    n->scroll_velocity_x *= std::exp(-5.8f * dt_sec);
+                    mark_needs_layout(n->id);
+                    any_active = true;
+                } else {
+                    n->scroll_velocity_x = 0.0f;
+                }
+            }
             const bool ptr_active = (!n->widget.scroll_horizontal && n->widget.on_refresh && n->widget.scroll_is_refreshing);
             if (ptr_active) {
                 n->ptr_fade = 1.0f;
@@ -4005,7 +4231,7 @@ bool UiPipeline::has_active_animations() const noexcept {
             return true;
         }
         if (is_scrollable_kind(n->widget.kind) && !n->scroll_dragging) {
-            if (n->has_wheel_target) return true;
+            if (n->has_wheel_target || n->has_wheel_target_x || std::abs(n->scroll_velocity_x) > 6.0f) return true;
             const bool ptr_active = (!n->widget.scroll_horizontal && n->widget.on_refresh && n->widget.scroll_is_refreshing);
             if (ptr_active || n->ptr_fade > 0.01f) {
                 return true;

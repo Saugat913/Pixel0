@@ -139,6 +139,23 @@ struct SliverGeometry {
     bool visible = true;
 };
 
+struct ChildVicinity {
+    size_t x_index = 0; // Column index
+    size_t y_index = 0; // Row index
+
+    constexpr bool operator==(const ChildVicinity&) const noexcept = default;
+};
+
+struct TwoDimensionalViewportGeometry {
+    SliverGeometry horizontal{};
+    SliverGeometry vertical{};
+    size_t first_visible_row = 0;
+    size_t visible_row_count = 0;
+    size_t first_visible_col = 0;
+    size_t visible_col_count = 0;
+    size_t materialized_cell_count = 0;
+};
+
 // Granular Invalidation Flags (SRS 3.4)
 enum DirtyFlags : uint8_t {
     DirtyNone           = 0,
