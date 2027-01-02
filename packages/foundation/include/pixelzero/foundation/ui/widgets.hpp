@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -52,6 +53,12 @@ enum class WidgetKind : uint8_t {
     Slider,
     ListView,
     ScrollView,
+    CustomScrollView,
+    SliverToBoxAdapter,
+    SliverList,
+    SliverGrid,
+    SliverPersistentHeader,
+    SliverFillRemaining,
     TabBar,
     Dialog,
     BottomSheet,
@@ -74,6 +81,24 @@ enum class TextOverflow : uint8_t {
     Wrap = 0,     // Default: break lines at word boundaries to stay strictly within bounds!
     Ellipsis,     // Truncate last line with "..." when exceeding max_lines / width
     Clip          // Clip cleanly at bounds
+};
+
+struct Widget;
+
+struct SliverSpec {
+    float item_extent = 0.0f;           // Fixed main-axis extent per item (0 = measure children)
+    float min_extent = 0.0f;            // SliverPersistentHeader collapsed extent
+    float max_extent = 0.0f;            // SliverPersistentHeader expanded extent
+    bool pinned = false;                // Stays pinned at viewport leading edge
+    bool floating = false;              // Reappears immediately on reverse scroll
+    uint32_t cross_axis_count = 2;      // SliverGrid column/row count
+    float main_axis_spacing = 8.0f;     // SliverGrid main-axis gap
+    float cross_axis_spacing = 8.0f;    // SliverGrid cross-axis gap
+    float child_aspect_ratio = 1.0f;    // SliverGrid width/height ratio when item_extent == 0
+    float cache_extent = 250.0f;        // CustomScrollView pre-layout cache margin
+    size_t item_count = 0;              // Lazy builder item count (SliverList / SliverGrid)
+    std::function<Widget(size_t index)> item_builder{};
+    std::function<Widget(float shrink_offset, bool overlaps_content)> header_builder{};
 };
 
 struct Widget {
@@ -153,6 +178,7 @@ struct Widget {
     GestureCallbacks gestures{};
     std::function<void(size_t)> on_slide_select{};
     std::function<void()> on_sheet_dismiss{};
+    std::shared_ptr<SliverSpec> sliver{};  // Present only on CustomScrollView & Sliver* widgets
     std::function<void(size_t)> on_drag_start{};
     std::function<void(size_t, size_t)> on_drag_end{};
     std::function<void(size_t, size_t)> on_reorder{};
@@ -1182,6 +1208,138 @@ inline Widget Hero(std::string tag, Widget child) {
     return child;
 }
 
+// --- Sliver Protocol Widgets (CustomScrollView, SliverList, SliverGrid, SliverPersistentHeader, etc.) ---
+
+struct CustomScrollViewProps {
+    std::string key{};
+    float scroll_offset = 0.0f;
+    float cache_extent = 250.0f;
+    bool horizontal = false;
+    bool is_refreshing = false;
+    EdgeInsets padding{};
+    std::vector<Widget> slivers{};
+    std::function<void(float)> on_scroll{};
+    std::function<void()> on_refresh{};
+};
+
+inline Widget CustomScrollView(CustomScrollViewProps p) {
+    auto spec = std::make_shared<SliverSpec>();
+    spec->cache_extent = p.cache_extent;
+    GestureCallbacks g{};
+    g.on_scroll = std::move(p.on_scroll);
+    return Widget{
+        .kind = WidgetKind::CustomScrollView,
+        .key = std::move(p.key),
+        .padding = p.padding,
+        .scroll_offset = p.scroll_offset,
+        .scroll_horizontal = p.horizontal,
+        .scroll_is_refreshing = p.is_refreshing,
+        .on_refresh = std::move(p.on_refresh),
+        .gestures = std::move(g),
+        .sliver = std::move(spec),
+        .children = std::move(p.slivers)
+    };
+}
+
+inline Widget SliverToBoxAdapter(Widget child, std::string key = {}) {
+    return Widget{
+        .kind = WidgetKind::SliverToBoxAdapter,
+        .key = std::move(key),
+        .sliver = std::make_shared<SliverSpec>(),
+        .children = {std::move(child)}
+    };
+}
+
+struct SliverListProps {
+    std::string key{};
+    float item_extent = 0.0f;        // Fixed main-axis extent (recommended for lazy item_builder)
+    float gap = 0.0f;
+    size_t item_count = 0;           // Lazy virtualization count (used when item_builder is set)
+    std::function<Widget(size_t index)> item_builder{};
+    std::vector<Widget> children{};  // Explicit children (used when item_builder is empty)
+};
+
+inline Widget SliverList(SliverListProps p) {
+    auto spec = std::make_shared<SliverSpec>();
+    spec->item_extent = p.item_extent;
+    spec->item_count = p.item_count;
+    spec->item_builder = std::move(p.item_builder);
+    return Widget{
+        .kind = WidgetKind::SliverList,
+        .key = std::move(p.key),
+        .gap = p.gap,
+        .sliver = std::move(spec),
+        .children = std::move(p.children)
+    };
+}
+
+struct SliverGridProps {
+    std::string key{};
+    uint32_t cross_axis_count = 2;
+    float main_axis_spacing = 8.0f;
+    float cross_axis_spacing = 8.0f;
+    float child_aspect_ratio = 1.0f;
+    float item_extent = 0.0f;        // Optional fixed main-axis extent overriding child_aspect_ratio
+    size_t item_count = 0;           // Lazy virtualization count (used when item_builder is set)
+    std::function<Widget(size_t index)> item_builder{};
+    std::vector<Widget> children{};  // Explicit children (used when item_builder is empty)
+};
+
+inline Widget SliverGrid(SliverGridProps p) {
+    auto spec = std::make_shared<SliverSpec>();
+    spec->cross_axis_count = std::max<uint32_t>(1, p.cross_axis_count);
+    spec->main_axis_spacing = p.main_axis_spacing;
+    spec->cross_axis_spacing = p.cross_axis_spacing;
+    spec->child_aspect_ratio = p.child_aspect_ratio;
+    spec->item_extent = p.item_extent;
+    spec->item_count = p.item_count;
+    spec->item_builder = std::move(p.item_builder);
+    return Widget{
+        .kind = WidgetKind::SliverGrid,
+        .key = std::move(p.key),
+        .sliver = std::move(spec),
+        .children = std::move(p.children)
+    };
+}
+
+struct SliverPersistentHeaderProps {
+    std::string key{};
+    float min_extent = 56.0f;
+    float max_extent = 140.0f;
+    bool pinned = true;
+    bool floating = false;
+    std::optional<Widget> child{};
+    std::function<Widget(float shrink_offset, bool overlaps_content)> builder{};
+};
+
+inline Widget SliverPersistentHeader(SliverPersistentHeaderProps p) {
+    auto spec = std::make_shared<SliverSpec>();
+    spec->min_extent = p.min_extent;
+    spec->max_extent = std::max(p.min_extent, p.max_extent);
+    spec->pinned = p.pinned;
+    spec->floating = p.floating;
+    spec->header_builder = std::move(p.builder);
+    std::vector<Widget> kids;
+    if (p.child.has_value()) {
+        kids.push_back(std::move(*p.child));
+    }
+    return Widget{
+        .kind = WidgetKind::SliverPersistentHeader,
+        .key = std::move(p.key),
+        .sliver = std::move(spec),
+        .children = std::move(kids)
+    };
+}
+
+inline Widget SliverFillRemaining(Widget child, std::string key = {}) {
+    return Widget{
+        .kind = WidgetKind::SliverFillRemaining,
+        .key = std::move(key),
+        .sliver = std::make_shared<SliverSpec>(),
+        .children = {std::move(child)}
+    };
+}
+
 // --- Persistent Element + Layout/Render Node + Granular Invalidation Pipeline ---
 
 struct ElementNode {
@@ -1245,6 +1403,11 @@ struct ElementNode {
     bool hero_has_last = false;
     // Live DraggableList per-item smooth Y displacement spring
     SpringSimulation reorder_offset_spring{0.0f, 0.0f, 0.0f, 420.0f, 32.0f};
+    // Sliver Protocol layout outputs (populated for Sliver* nodes inside CustomScrollView)
+    SliverConstraints last_sliver_constraints{};
+    SliverGeometry sliver_geometry{};
+    size_t sliver_materialized_first = 0;
+    size_t sliver_materialized_count = 0;
 };
 
 struct PipelineFrameMetrics {
@@ -1295,6 +1458,7 @@ private:
     void update_reorder_drag_targets();
     void register_animated_candidate(ElementId id);
     Size layout_node(ElementId id, BoxConstraints constraints, Vec2 origin);
+    SliverGeometry layout_sliver(ElementId id, const SliverConstraints& sc, Vec2 viewport_origin, float paint_cursor);
     void paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_depth, std::optional<Rect> active_clip, float inherited_opacity = 1.0f);
     void collect_hit_chain(ElementId id, float px, float py, std::vector<GestureArena::Competitor>& out);
 

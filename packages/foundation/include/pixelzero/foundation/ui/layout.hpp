@@ -96,6 +96,38 @@ struct BoxConstraints {
     constexpr bool operator==(const BoxConstraints&) const noexcept = default;
 };
 
+// Sliver Protocol: lazy, scroll-driven linear layout geometry (RenderSliver equivalent)
+enum class ScrollAxis : uint8_t {
+    Vertical = 0,
+    Horizontal
+};
+
+struct SliverConstraints {
+    ScrollAxis axis = ScrollAxis::Vertical;
+    float scroll_offset = 0.0f;           // Pixels of this sliver scrolled past leading viewport edge
+    float preceding_scroll_extent = 0.0f; // Cumulative scroll_extent of all preceding slivers
+    float overlap = 0.0f;                 // Overlap from preceding pinned/floating slivers
+    float remaining_paint_extent = 0.0f;  // Remaining visible viewport extent for this sliver
+    float cross_axis_extent = 0.0f;       // Viewport cross-axis extent
+    float viewport_main_axis_extent = 0.0f;
+    float cache_extent = 250.0f;          // Pre-layout cache margin beyond visible viewport
+};
+
+struct SliverGeometry {
+    float scroll_extent = 0.0f;           // Total scrollable extent of this sliver
+    float paint_extent = 0.0f;            // Visible painted extent within viewport
+    float paint_origin = 0.0f;            // Offset from nominal paint cursor
+    float layout_extent = 0.0f;           // Extent consumed for advancing subsequent slivers
+    float max_paint_extent = 0.0f;        // Maximum possible painted extent
+    float cache_extent = 0.0f;            // Cache extent consumed
+    float scroll_offset_correction = 0.0f;
+    float first_progress = 0.0f;          // [0..1] fraction scrolled past leading edge (e.g. header collapse)
+    size_t first_visible_index = 0;       // First child index visible in viewport
+    size_t visible_count = 0;             // Count of children visible in viewport
+    bool has_visual_overflow = false;
+    bool visible = true;
+};
+
 // Granular Invalidation Flags (SRS 3.4)
 enum DirtyFlags : uint8_t {
     DirtyNone           = 0,

@@ -56,6 +56,18 @@ void UiPipeline::mount_or_update(const Widget& root_widget) {
     root_ = reconcile(root_, ElementId{}, root_widget);
 }
 
+static inline bool is_scrollable_kind(WidgetKind k) noexcept {
+    return k == WidgetKind::ScrollView || k == WidgetKind::ListView || k == WidgetKind::CustomScrollView;
+}
+
+static inline bool is_sliver_kind(WidgetKind k) noexcept {
+    return k == WidgetKind::SliverToBoxAdapter ||
+           k == WidgetKind::SliverList ||
+           k == WidgetKind::SliverGrid ||
+           k == WidgetKind::SliverPersistentHeader ||
+           k == WidgetKind::SliverFillRemaining;
+}
+
 ElementId UiPipeline::reconcile(ElementId existing, ElementId parent, const Widget& w) {
     auto remove_subtree = [&](ElementId root_id) {
         std::vector<ElementId> stack;
@@ -65,7 +77,7 @@ ElementId UiPipeline::reconcile(ElementId existing, ElementId parent, const Widg
             stack.pop_back();
             if (auto res = elements_.get(cur); res.has_value()) {
                 auto* n = res.value();
-                if ((n->widget.kind == WidgetKind::ScrollView || n->widget.kind == WidgetKind::ListView) && !n->widget.key.empty()) {
+                if (is_scrollable_kind(n->widget.kind) && !n->widget.key.empty()) {
                     if (persisted_scroll_offsets_.size() >= 64 && !persisted_scroll_offsets_.count(n->widget.key)) {
                         persisted_scroll_offsets_.erase(persisted_scroll_offsets_.begin());
                     }
@@ -94,7 +106,7 @@ ElementId UiPipeline::reconcile(ElementId existing, ElementId parent, const Widg
         node.parent = parent;
         node.widget = w;
         node.dirty = DirtyAll;
-        if ((w.kind == WidgetKind::ScrollView || w.kind == WidgetKind::ListView) && !w.key.empty()) {
+        if (is_scrollable_kind(w.kind) && !w.key.empty()) {
             if (auto it = persisted_scroll_offsets_.find(w.key); it != persisted_scroll_offsets_.end()) {
                 node.live_scroll_offset = it->second;
             }
@@ -124,7 +136,7 @@ ElementId UiPipeline::reconcile(ElementId existing, ElementId parent, const Widg
     }
     if (w.animate_opacity || w.icon_spin || w.draggable_sheet || !w.hero_tag.empty() ||
         w.reorderable_list || w.draggable_list_item ||
-        w.kind == WidgetKind::ScrollView || w.kind == WidgetKind::ListView ||
+        is_scrollable_kind(w.kind) ||
         w.kind == WidgetKind::Switch || w.sliding_indicator_count > 1 ||
         w.kind == WidgetKind::Slider ||
         w.jelly_press || w.kind == WidgetKind::Button || w.kind == WidgetKind::IconButton ||
@@ -170,6 +182,13 @@ ElementId UiPipeline::reconcile(ElementId existing, ElementId parent, const Widg
         node->widget = w;
         if (layout_changed) node->dirty |= (DirtyNeedsLayout | DirtyNeedsPaint | DirtyNeedsComposite);
         else if (paint_changed) node->dirty |= (DirtyNeedsPaint | DirtyNeedsComposite);
+    }
+
+    // Lazy builder slivers (SliverList / SliverGrid / SliverPersistentHeader with builder)
+    // defer child materialization to layout_sliver() so only the visible + cached range is built!
+    if (w.children.empty() && w.sliver && (w.sliver->item_builder || w.sliver->header_builder)) {
+        node->dirty |= (DirtyNeedsLayout | DirtyNeedsPaint | DirtyNeedsComposite);
+        return id;
     }
 
     // O(N) child reconciliation: fast unkeyed positional path (zero map/vector allocs),
@@ -703,6 +722,62 @@ Size UiPipeline::layout_node(ElementId id, BoxConstraints constraints, Vec2 orig
             break;
         }
 
+        case WidgetKind::CustomScrollView: {
+            const bool is_horiz = w.scroll_horizontal;
+            float view_w = std::isinf(constraints.max_width) ? w.width.value_or(0.0f) : constraints.max_width;
+            float view_h = std::isinf(constraints.max_height) ? w.height.value_or(0.0f) : constraints.max_height;
+            final_size = constraints.constrain({w.width.value_or(view_w), w.height.value_or(view_h)});
+
+            const float inner_w = std::max(0.0f, final_size.width - w.padding.horizontal());
+            const float inner_h = std::max(0.0f, final_size.height - w.padding.vertical());
+            const float view_main = is_horiz ? inner_w : inner_h;
+            const float cross_ext = is_horiz ? inner_h : inner_w;
+            const float cache_ext = (w.sliver && w.sliver->cache_extent >= 0.0f) ? w.sliver->cache_extent : 250.0f;
+
+            if (!node->scroll_dragging && std::abs(node->scroll_velocity) < 1.0f &&
+                w.scroll_offset != 0.0f && node->live_scroll_offset == 0.0f) {
+                node->live_scroll_offset = w.scroll_offset;
+            }
+            const float eff_scroll = node->live_scroll_offset;
+            const float pad_main = is_horiz ? w.padding.horizontal() : w.padding.vertical();
+
+            const Vec2 vp_origin{origin.x + w.padding.left, origin.y + w.padding.top};
+            const float view_start = is_horiz ? vp_origin.x : vp_origin.y;
+            float preceding_scroll = 0.0f;
+            float paint_cursor = view_start;
+            float max_pinned_overlap = 0.0f;
+
+            // Snapshot children IDs before layout_sliver(), which may lazily reconcile new elements into SlotMap
+            const std::vector<ElementId> sliver_children = node->children;
+            for (size_t i = 0; i < sliver_children.size(); ++i) {
+                ElementId cid = sliver_children[i];
+                const float rem_paint = std::max(0.0f, view_main - (paint_cursor - view_start));
+                SliverConstraints sc{};
+                sc.axis = is_horiz ? ScrollAxis::Horizontal : ScrollAxis::Vertical;
+                sc.scroll_offset = std::max(0.0f, eff_scroll - preceding_scroll);
+                sc.preceding_scroll_extent = preceding_scroll;
+                sc.overlap = max_pinned_overlap;
+                sc.remaining_paint_extent = rem_paint;
+                sc.cross_axis_extent = cross_ext;
+                sc.viewport_main_axis_extent = view_main;
+                sc.cache_extent = cache_ext;
+
+                SliverGeometry geom = layout_sliver(cid, sc, vp_origin, paint_cursor);
+                preceding_scroll += geom.scroll_extent;
+                paint_cursor += geom.layout_extent;
+                if (auto cres = elements_.get(cid); cres.has_value()) {
+                    const auto& cw = cres.value()->widget;
+                    if (cw.kind == WidgetKind::SliverPersistentHeader && cw.sliver && cw.sliver->pinned) {
+                        max_pinned_overlap = std::max(max_pinned_overlap, geom.paint_extent);
+                    }
+                }
+            }
+
+            node = elements_.get(id).value();
+            node->max_scroll_extent = std::max(0.0f, preceding_scroll + pad_main - (is_horiz ? final_size.width : final_size.height));
+            break;
+        }
+
         case WidgetKind::Stack: {
             float max_w = std::isinf(constraints.max_width) ? 0.0f : constraints.max_width;
             float max_h = std::isinf(constraints.max_height) ? 0.0f : constraints.max_height;
@@ -828,6 +903,375 @@ Size UiPipeline::layout_node(ElementId id, BoxConstraints constraints, Vec2 orig
     node->layout_rect = Rect{origin.x, origin.y, final_size.width, final_size.height};
     node->dirty &= static_cast<uint8_t>(~DirtyNeedsLayout);
     return final_size;
+}
+
+SliverGeometry UiPipeline::layout_sliver(ElementId id,
+                                         const SliverConstraints& sc,
+                                         Vec2 viewport_origin,
+                                         float paint_cursor) {
+    SliverGeometry geom{};
+    auto res = elements_.get(id);
+    if (!res.has_value()) return geom;
+
+    ElementNode* node = res.value();
+    const bool is_horiz = (sc.axis == ScrollAxis::Horizontal);
+    const float view_start = is_horiz ? viewport_origin.x : viewport_origin.y;
+    const float cross_ext = std::max(0.0f, sc.cross_axis_extent);
+    const WidgetKind kind = node->widget.kind;
+    const auto spec = node->widget.sliver;
+    const float gap = node->widget.gap;
+
+    auto remove_subtree_ids = [&](const std::vector<ElementId>& ids) {
+        std::vector<ElementId> st = ids;
+        while (!st.empty()) {
+            ElementId cur = st.back();
+            st.pop_back();
+            if (auto r = elements_.get(cur); r.has_value()) {
+                for (ElementId c : r.value()->children) {
+                    if (c.is_valid()) st.push_back(c);
+                }
+                elements_.remove(cur);
+            }
+        }
+    };
+
+    ++last_metrics_.nodes_laid_out;
+    ++node->layout_count;
+    node->last_sliver_constraints = sc;
+
+    if (kind == WidgetKind::SliverToBoxAdapter || !is_sliver_kind(kind)) {
+        ElementId target_cid = (kind == WidgetKind::SliverToBoxAdapter)
+            ? (node->children.empty() ? ElementId{} : node->children[0])
+            : id;
+        if (target_cid.is_valid()) {
+            BoxConstraints cc = is_horiz
+                ? BoxConstraints{0.0f, std::numeric_limits<float>::infinity(), 0.0f, cross_ext}
+                : BoxConstraints{0.0f, cross_ext, 0.0f, std::numeric_limits<float>::infinity()};
+            const float main_pos = paint_cursor - sc.scroll_offset;
+            Vec2 child_orig = is_horiz ? Vec2{main_pos, viewport_origin.y} : Vec2{viewport_origin.x, main_pos};
+            Size cs = layout_node(target_cid, cc, child_orig);
+            const float extent = is_horiz ? cs.width : cs.height;
+            geom.scroll_extent = extent;
+            geom.max_paint_extent = extent;
+            geom.paint_extent = std::clamp(extent - sc.scroll_offset, 0.0f, sc.remaining_paint_extent);
+            geom.layout_extent = geom.paint_extent;
+            geom.cache_extent = std::clamp(extent - sc.scroll_offset, 0.0f, sc.remaining_paint_extent + sc.cache_extent);
+            geom.first_progress = (extent > 0.0f) ? std::clamp(sc.scroll_offset / extent, 0.0f, 1.0f) : 0.0f;
+            geom.visible = geom.paint_extent > 0.0f;
+            geom.first_visible_index = 0;
+            geom.visible_count = geom.visible ? 1 : 0;
+        }
+    } else if (kind == WidgetKind::SliverPersistentHeader) {
+        const float max_ext = (spec && spec->max_extent > 0.0f) ? spec->max_extent : 120.0f;
+        const float min_ext = (spec && spec->min_extent > 0.0f) ? std::min(spec->min_extent, max_ext) : std::min(56.0f, max_ext);
+        const bool pinned = spec ? spec->pinned : true;
+        const float shrink_offset = std::clamp(sc.scroll_offset, 0.0f, std::max(0.0f, max_ext - min_ext));
+        const float cur_ext = std::max(min_ext, max_ext - sc.scroll_offset);
+        const bool overlaps_content = (sc.scroll_offset > 0.5f) || (sc.overlap > 0.5f);
+
+        if (spec && spec->header_builder) {
+            Widget built = spec->header_builder(shrink_offset, overlaps_content);
+            ElementId old_child = node->children.empty() ? ElementId{} : node->children[0];
+            ElementId hdr_id = reconcile(old_child, id, built);
+            node = elements_.get(id).value();
+            if (node->children.size() > 1) {
+                std::vector<ElementId> extras(node->children.begin() + 1, node->children.end());
+                remove_subtree_ids(extras);
+                node = elements_.get(id).value();
+            }
+            node->children = {hdr_id};
+        }
+
+        geom.scroll_extent = max_ext;
+        geom.max_paint_extent = max_ext;
+        geom.first_progress = (max_ext > min_ext)
+            ? std::clamp(shrink_offset / (max_ext - min_ext), 0.0f, 1.0f)
+            : (max_ext > 0.0f ? std::clamp(sc.scroll_offset / max_ext, 0.0f, 1.0f) : 0.0f);
+
+        float main_pos = paint_cursor - sc.scroll_offset;
+        if (pinned) {
+            geom.paint_extent = std::min(cur_ext, sc.viewport_main_axis_extent);
+            geom.layout_extent = std::clamp(max_ext - sc.scroll_offset, min_ext, geom.paint_extent);
+            main_pos = std::max(view_start, paint_cursor - sc.scroll_offset);
+        } else {
+            geom.paint_extent = std::clamp(max_ext - sc.scroll_offset, 0.0f, sc.remaining_paint_extent);
+            geom.layout_extent = geom.paint_extent;
+        }
+        geom.cache_extent = geom.paint_extent;
+        geom.visible = geom.paint_extent > 0.0f;
+        geom.first_visible_index = 0;
+        geom.visible_count = geom.visible ? 1 : 0;
+
+        if (!node->children.empty()) {
+            const float lay_ext = pinned ? cur_ext : max_ext;
+            BoxConstraints hc = is_horiz
+                ? BoxConstraints::tight(lay_ext, cross_ext)
+                : BoxConstraints::tight(cross_ext, lay_ext);
+            Vec2 horig = is_horiz ? Vec2{main_pos, viewport_origin.y} : Vec2{viewport_origin.x, main_pos};
+            layout_node(node->children[0], hc, horig);
+            node = elements_.get(id).value();
+        }
+    } else if (kind == WidgetKind::SliverList) {
+        if (spec && spec->item_builder && spec->item_count > 0) {
+            const size_t total = spec->item_count;
+            const float item_ext = (spec->item_extent > 0.0f) ? spec->item_extent : 56.0f;
+            const float stride = item_ext + gap;
+            const float total_ext = static_cast<float>(total) * item_ext +
+                                    static_cast<float>(total > 1 ? total - 1 : 0) * gap;
+
+            const float vis_start = sc.scroll_offset;
+            const float vis_end = sc.scroll_offset + sc.remaining_paint_extent;
+            const float cache_start = std::max(0.0f, vis_start - sc.cache_extent);
+            const float cache_end = std::min(total_ext, vis_end + sc.cache_extent);
+
+            size_t first_mat = 0;
+            size_t last_mat = 0;
+            bool any_mat = (cache_end > cache_start && stride > 0.0f);
+            if (any_mat) {
+                first_mat = static_cast<size_t>(std::floor(cache_start / stride));
+                last_mat = std::min(total - 1, static_cast<size_t>(std::floor(cache_end / stride)));
+                if (first_mat > last_mat) any_mat = false;
+            }
+
+            std::vector<ElementId> old_kids = std::move(node->children);
+            std::vector<ElementId> new_kids;
+            if (any_mat) {
+                const size_t mat_count = last_mat - first_mat + 1;
+                new_kids.reserve(mat_count);
+                for (size_t i = 0; i < mat_count; ++i) {
+                    const size_t item_idx = first_mat + i;
+                    Widget built = spec->item_builder(item_idx);
+                    if (built.key.empty()) {
+                        built.key = (node->widget.key.empty() ? "sliver_item_" : (node->widget.key + "_")) + std::to_string(item_idx);
+                    }
+                    ElementId match = (i < old_kids.size()) ? old_kids[i] : ElementId{};
+                    ElementId cid = reconcile(match, id, built);
+                    node = elements_.get(id).value();
+                    new_kids.push_back(cid);
+                }
+                if (old_kids.size() > mat_count) {
+                    std::vector<ElementId> extras(old_kids.begin() + static_cast<std::ptrdiff_t>(mat_count), old_kids.end());
+                    remove_subtree_ids(extras);
+                    node = elements_.get(id).value();
+                }
+                node->sliver_materialized_first = first_mat;
+                node->sliver_materialized_count = mat_count;
+
+                for (size_t i = 0; i < mat_count; ++i) {
+                    const size_t item_idx = first_mat + i;
+                    const float item_main = paint_cursor + static_cast<float>(item_idx) * stride - sc.scroll_offset;
+                    BoxConstraints ic = is_horiz
+                        ? BoxConstraints::tight(item_ext, cross_ext)
+                        : BoxConstraints::tight(cross_ext, item_ext);
+                    Vec2 iorig = is_horiz ? Vec2{item_main, viewport_origin.y} : Vec2{viewport_origin.x, item_main};
+                    layout_node(new_kids[i], ic, iorig);
+                    node = elements_.get(id).value();
+                }
+            } else {
+                remove_subtree_ids(old_kids);
+                node = elements_.get(id).value();
+                node->sliver_materialized_first = 0;
+                node->sliver_materialized_count = 0;
+            }
+            node->children = std::move(new_kids);
+
+            geom.scroll_extent = total_ext;
+            geom.max_paint_extent = total_ext;
+            geom.paint_extent = std::clamp(total_ext - sc.scroll_offset, 0.0f, sc.remaining_paint_extent);
+            geom.layout_extent = geom.paint_extent;
+            geom.cache_extent = std::clamp(total_ext - sc.scroll_offset, 0.0f, sc.remaining_paint_extent + sc.cache_extent);
+            geom.first_progress = (total_ext > 0.0f) ? std::clamp(sc.scroll_offset / total_ext, 0.0f, 1.0f) : 0.0f;
+            geom.visible = geom.paint_extent > 0.0f;
+            if (geom.visible && stride > 0.0f) {
+                const size_t fv = std::min(total - 1, static_cast<size_t>(std::floor(vis_start / stride)));
+                const size_t lv = std::min(total - 1, static_cast<size_t>(std::floor(std::max(vis_start, vis_end - 0.5f) / stride)));
+                geom.first_visible_index = fv;
+                geom.visible_count = (lv >= fv) ? (lv - fv + 1) : 0;
+            }
+        } else {
+            // Explicit children mode
+            float accum = 0.0f;
+            bool found_vis = false;
+            size_t first_vis = 0;
+            size_t vis_cnt = 0;
+            for (size_t i = 0; i < node->children.size(); ++i) {
+                if (i > 0) accum += gap;
+                const float item_main = paint_cursor + accum - sc.scroll_offset;
+                BoxConstraints ic = (spec && spec->item_extent > 0.0f)
+                    ? (is_horiz ? BoxConstraints::tight(spec->item_extent, cross_ext)
+                                : BoxConstraints::tight(cross_ext, spec->item_extent))
+                    : (is_horiz ? BoxConstraints{0.0f, std::numeric_limits<float>::infinity(), 0.0f, cross_ext}
+                                : BoxConstraints{0.0f, cross_ext, 0.0f, std::numeric_limits<float>::infinity()});
+                Vec2 iorig = is_horiz ? Vec2{item_main, viewport_origin.y} : Vec2{viewport_origin.x, item_main};
+                Size cs = layout_node(node->children[i], ic, iorig);
+                node = elements_.get(id).value();
+                const float ext = is_horiz ? cs.width : cs.height;
+                const float item_end = accum + ext;
+                if (item_end > sc.scroll_offset && accum < sc.scroll_offset + sc.remaining_paint_extent) {
+                    if (!found_vis) { first_vis = i; found_vis = true; }
+                    ++vis_cnt;
+                }
+                accum += ext;
+            }
+            geom.scroll_extent = accum;
+            geom.max_paint_extent = accum;
+            geom.paint_extent = std::clamp(accum - sc.scroll_offset, 0.0f, sc.remaining_paint_extent);
+            geom.layout_extent = geom.paint_extent;
+            geom.cache_extent = std::clamp(accum - sc.scroll_offset, 0.0f, sc.remaining_paint_extent + sc.cache_extent);
+            geom.first_progress = (accum > 0.0f) ? std::clamp(sc.scroll_offset / accum, 0.0f, 1.0f) : 0.0f;
+            geom.visible = geom.paint_extent > 0.0f;
+            geom.first_visible_index = first_vis;
+            geom.visible_count = vis_cnt;
+        }
+    } else if (kind == WidgetKind::SliverGrid) {
+        const uint32_t cols = (spec && spec->cross_axis_count > 0) ? spec->cross_axis_count : 2;
+        const float main_sp = spec ? spec->main_axis_spacing : 8.0f;
+        const float cross_sp = spec ? spec->cross_axis_spacing : 8.0f;
+        const float aspect = (spec && spec->child_aspect_ratio > 0.05f) ? spec->child_aspect_ratio : 1.0f;
+        const float cell_cross = std::max(1.0f, (cross_ext - static_cast<float>(cols - 1) * cross_sp) / static_cast<float>(cols));
+        const float cell_main = (spec && spec->item_extent > 0.0f)
+            ? spec->item_extent
+            : (is_horiz ? (cell_cross * aspect) : (cell_cross / aspect));
+        const float row_stride = cell_main + main_sp;
+
+        const bool lazy = (spec && spec->item_builder && spec->item_count > 0);
+        const size_t total = lazy ? spec->item_count : node->children.size();
+        const size_t num_rows = (total + cols - 1) / cols;
+        const float total_ext = (num_rows > 0)
+            ? (static_cast<float>(num_rows) * cell_main + static_cast<float>(num_rows > 1 ? num_rows - 1 : 0) * main_sp)
+            : 0.0f;
+
+        if (lazy) {
+            const float vis_start = sc.scroll_offset;
+            const float vis_end = sc.scroll_offset + sc.remaining_paint_extent;
+            const float cache_start = std::max(0.0f, vis_start - sc.cache_extent);
+            const float cache_end = std::min(total_ext, vis_end + sc.cache_extent);
+
+            size_t first_row = 0;
+            size_t last_row = 0;
+            bool any_mat = (num_rows > 0 && cache_end > cache_start && row_stride > 0.0f);
+            if (any_mat) {
+                first_row = static_cast<size_t>(std::floor(cache_start / row_stride));
+                last_row = std::min(num_rows - 1, static_cast<size_t>(std::floor(cache_end / row_stride)));
+                if (first_row > last_row) any_mat = false;
+            }
+
+            std::vector<ElementId> old_kids = std::move(node->children);
+            std::vector<ElementId> new_kids;
+            if (any_mat) {
+                const size_t first_idx = first_row * cols;
+                const size_t last_idx = std::min(total - 1, (last_row + 1) * cols - 1);
+                const size_t mat_count = last_idx - first_idx + 1;
+                new_kids.reserve(mat_count);
+                for (size_t i = 0; i < mat_count; ++i) {
+                    const size_t item_idx = first_idx + i;
+                    Widget built = spec->item_builder(item_idx);
+                    if (built.key.empty()) {
+                        built.key = (node->widget.key.empty() ? "sliver_grid_" : (node->widget.key + "_")) + std::to_string(item_idx);
+                    }
+                    ElementId match = (i < old_kids.size()) ? old_kids[i] : ElementId{};
+                    ElementId cid = reconcile(match, id, built);
+                    node = elements_.get(id).value();
+                    new_kids.push_back(cid);
+                }
+                if (old_kids.size() > mat_count) {
+                    std::vector<ElementId> extras(old_kids.begin() + static_cast<std::ptrdiff_t>(mat_count), old_kids.end());
+                    remove_subtree_ids(extras);
+                    node = elements_.get(id).value();
+                }
+                node->sliver_materialized_first = first_idx;
+                node->sliver_materialized_count = mat_count;
+
+                for (size_t i = 0; i < mat_count; ++i) {
+                    const size_t item_idx = first_idx + i;
+                    const size_t row = item_idx / cols;
+                    const size_t col = item_idx % cols;
+                    const float main_pos = paint_cursor + static_cast<float>(row) * row_stride - sc.scroll_offset;
+                    const float cross_pos = static_cast<float>(col) * (cell_cross + cross_sp);
+                    BoxConstraints ic = is_horiz
+                        ? BoxConstraints::tight(cell_main, cell_cross)
+                        : BoxConstraints::tight(cell_cross, cell_main);
+                    Vec2 iorig = is_horiz
+                        ? Vec2{main_pos, viewport_origin.y + cross_pos}
+                        : Vec2{viewport_origin.x + cross_pos, main_pos};
+                    layout_node(new_kids[i], ic, iorig);
+                    node = elements_.get(id).value();
+                }
+            } else {
+                remove_subtree_ids(old_kids);
+                node = elements_.get(id).value();
+                node->sliver_materialized_first = 0;
+                node->sliver_materialized_count = 0;
+            }
+            node->children = std::move(new_kids);
+        } else {
+            for (size_t i = 0; i < node->children.size(); ++i) {
+                const size_t row = i / cols;
+                const size_t col = i % cols;
+                const float main_pos = paint_cursor + static_cast<float>(row) * row_stride - sc.scroll_offset;
+                const float cross_pos = static_cast<float>(col) * (cell_cross + cross_sp);
+                BoxConstraints ic = is_horiz
+                    ? BoxConstraints::tight(cell_main, cell_cross)
+                    : BoxConstraints::tight(cell_cross, cell_main);
+                Vec2 iorig = is_horiz
+                    ? Vec2{main_pos, viewport_origin.y + cross_pos}
+                    : Vec2{viewport_origin.x + cross_pos, main_pos};
+                layout_node(node->children[i], ic, iorig);
+                node = elements_.get(id).value();
+            }
+        }
+
+        geom.scroll_extent = total_ext;
+        geom.max_paint_extent = total_ext;
+        geom.paint_extent = std::clamp(total_ext - sc.scroll_offset, 0.0f, sc.remaining_paint_extent);
+        geom.layout_extent = geom.paint_extent;
+        geom.cache_extent = std::clamp(total_ext - sc.scroll_offset, 0.0f, sc.remaining_paint_extent + sc.cache_extent);
+        geom.first_progress = (total_ext > 0.0f) ? std::clamp(sc.scroll_offset / total_ext, 0.0f, 1.0f) : 0.0f;
+        geom.visible = geom.paint_extent > 0.0f;
+        if (geom.visible && total > 0 && row_stride > 0.0f) {
+            const size_t fv_row = std::min(num_rows - 1, static_cast<size_t>(std::floor(sc.scroll_offset / row_stride)));
+            const size_t lv_row = std::min(num_rows - 1, static_cast<size_t>(std::floor(std::max(sc.scroll_offset, sc.scroll_offset + sc.remaining_paint_extent - 0.5f) / row_stride)));
+            geom.first_visible_index = fv_row * cols;
+            const size_t last_vis_idx = std::min(total - 1, (lv_row + 1) * cols - 1);
+            geom.visible_count = (last_vis_idx >= geom.first_visible_index) ? (last_vis_idx - geom.first_visible_index + 1) : 0;
+        }
+    } else if (kind == WidgetKind::SliverFillRemaining) {
+        const float remaining = std::max(0.0f, sc.viewport_main_axis_extent - (paint_cursor - view_start));
+        float extent = remaining;
+        if (!node->children.empty()) {
+            const float main_pos = paint_cursor - sc.scroll_offset;
+            BoxConstraints fc = is_horiz
+                ? BoxConstraints{remaining, std::max(remaining, sc.viewport_main_axis_extent), 0.0f, cross_ext}
+                : BoxConstraints{0.0f, cross_ext, remaining, std::max(remaining, sc.viewport_main_axis_extent)};
+            Vec2 forig = is_horiz ? Vec2{main_pos, viewport_origin.y} : Vec2{viewport_origin.x, main_pos};
+            Size cs = layout_node(node->children[0], fc, forig);
+            node = elements_.get(id).value();
+            extent = std::max(remaining, is_horiz ? cs.width : cs.height);
+        }
+        geom.scroll_extent = extent;
+        geom.max_paint_extent = extent;
+        geom.paint_extent = std::clamp(extent - sc.scroll_offset, 0.0f, sc.remaining_paint_extent);
+        geom.layout_extent = geom.paint_extent;
+        geom.cache_extent = geom.paint_extent;
+        geom.visible = geom.paint_extent > 0.0f;
+        geom.first_visible_index = 0;
+        geom.visible_count = geom.visible ? 1 : 0;
+    }
+
+    node = elements_.get(id).value();
+    node->sliver_geometry = geom;
+    if (geom.visible) {
+        const float p_start = (kind == WidgetKind::SliverPersistentHeader && spec && spec->pinned)
+            ? std::max(view_start, paint_cursor - sc.scroll_offset)
+            : paint_cursor;
+        node->layout_rect = is_horiz
+            ? Rect{p_start, viewport_origin.y, geom.paint_extent, cross_ext}
+            : Rect{viewport_origin.x, p_start, cross_ext, geom.paint_extent};
+    } else {
+        node->layout_rect = Rect{viewport_origin.x, viewport_origin.y - 10000.0f, 0.0f, 0.0f};
+    }
+    node->dirty &= static_cast<uint8_t>(~DirtyNeedsLayout);
+    return geom;
 }
 
 void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_depth, std::optional<Rect> active_clip, float inherited_opacity) {
@@ -1610,7 +2054,7 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
 
     node->dirty &= static_cast<uint8_t>(~(DirtyNeedsPaint | DirtyNeedsComposite));
 
-    const bool clip_children = (w.kind == WidgetKind::ScrollView || w.kind == WidgetKind::ListView);
+    const bool clip_children = is_scrollable_kind(w.kind);
     std::optional<Rect> child_clip = active_clip;
     if (clip_children) {
         snap.commands.push_back(DrawCommand{.type = DrawCommandType::PushClip, .bounds = node->layout_rect});
@@ -1696,6 +2140,28 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
             });
             paint_node(active_reorder_item_id_, snap, next_glass_depth, child_clip, eff_opacity);
         }
+    } else if (w.kind == WidgetKind::CustomScrollView) {
+        // Paint non-pinned slivers first, then pinned SliverPersistentHeaders on top!
+        for (size_t ci = start_child; ci < node->children.size(); ++ci) {
+            bool is_pinned_hdr = false;
+            if (auto cres = elements_.get(node->children[ci]); cres.has_value()) {
+                const auto& cw = cres.value()->widget;
+                is_pinned_hdr = (cw.kind == WidgetKind::SliverPersistentHeader && cw.sliver && cw.sliver->pinned);
+            }
+            if (!is_pinned_hdr) {
+                paint_node(node->children[ci], snap, next_glass_depth, child_clip, eff_opacity);
+            }
+        }
+        for (size_t ci = start_child; ci < node->children.size(); ++ci) {
+            bool is_pinned_hdr = false;
+            if (auto cres = elements_.get(node->children[ci]); cres.has_value()) {
+                const auto& cw = cres.value()->widget;
+                is_pinned_hdr = (cw.kind == WidgetKind::SliverPersistentHeader && cw.sliver && cw.sliver->pinned);
+            }
+            if (is_pinned_hdr) {
+                paint_node(node->children[ci], snap, next_glass_depth, child_clip, eff_opacity);
+            }
+        }
     } else {
         for (size_t ci = start_child; ci < node->children.size(); ++ci) {
             paint_node(node->children[ci], snap, next_glass_depth, child_clip, eff_opacity);
@@ -1723,7 +2189,7 @@ void UiPipeline::paint_node(ElementId id, FrameSnapshot& snap, uint32_t glass_de
     }
 
     // Spring Pull-to-Refresh indicator: rotates proportionally while pulling, spins while fetching, fades up on done!
-    if ((w.kind == WidgetKind::ScrollView || w.kind == WidgetKind::ListView) &&
+    if (is_scrollable_kind(w.kind) &&
         !w.scroll_horizontal && w.on_refresh) {
         float pull = std::max(0.0f, -node->live_scroll_offset);
         if (pull > 1.5f || w.scroll_is_refreshing || node->ptr_fade > 0.02f) {
@@ -1821,7 +2287,7 @@ void UiPipeline::build_frame_into(uint32_t viewport_w, uint32_t viewport_h, Fram
                         auto ar = elements_.get(anc);
                         if (!ar.has_value()) break;
                         auto* sv = ar.value();
-                        if ((sv->widget.kind == WidgetKind::ScrollView || sv->widget.kind == WidgetKind::ListView) &&
+                        if (is_scrollable_kind(sv->widget.kind) &&
                             !sv->widget.scroll_horizontal) {
                             const float kb_margin = 20.0f;
                             const float vis_bottom = sv->layout_rect.bottom() - kb_margin;
@@ -2067,12 +2533,12 @@ void UiPipeline::dispatch_scroll(float x, float y, float dx, float dy) {
     };
     const bool prefer_horiz = std::abs(dx) > std::abs(dy);
     ElementId target = find_scroll([prefer_horiz](const ElementNode& n) {
-        return (n.widget.kind == WidgetKind::ScrollView || n.widget.kind == WidgetKind::ListView) &&
+        return is_scrollable_kind(n.widget.kind) &&
                n.widget.scroll_horizontal == prefer_horiz;
     });
     if (!target.is_valid()) {
         target = find_scroll([](const ElementNode& n) {
-            return (n.widget.kind == WidgetKind::ScrollView || n.widget.kind == WidgetKind::ListView);
+            return is_scrollable_kind(n.widget.kind);
         });
     }
     if (!target.is_valid()) return;
@@ -2350,7 +2816,7 @@ void UiPipeline::dispatch_pointer(const PointerEvent& ev) {
 
         // 4) Enclosing ScrollView & innermost interactive button/glass
         active_scroll_id_ = find_innermost(ev.x, ev.y, [](const ElementNode& n) {
-            return n.widget.kind == WidgetKind::ScrollView || n.widget.kind == WidgetKind::ListView;
+            return is_scrollable_kind(n.widget.kind);
         });
         if (active_sheet_id_.is_valid()) {
             ElementId shid = active_sheet_id_;
@@ -2496,7 +2962,7 @@ void UiPipeline::dispatch_pointer(const PointerEvent& ev) {
             // Disambiguate horizontal vs vertical ScrollView cleanly on drag start!
             bool horiz_gesture = std::abs(ev.x - pointer_down_x_) > std::abs(ev.y - pointer_down_y_);
             ElementId matched_scroll = find_innermost(pointer_down_x_, pointer_down_y_, [horiz_gesture](const ElementNode& n) {
-                return (n.widget.kind == WidgetKind::ScrollView || n.widget.kind == WidgetKind::ListView) &&
+                return is_scrollable_kind(n.widget.kind) &&
                        n.widget.scroll_horizontal == horiz_gesture;
             });
             if (matched_scroll.is_valid()) {
@@ -2906,7 +3372,7 @@ bool UiPipeline::step_animations(float dt_sec) {
             }
         }
 
-        if ((n->widget.kind == WidgetKind::ScrollView || n->widget.kind == WidgetKind::ListView) && !n->scroll_dragging) {
+        if (is_scrollable_kind(n->widget.kind) && !n->scroll_dragging) {
             if (n->user_scroll_hold_sec > 0.0f) {
                 n->user_scroll_hold_sec = std::max(0.0f, n->user_scroll_hold_sec - dt_sec);
             }
@@ -3017,7 +3483,7 @@ bool UiPipeline::has_active_animations() const noexcept {
         if (n->widget.icon_spin && !theme_.reduced_motion()) {
             return true;
         }
-        if ((n->widget.kind == WidgetKind::ScrollView || n->widget.kind == WidgetKind::ListView) && !n->scroll_dragging) {
+        if (is_scrollable_kind(n->widget.kind) && !n->scroll_dragging) {
             if (n->has_wheel_target) return true;
             const bool ptr_active = (!n->widget.scroll_horizontal && n->widget.on_refresh && n->widget.scroll_is_refreshing);
             if (ptr_active || n->ptr_fade > 0.01f) {

@@ -1976,4 +1976,187 @@ inline Widget FrameProfilerOverlay(FrameProfilerOverlayProps p = {}) {
     });
 }
 
+// ============================================================================
+// 8. SLIVER COMPOSITE WIDGETS (SliverAppBar & SliverTree)
+// ============================================================================
+
+struct SliverAppBarProps {
+    std::string key = "sliver_app_bar";
+    std::string title{};
+    std::string subtitle{};
+    float collapsed_height = 56.0f;
+    float expanded_height = 148.0f;
+    bool pinned = true;
+    bool floating = false;
+    bool is_dark = true;
+    AppBarBackdrop backdrop = AppBarBackdrop::Solid;
+    std::optional<Color> background_color{};
+    std::optional<Widget> leading{};
+    std::vector<Widget> actions{};
+};
+
+inline Widget SliverAppBar(SliverAppBarProps p) {
+    const float min_h = std::max(36.0f, p.collapsed_height);
+    const float max_h = std::max(min_h, p.expanded_height);
+    const float span = std::max(1.0f, max_h - min_h);
+    const auto pal = UiKitPalette::for_mode(p.is_dark);
+
+    const std::string key = p.key;
+    const std::string title = p.title;
+    const std::string subtitle = p.subtitle;
+    const bool is_dark = p.is_dark;
+    const AppBarBackdrop backdrop = p.backdrop;
+    const std::optional<Color> custom_bg = p.background_color;
+
+    return SliverPersistentHeader({
+        .key = key,
+        .min_extent = min_h,
+        .max_extent = max_h,
+        .pinned = p.pinned,
+        .floating = p.floating,
+        .builder = [=](float shrink_offset, bool overlaps_content) -> Widget {
+            const float t = std::clamp(shrink_offset / span, 0.0f, 1.0f);
+            const float cur_h = max_h - (max_h - min_h) * t;
+            const float title_sz = 26.0f - 8.0f * t;
+
+            GlassStyle g = GlassStyle::none();
+            std::optional<Color> bg = custom_bg;
+            if (!bg.has_value()) {
+                if (backdrop == AppBarBackdrop::ClearGlass) {
+                    g = GlassStyle::clear(is_dark);
+                } else if (backdrop == AppBarBackdrop::Blur) {
+                    g = GlassStyle::frosted(8.0f, is_dark);
+                } else {
+                    bg = pal.surface;
+                }
+            }
+
+            std::vector<Widget> col_kids;
+            col_kids.push_back(Text(title, {
+                .key = key + "_title",
+                .font_size = title_sz,
+                .weight = FontWeight::Bold,
+                .color = pal.label
+            }));
+            if (!subtitle.empty() && t < 0.75f) {
+                Widget sub = Text(subtitle, {
+                    .key = key + "_subtitle",
+                    .font_size = 13.0f,
+                    .color = pal.label_secondary
+                });
+                sub.opacity = std::clamp(1.0f - t * 1.4f, 0.0f, 1.0f);
+                col_kids.push_back(std::move(sub));
+            }
+
+            return Container({
+                .key = key + "_surface",
+                .height = cur_h,
+                .padding = EdgeInsets::symmetric(16.0f, 10.0f),
+                .border_width = overlaps_content ? 0.75f : 0.0f,
+                .color = bg,
+                .border_color = is_dark ? Color{255, 255, 255, 28} : Color{0, 0, 0, 18},
+                .glass = g,
+                .children = {
+                    Column({
+                        .key = key + "_content",
+                        .gap = 4.0f,
+                        .main_axis = MainAxisAlignment::End,
+                        .children = std::move(col_kids)
+                    })
+                }
+            });
+        }
+    });
+}
+
+struct SliverTreeNode {
+    std::string id{};
+    std::string label{};
+    bool expanded = false;
+    std::vector<SliverTreeNode> children{};
+};
+
+struct SliverTreeProps {
+    std::string key = "sliver_tree";
+    std::vector<SliverTreeNode> roots{};
+    float row_height = 44.0f;
+    float indent_per_level = 18.0f;
+    bool is_dark = true;
+    std::function<void(const std::string& node_id)> on_toggle{};
+    std::function<Widget(const SliverTreeNode& node, uint32_t depth)> row_builder{};
+};
+
+inline Widget SliverTree(SliverTreeProps p) {
+    struct FlatEntry {
+        SliverTreeNode node;
+        uint32_t depth = 0;
+        bool has_children = false;
+    };
+    auto flat = std::make_shared<std::vector<FlatEntry>>();
+    std::function<void(const std::vector<SliverTreeNode>&, uint32_t)> flatten =
+        [&](const std::vector<SliverTreeNode>& nodes, uint32_t depth) {
+            for (const auto& n : nodes) {
+                const bool has_kids = !n.children.empty();
+                flat->push_back(FlatEntry{
+                    .node = SliverTreeNode{.id = n.id, .label = n.label, .expanded = n.expanded},
+                    .depth = depth,
+                    .has_children = has_kids
+                });
+                if (has_kids && n.expanded) {
+                    flatten(n.children, depth + 1);
+                }
+            }
+        };
+    flatten(p.roots, 0);
+
+    const float row_h = std::max(28.0f, p.row_height);
+    const float indent = p.indent_per_level;
+    const bool is_dark = p.is_dark;
+    const auto pal = UiKitPalette::for_mode(is_dark);
+    const auto on_toggle = std::move(p.on_toggle);
+    const auto custom_builder = std::move(p.row_builder);
+    const std::string base_key = p.key;
+
+    return SliverList({
+        .key = base_key,
+        .item_extent = row_h,
+        .item_count = flat->size(),
+        .item_builder = [=](size_t idx) -> Widget {
+            const auto& e = (*flat)[idx];
+            if (custom_builder) {
+                return custom_builder(e.node, e.depth);
+            }
+            const std::string nid = e.node.id;
+            std::vector<Widget> row_kids;
+            if (e.has_children) {
+                row_kids.push_back(Icon(
+                    e.node.expanded ? Icons.chevron_down : Icons.chevron_right,
+                    {.size = 14.0f, .color = pal.label_secondary}));
+            } else {
+                row_kids.push_back(SizedBox({.width = 14.0f, .height = 14.0f}));
+            }
+            row_kids.push_back(Text(e.node.label, {
+                .font_size = 14.0f,
+                .color = pal.label
+            }));
+            Widget row_box = Container({
+                .key = base_key + "_row_" + nid,
+                .height = row_h,
+                .padding = EdgeInsets{.left = 12.0f + static_cast<float>(e.depth) * indent, .top = 0.0f, .right = 12.0f, .bottom = 0.0f},
+                .children = {
+                    Row({
+                        .gap = 8.0f,
+                        .cross_axis = CrossAxisAlignment::Center,
+                        .children = std::move(row_kids)
+                    })
+                }
+            });
+            if (on_toggle) {
+                row_box.gestures.on_tap = [on_toggle, nid]() { on_toggle(nid); };
+            }
+            return row_box;
+        }
+    });
+}
+
 } // namespace pixelzero
