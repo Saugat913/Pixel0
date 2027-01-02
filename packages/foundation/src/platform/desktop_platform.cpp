@@ -1,5 +1,6 @@
 #include "pixelzero/foundation/platform/desktop_platform.hpp"
 #include "pixelzero/foundation/platform/host_coordinator.hpp"
+#include "pixelzero/foundation/debug/profiler.hpp"
 #include "pixelzero/foundation/assets/cache_manager.hpp"
 #include "pixelzero/foundation/video/video_player.hpp"
 #include "pixelzero/foundation/platform/native_modules.hpp"
@@ -970,6 +971,34 @@ int run_desktop_app(int argc, char** argv) {
 #endif
         if (!incoming_files.empty()) {
             native::Share::dispatch_incoming_files(incoming_files);
+        }
+    }
+
+    // Parse --trace <path> / --trace=<path> (or PIXELZERO_TRACE env var) for Chrome Trace JSON export
+    struct ScopedTraceGuard {
+        bool active = false;
+        ~ScopedTraceGuard() {
+            if (active) FrameProfiler::instance().stop_trace();
+        }
+    } trace_guard;
+    {
+        std::string trace_out;
+        for (int i = 1; i < argc && argv; ++i) {
+            if (!argv[i]) continue;
+            std::string_view arg(argv[i]);
+            if (arg == "--trace" && i + 1 < argc && argv[i + 1]) {
+                trace_out = argv[++i];
+            } else if (arg.rfind("--trace=", 0) == 0 && arg.size() > 8) {
+                trace_out = std::string(arg.substr(8));
+            }
+        }
+        if (trace_out.empty()) {
+            if (const char* env_trace = std::getenv("PIXELZERO_TRACE"); env_trace && env_trace[0] != '\0') {
+                trace_out = env_trace;
+            }
+        }
+        if (!trace_out.empty()) {
+            trace_guard.active = FrameProfiler::instance().start_trace(trace_out);
         }
     }
 

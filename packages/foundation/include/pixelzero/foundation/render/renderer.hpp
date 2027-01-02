@@ -35,6 +35,8 @@ struct RenderFrameStats {
     uint32_t damage_culled_commands = 0;
     uint32_t dynamic_texture_count = 0;
     double gpu_submit_ms = 0.0;
+    double raster_ms = 0.0;
+    double present_ms = 0.0;
 };
 
 // Unified renderer contract implemented by all Pixel0 backends

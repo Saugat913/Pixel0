@@ -1,10 +1,15 @@
+#include "pixelzero/foundation/debug/profiler.hpp"
 #include "pixelzero/foundation/platform/host_coordinator.hpp"
 #include "pixelzero/foundation/render/vulkan_common.hpp"
 #include "pixelzero/foundation/ui/components.hpp"
 
 #include <cassert>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sstream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -306,12 +311,135 @@ void test_render_thread_pipelining_and_isolation() {
     assert(!coord.is_render_thread_active());
 }
 
+void test_frame_timing_observability_and_trace_export() {
+    auto& profiler = FrameProfiler::instance();
+    profiler.reset();
+    profiler.clear_timings_callbacks();
+    profiler.set_display_refresh_hz(60.0f); // 16.67ms frame budget
+
+    // 1) Verify FrameTiming duration calculations & JankSource attribution
+    FrameTiming build_jank{
+        .frame_number = 1,
+        .vsync_start_us = 1000,
+        .build_start_us = 1000,
+        .build_finish_us = 11000,
+        .paint_finish_us = 16000,   // 15ms build+paint
+        .raster_start_us = 16000,
+        .raster_finish_us = 18500,  // 2.5ms raster
+        .present_finish_us = 19500  // 1.0ms present -> 18.5ms total (> 16.67ms)
+    };
+    assert(build_jank.is_jank(16.67f));
+    assert(build_jank.jank_source(16.67f) == JankSource::Build);
+
+    FrameTiming raster_jank{
+        .frame_number = 2,
+        .vsync_start_us = 20000,
+        .build_start_us = 20000,
+        .build_finish_us = 21500,
+        .paint_finish_us = 22500,   // 2.5ms build+paint
+        .raster_start_us = 22500,
+        .raster_finish_us = 39500,  // 17.0ms raster
+        .present_finish_us = 40000  // 0.5ms present -> 20.0ms total
+    };
+    assert(raster_jank.is_jank(16.67f));
+    assert(raster_jank.jank_source(16.67f) == JankSource::Raster);
+
+    FrameTiming smooth_frame{
+        .frame_number = 3,
+        .vsync_start_us = 50000,
+        .build_start_us = 50000,
+        .build_finish_us = 51000,
+        .paint_finish_us = 52000,
+        .raster_start_us = 52000,
+        .raster_finish_us = 54000,
+        .present_finish_us = 54500  // 4.5ms total
+    };
+    assert(!smooth_frame.is_jank(16.67f));
+    assert(smooth_frame.jank_source(16.67f) == JankSource::None);
+
+    // 2) Verify HostCoordinator funnels FrameTiming into FrameProfiler + callback + --trace JSON
+    const auto trace_path = (std::filesystem::temp_directory_path() / "pixelzero_frame_timing_test.json").string();
+    std::filesystem::remove(trace_path);
+    assert(profiler.start_trace(trace_path));
+    assert(profiler.is_tracing());
+
+    std::vector<FrameTiming> observed;
+    profiler.add_timings_callback([&](const FrameTiming& ft) {
+        observed.push_back(ft);
+    });
+
+    // Inject one synthetic build-jank and one raster-jank sample alongside real coordinator frames
+    profiler.record(FrameProfileSample{
+        .total_ms = 18.5f, .build_ms = 10.0f, .layout_ms = 2.5f, .paint_ms = 2.5f,
+        .gpu_ms = 3.5f, .raster_ms = 2.5f, .present_ms = 1.0f, .timing = build_jank
+    });
+    profiler.record(FrameProfileSample{
+        .total_ms = 20.0f, .build_ms = 1.5f, .layout_ms = 0.5f, .paint_ms = 0.5f,
+        .gpu_ms = 17.5f, .raster_ms = 17.0f, .present_ms = 0.5f, .timing = raster_jank
+    });
+
+    App app;
+    app.theme(ExpressiveTheme::dark());
+    app.root([]() {
+        return FrameProfilerOverlay();
+    });
+
+    HeadlessRenderer renderer(QuadTopology::Triangles6, true);
+    TestHostAdapter adapter;
+    HostCoordinator coord;
+    assert(coord.initialize(app, &renderer, adapter, TargetPlatform::Windows, false).ok());
+    SurfaceHandle surf{nullptr, 800, 600, 1.0f};
+    coord.on_surface_changed(800, 600, 800, 600, 1.0f, &surf);
+
+    for (int i = 0; i < 3; ++i) {
+        coord.mark_dirty(true, 100);
+        assert(coord.step_frame(0.016f) == FrameStepOutcome::Rendered);
+    }
+    coord.shutdown();
+
+    assert(observed.size() == 5);
+    assert(observed.back().vsync_start_us > 0);
+    assert(observed.back().present_finish_us >= observed.back().raster_finish_us);
+    assert(observed.back().raster_finish_us >= observed.back().raster_start_us);
+
+    const auto sum = profiler.summary();
+    assert(sum.frame_count == 5);
+    assert(sum.jank_frames >= 2);
+    assert(sum.build_jank_frames >= 1);
+    assert(sum.raster_jank_frames >= 1);
+    const std::string compact = profiler.format_compact();
+    assert(compact.find("Build:") != std::string::npos);
+    assert(compact.find("Raster:") != std::string::npos);
+    assert(compact.find("Pres:") != std::string::npos);
+
+    profiler.stop_trace();
+    assert(!profiler.is_tracing());
+    profiler.clear_timings_callbacks();
+
+    // Verify Chrome Trace Event JSON file is well-formed and contains all 4 phase spans
+    std::ifstream ifs(trace_path);
+    assert(ifs.is_open());
+    std::stringstream ss;
+    ss << ifs.rdbuf();
+    const std::string trace_json = ss.str();
+    ifs.close();
+    std::filesystem::remove(trace_path);
+
+    assert(!trace_json.empty() && trace_json.front() == '[');
+    assert(trace_json.find("Frame::Build") != std::string::npos);
+    assert(trace_json.find("Frame::LayoutPaint") != std::string::npos);
+    assert(trace_json.find("Frame::Raster") != std::string::npos);
+    assert(trace_json.find("Frame::Present") != std::string::npos);
+    assert(trace_json.find(']') != std::string::npos);
+}
+
 } // namespace
 
 int main() {
     test_lifecycle_and_frame_loop();
     test_software_fallback_when_no_gpu_renderer();
     test_render_thread_pipelining_and_isolation();
-    std::cout << "[PASS] HostCoordinator, HostAdapter, AppLifecycle & Render-Thread Runtime tests passed!\n";
+    test_frame_timing_observability_and_trace_export();
+    std::cout << "[PASS] HostCoordinator, Render-Thread Runtime & FrameTiming Observability tests passed!\n";
     return 0;
 }

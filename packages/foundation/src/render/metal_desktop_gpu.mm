@@ -206,6 +206,7 @@ public:
             return Err<RenderFrameStats>(Status::Error(ErrorDomain::Render, 2, "Desktop Metal renderer not ready"));
         }
         const auto t0 = std::chrono::steady_clock::now();
+        auto t_pre_present = t0;
         uint32_t draw_calls = 0;
         uint32_t stats_glass_passes = 0;
 
@@ -379,6 +380,7 @@ public:
             }
 
             [enc endEncoding];
+            t_pre_present = std::chrono::steady_clock::now();
             [cb presentDrawable:drawable];
             [cb commit];
             stats_glass_passes = metal_glass_passes;
@@ -394,6 +396,8 @@ public:
         stats.damage_rect_count = compiled_.damage_rect_count;
         stats.damage_culled_commands = compiled_.damage_culled_commands;
         stats.dynamic_texture_count = static_cast<uint32_t>(image_cache_.size());
+        stats.raster_ms = std::chrono::duration<double, std::milli>(t_pre_present - t0).count();
+        stats.present_ms = std::chrono::duration<double, std::milli>(t1 - t_pre_present).count();
         stats.gpu_submit_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         return stats;
     }

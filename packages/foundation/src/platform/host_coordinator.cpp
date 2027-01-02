@@ -329,11 +329,14 @@ FrameStepOutcome HostCoordinator::step_frame(float raw_dt_sec) {
             std::max<uint32_t>(1, logical_w_),
             std::max<uint32_t>(1, logical_h_),
             cached_snapshot_);
+        const auto t_paint_end = std::chrono::steady_clock::now();
 
         // 9) Render phase
         const auto t_gpu0 = std::chrono::steady_clock::now();
         uint32_t glass_passes = 0;
         uint32_t dyn_textures = 0;
+        double backend_raster_ms = -1.0;
+        double backend_present_ms = -1.0;
         bool rendered_ok = false;
 
         if (auto* r = active_renderer(); r && r->is_ready()) {
@@ -342,6 +345,10 @@ FrameStepOutcome HostCoordinator::step_frame(float raw_dt_sec) {
                 rendered_ok = true;
                 glass_passes = res->glass_blur_passes;
                 dyn_textures = res->dynamic_texture_count;
+                if (res->raster_ms > 0.0 || res->present_ms > 0.0) {
+                    backend_raster_ms = res->raster_ms;
+                    backend_present_ms = res->present_ms;
+                }
             }
         }
         if (!rendered_ok) {
@@ -353,15 +360,46 @@ FrameStepOutcome HostCoordinator::step_frame(float raw_dt_sec) {
             did_render = true;
             ++rendered_frames_;
 
+            const auto to_us = [](std::chrono::steady_clock::time_point tp) noexcept -> uint64_t {
+                return static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(tp.time_since_epoch()).count());
+            };
+
             const auto& m = pipeline_->last_metrics();
+            const float gpu_wall_ms = std::chrono::duration<float, std::milli>(t_gpu1 - t_gpu0).count();
+            const float raster_ms = (backend_raster_ms >= 0.0)
+                ? static_cast<float>(backend_raster_ms)
+                : gpu_wall_ms;
+            const float present_ms = (backend_present_ms >= 0.0)
+                ? static_cast<float>(backend_present_ms)
+                : 0.0f;
             const float total_ms = std::chrono::duration<float, std::milli>(t_gpu1 - frame_start).count();
+
+            const uint64_t raster_start_us = to_us(t_gpu0);
+            const uint64_t raster_dur_us = static_cast<uint64_t>(std::max(0.0f, raster_ms) * 1000.0f);
+            const uint64_t present_dur_us = static_cast<uint64_t>(std::max(0.0f, present_ms) * 1000.0f);
+            const uint64_t present_end_us = std::max(to_us(t_gpu1), raster_start_us + raster_dur_us + present_dur_us);
+
+            FrameTiming timing{
+                .frame_number = frame_counter_,
+                .vsync_start_us = to_us(frame_start),
+                .build_start_us = to_us(t_build0),
+                .build_finish_us = to_us(t_build1),
+                .paint_finish_us = to_us(t_paint_end),
+                .raster_start_us = raster_start_us,
+                .raster_finish_us = raster_start_us + raster_dur_us,
+                .present_finish_us = present_end_us
+            };
+
             FrameProfileSample prof{
                 .total_ms = total_ms,
                 .frame_dt_ms = raw_dt_sec * 1000.0f,
                 .build_ms = std::chrono::duration<float, std::milli>(t_build1 - t_build0).count(),
                 .layout_ms = m.layout_ms,
                 .paint_ms = m.paint_ms,
-                .gpu_ms = std::chrono::duration<float, std::milli>(t_gpu1 - t_gpu0).count(),
+                .gpu_ms = gpu_wall_ms,
+                .raster_ms = raster_ms,
+                .present_ms = present_ms,
                 .nodes_total = m.total_elements,
                 .nodes_laid_out = m.nodes_laid_out,
                 .nodes_painted = m.nodes_painted,
@@ -369,7 +407,8 @@ FrameStepOutcome HostCoordinator::step_frame(float raw_dt_sec) {
                 .nodes_occluded = m.nodes_occluded,
                 .draw_cmds = static_cast<uint32_t>(cached_snapshot_.commands.size()),
                 .glass_passes = glass_passes,
-                .dynamic_textures = dyn_textures
+                .dynamic_textures = dyn_textures,
+                .timing = timing
             };
             FrameProfiler::instance().record(prof);
             GlassSystemConfig::report_frame_time_ms(total_ms);

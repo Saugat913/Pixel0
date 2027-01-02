@@ -259,6 +259,7 @@ public:
             return Err<RenderFrameStats>(Status::Internal("vkQueueSubmit failed"));
         }
 
+        const auto t_pre_present = std::chrono::steady_clock::now();
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1;
         pi.pWaitSemaphores = &render_done_[fi];
@@ -286,6 +287,8 @@ public:
         stats.damage_rect_count = compiled_.damage_rect_count;
         stats.damage_culled_commands = compiled_.damage_culled_commands;
         stats.dynamic_texture_count = static_cast<uint32_t>(img_cache_.size());
+        stats.raster_ms = std::chrono::duration<double, std::milli>(t_pre_present - t0).count();
+        stats.present_ms = std::chrono::duration<double, std::milli>(t1 - t_pre_present).count();
         stats.gpu_submit_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         return stats;
     }

@@ -1285,6 +1285,8 @@ Result<RenderFrameStats> HeadlessRenderer::render_frame(const FrameSnapshot& sna
 
     const auto t1 = std::chrono::steady_clock::now();
     stats.gpu_submit_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    stats.raster_ms = stats.gpu_submit_ms;
+    stats.present_ms = 0.0;
     return stats;
 }
 

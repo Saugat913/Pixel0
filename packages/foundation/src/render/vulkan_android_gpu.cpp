@@ -1890,6 +1890,7 @@ Result<RenderFrameStats> VulkanAndroidGpu::render_frame(const FrameSnapshot& sna
         return Err<RenderFrameStats>(Status::Internal("Android Vulkan vkQueueSubmit failed"));
     }
 
+    const auto t_pre_present = std::chrono::steady_clock::now();
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
     pi.pWaitSemaphores = &f.render_done;
@@ -1913,6 +1914,8 @@ Result<RenderFrameStats> VulkanAndroidGpu::render_frame(const FrameSnapshot& sna
     stats.damage_rect_count = d.compiled_frame.damage_rect_count;
     stats.damage_culled_commands = d.compiled_frame.damage_culled_commands;
     stats.dynamic_texture_count = dynamic_texture_count();
+    stats.raster_ms = std::chrono::duration<double, std::milli>(t_pre_present - t0).count();
+    stats.present_ms = std::chrono::duration<double, std::milli>(t1 - t_pre_present).count();
     stats.gpu_submit_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return stats;
 }
